@@ -569,3 +569,56 @@ Earlier calibration runs are retained privately and excluded from the final
 tables; they exposed the lazy App Route load and whole-buffer delivery costs
 that the final implementation and regressions address. Production state and
 services were unchanged.
+
+## First read after a restart, December 2026
+
+The saved summary above answers a browser only while the server has built no
+board of its own. The server's internal readers build the plain summary soon
+after readiness, and a browser asks for a different representation, the
+board-protocol one. Once the plain summary existed, the saved copy stopped
+being served and the browser's first read waited for a second full build.
+
+That read is now answered from the plain board the server already has, marked
+`stale`, and the browser's own representation is built behind the answer. A
+read that arrives while the plain board is being built waits for that build
+instead of queueing a second one. The answer does not claim the board
+protocol. Agents, members, pinned filters, revision and completion reads are
+excluded and take their previous path. Nothing was added to startup: no
+readiness check waits for a board, and one files worker runs at a time.
+
+### Where the time goes without a saved copy
+
+Three runs of a production build on synthetic state (7,000 tasks, 250 lanes,
+53,299 registry rows), with the read sent while the server was starting, took
+31.8 / 37.7 / 37.4 seconds to first byte:
+
+| Phase | Seconds |
+| --- | ---: |
+| Server startup (state compatibility 3.4–4.7, registry 4.4–7.6, activation 2–3) | 14–18 |
+| File scan | 3.6–4.7 |
+| Projection and serialisation in the worker | 8.4–8.7 |
+| Waiting for the worker | 0.3 |
+| Route loading and event-loop contention | remainder |
+
+### Before and after
+
+Seconds from request to first byte, three runs each, on the same machine and
+in the same job:
+
+| First read | Before | After |
+| --- | ---: | ---: |
+| 45 s after readiness, plain board already built | 1.29 / 1.16 / 1.64 | 0.29 / 0.47 / 0.43 |
+| At readiness, no saved copy | 13.7 / 20.3 / 20.4 | 17.4 / 18.6 / 21.6 |
+| At readiness, saved copy, state last written by the same build | 2.41–2.72 (six runs) | 2.14 / 2.86 / 2.72 |
+| At readiness, saved copy, state last written by the other build | 3.87 / 3.86 / 4.23 | 4.39–5.42 (six runs) |
+
+The change does not speed up the read sent exactly at readiness. With a saved
+copy, that read waits for the pipeline controller's startup, which holds the
+event loop for 2.4–2.8 seconds when the build reopens its own state and
+4.5–6.7 seconds when it opens state another build wrote, as every deploy does.
+Both builds show the same step. The two saved-copy rows combine two jobs, so
+small differences between their columns are not significant. A read sent after
+that pause receives the saved copy in 0.05–0.17 seconds.
+
+A first start, or a deploy that raises the saved copy's version, still pays for
+a full scan and build.

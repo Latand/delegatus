@@ -3,7 +3,7 @@ import path from "node:path";
 import { createHash } from "node:crypto";
 import { ownerIndex, ownerRequest, x1Claim, x1Request, x1Results } from "./toolLoop.fixture";
 import { expect, test } from "bun:test";
-import { checkedAnswer, checkedRound, toolCallResultSchema, descriptorSchema, requestSchema, targetSchema, targetsSchema, pairingStatusSchema, pairingConfirmedSchema } from "./protocol";
+import { checkedAnswer, checkedRound, lookupResultSchema, toolCallResultSchema, descriptorSchema, requestSchema, targetSchema, targetsSchema, pairingStatusSchema, pairingConfirmedSchema } from "./protocol";
 import type { ExternalRelayRequest, ExternalRelayTarget } from "./protocol";
 import { contextRequest, sampleRequest, serviceClaims } from "./request.fixture";
 
@@ -56,10 +56,60 @@ test("sticker rows retain optional details within the service limits", () => {
   for (const invalid of [{ sticker_emoji: "😀".repeat(129) }, { media_description: "😀".repeat(4001) }, { sticker_format: "gif" }])
     expect(parse({ ...sticker, ...invalid }).success).toBe(false);
   expect(parse(row).data?.input.conversation).toStrictEqual([row]);
+  // A kind this install does not know is kept for the agent to read, never classified away.
   const future = parse({ ...row, kind: "future" });
   expect(future.success).toBe(true);
-  expect(future.data?.input.conversation[0]?.kind).toBeUndefined();
-  expect(JSON.stringify(future.data?.input.conversation)).toBe(JSON.stringify(parse(row).data?.input.conversation));
+  expect(future.data?.input.conversation[0]?.kind).toBe("future");
+});
+
+test("a service event keeps kind service and its contract fields, one fixture per kind; anything else drops only the field", () => {
+  const base = sampleRequest.input.conversation[0];
+  const parse = (message: unknown) => requestSchema.safeParse({
+    ...sampleRequest, input: { ...sampleRequest.input, conversation: [message, base] },
+  });
+  const actor = base.author.key;
+  // The relay_service_messages contract: the visible sender is the author and the actor, the text a generated label.
+  const fixtures = {
+    gift: { label: "[Gift event]", raw_type: "gift" },
+    unique_gift: { label: "[Unique gift event]", raw_type: "unique_gift" },
+    award: { label: "[Giveaway winners]", raw_type: "giveaway_winners" },
+    other: { label: "[Member joined]", raw_type: "new_chat_members" },
+  } as const;
+  for (const kind of Object.keys(fixtures) as Array<keyof typeof fixtures>) {
+    const { label, raw_type } = fixtures[kind];
+    const row = { ...base, id: `event-${kind}`, text: label, kind: "service", service: { kind, actor, raw_type } };
+    const kept = parse(row);
+    expect(kept.success).toBe(true);
+    expect(kept.data?.input.conversation[0]).toStrictEqual(row);
+  }
+  // A completed giveaway is an award too.
+  expect(parse({ ...base, id: "award-2", text: "[Giveaway completed]", kind: "service",
+    service: { kind: "award", actor, raw_type: "giveaway_completed" } }).data?.input.conversation[0]?.service)
+    .toEqual({ kind: "award", actor, raw_type: "giveaway_completed" });
+  // A row without text keeps its row with empty text.
+  const { text: _text, ...bare } = base;
+  expect(parse({ ...bare, id: "bare", kind: "service", service: { kind: "gift", actor, raw_type: "gift" } }).data?.input.conversation[0])
+    .toMatchObject({ id: "bare", text: "", kind: "service", service: { kind: "gift", actor, raw_type: "gift" } });
+  // Outside the contract: dropped fields (the draft's recipient, title, stars), a raw_type of another kind,
+  // an unknown kind, a missing field, or an actor who is not the visible sender. Only service goes; the row stays.
+  for (const service of [
+    { kind: "gift", actor, raw_type: "gift", recipient: "member-b-key", title: "Star", stars: 50 },
+    { kind: "gift", actor, raw_type: "unique_gift" },
+    { kind: "award", actor, raw_type: "gift" },
+    { kind: "boost", actor, raw_type: "boost_added" },
+    { kind: "other", actor },
+    { kind: "other", actor: "another-member-key", raw_type: "pinned_message" },
+    "gift", null,
+  ]) {
+    const parsed = parse({ ...base, id: "event", text: "[Gift event]", kind: "service", service });
+    expect(parsed.success).toBe(true);
+    expect(parsed.data?.input.conversation[0]).toEqual({ ...base, id: "event", text: "[Gift event]", kind: "service" });
+    expect(parsed.data?.input.conversation[0]?.service).toBeUndefined();
+  }
+  // An overlong kind drops only the kind.
+  const longKind = parse({ ...base, id: "event", kind: "k".repeat(65), service: { kind: "gift", actor, raw_type: "gift" } }).data?.input.conversation[0];
+  expect(longKind?.kind).toBeUndefined();
+  expect(longKind?.service).toEqual({ kind: "gift", actor, raw_type: "gift" });
 });
 
 test("reply metadata is optional and each malformed field is discarded independently", () => {
@@ -294,6 +344,17 @@ test("X1 tool indexes keep their compact wire bytes and every result parses", ()
     .toEqual(checkedAnswer({ action: "reply", text: "Done", reply_to: null }, request));
 });
 
+test("only settled action errors normalize new service codes", () => {
+  const error = x1Results.action_error!;
+  expect(toolCallResultSchema.parse(error)).toEqual(error);
+  expect(toolCallResultSchema.parse({ ...error, code: "invalid_arguments" }).code).toBe("invalid_arguments");
+  for (const code of ["insufficient_balance", "future_error"]) {
+    expect(toolCallResultSchema.safeParse({ ...error, code, effect: "read" }).success).toBe(false);
+    expect(toolCallResultSchema.safeParse({ ...error, code, status: "ok" }).success).toBe(false);
+    expect(lookupResultSchema.safeParse({ ...error, code }).success).toBe(false);
+  }
+});
+
 test("all earlier fixtures and wire evidence retain their slice 2b hashes; X3 copies match the manifest", () => {
   const pins = JSON.parse(fs.readFileSync(path.join(import.meta.dir, "fixtures/relay_v1/switches-off-2b-hashes.json"), "utf8"));
   for (const [name, sha] of Object.entries(pins)) if (name.startsWith("src/") || name.startsWith("evidence/"))
@@ -342,4 +403,14 @@ test("target ownership survives list and pairing schemas; malformed ownership is
   expect(targetSchema.parse({ ...target, answered_elsewhere: false }).answered_elsewhere).toBe(false);
   const { answered_elsewhere: _, ...legacy } = target;
   expect(targetSchema.parse(legacy).answered_elsewhere).toBeUndefined();
+});
+
+test("a reply link to a message outside the conversation, a quote and an external reply without a quote all parse intact", () => {
+  const base = requestSchema.parse(contextRequest);
+  const row = { ...base.input.conversation[0]!, id: "outside-reply", reply_to: "m_before_window" };
+  const external = { ...row, id: "external-only", reply_to: null, external_reply_context: "A message from another chat" };
+  const quoted = { ...row, id: "quoted-outside", quote: { text: "the quoted part", position: 3 }, external_reply_context: "Another chat" };
+  const parsed = requestSchema.parse({ ...contextRequest, input: { ...contextRequest.input,
+    conversation: [row, external, quoted, ...contextRequest.input.conversation] } });
+  expect(parsed.input.conversation.slice(0, 3)).toStrictEqual([row, external, quoted]);
 });

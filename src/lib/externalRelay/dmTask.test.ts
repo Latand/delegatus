@@ -18,7 +18,12 @@ process.env.LLV_STATE_DIR = taskState;
 const { AgentRegistry, setAgentRegistryForTests } = await import("@/lib/agent/registry");
 const { accountManager } = await import("@/lib/accounts/manager");
 const { selfFile } = await import("@/lib/links/self");
-const { persistProjectAliases } = await import("@/lib/projects/aliases");
+const { persistProjectAliases, recordProjectRemote } = await import("@/lib/projects/aliases");
+const { setProjectPresentation } = await import("@/lib/projects/presentation");
+const { legatusProjectKey } = await import("@/lib/projects/serviceProject");
+const { isOpaqueProjectKey } = await import("@/lib/displayNames");
+const { updateOperatorSettings } = await import("@/lib/operator/settings");
+await import("@/lib/scanner/scanCache");
 const { beginOrchestratorSeatIntent, completeOrchestratorSeatIntent } = await import("@/lib/orchestrator/seats");
 const structured = await import("@/lib/runtime/structuredMessageDelivery");
 const taskStore = await import("@/lib/tasks/store");
@@ -30,6 +35,8 @@ const { relayCall } = await import("./client");
 const { RELAY_DM_TASK_CHOICES, requestSchema, relayChoiceButtonsSchema } = await import("./protocol");
 const relayStore = await import("./store");
 const { updateRelayStore, writeRelayFile } = relayStore;
+const { UNPROVED_RELAY_TASK_HEADER } = await import("@/lib/bridge/directive");
+const { ChatDecisionRefusal, findQuotedMessage } = await import("@/lib/decisions/chatDecision");
 const { startTestRelay } = await import("./testRelay");
 const { sampleRequest } = await import("./request.fixture");
 const { formatGuide } = await import("./rich.fixture");
@@ -54,6 +61,8 @@ function validateWire(definition: string, value: unknown) {
 const owner = { key: "owner", is_admin: false, can_restrict_members: false, can_delete_messages: false, is_owner: true, is_anonymous_admin: false };
 const trusted = { ...owner, key: "trusted", is_owner: false };
 const guest = { ...trusted, key: "visitor" };
+/** Whose words the seat's message carries: only the installation owner's are the operator's. */
+const asOwner = { kind: "operator" as const }, asRequester = { kind: "agent" as const, role: "owner-relay" };
 const grant = { id: "grant", kind: "requester" as const, key: trusted.key, project: atlas, label: "Trusted requester", addedAt: stamp, source: "board" as const };
 let registry: InstanceType<typeof AgentRegistry>;
 let index = 0;
@@ -273,7 +282,7 @@ for (const [author, rich] of choiceLeases) test(`${rich ? "Rich and choice" : "C
     answer: { action: "reply", reply_to: null, text: `Task created and submitted to the orchestrator.\n${url}`,
       ...(rich ? { format: "plain" } : {}), buttons: [[{ text: "Open board card", url }]] },
   });
-  expect(directives).toMatchObject([{ conversationId: "conversation_atlas", origin: { kind: "operator" } }]);
+  expect(directives).toMatchObject([{ conversationId: "conversation_atlas", origin: author.is_owner ? asOwner : asRequester }]);
   expect(directives[0]?.text).toContain(task!.id);
   expect(leaseCalls).toEqual([dm, press].flatMap(request => ["heartbeat", "complete"].map(action => ({
     path: `/v1/requests/${request.request_id}/${action}`, lease: request.lease_id,
@@ -363,17 +372,84 @@ test("a trusted requester's card link belongs to the acknowledged button claim",
   expect(repeatedDm.text).toBe("This project choice is unavailable. Resend the task request.");
   expect(repeatedDm.buttons).toBeUndefined();
   expect(newTasks()).toEqual([card!]);
-  expect(directives).toMatchObject([{ conversationId: "conversation_atlas", origin: { kind: "operator" } }]);
+  expect(directives).toMatchObject([{ conversationId: "conversation_atlas", origin: asRequester }]);
 });
 
-test("a live trusted requester reaches only the granted project as an owner request", async () => {
+test("a requester without a project cannot create a card or obtain owner choices", async () => {
+  const { addTrustedRequester } = await import("./trustedRequesterStore");
+  const target = { ...paired.targets[0]!, project: null, requesters: undefined };
+  updateRelayStore(store => ({ ...store, relays: [{ ...paired, targets: [target] }] }));
+  await addTrustedRequester(paired.id, target.id, 0, grant, { surface: "board", approvedBy: "operator" });
+  paired = relayStore.readRelayStore().relays[0]!;
+  for (const [index, text] of ["Fix Atlas build output", "/task Fix build output"].entries()) {
+    const answer = await reply(claim(trusted, text, `message-${index}`));
+    expect(answer.text).toBe("This chat cannot create that board task.");
+    expect(answer.buttons).toEqual([]);
+  }
+  expect(newTasks()).toEqual([]);
+  expect(directives).toEqual([]);
+});
+
+test("a live trusted requester reaches only the granted project, and never as the owner", async () => {
   const denied = await reply(claim(trusted, "Fix Beacon build output", "outside"));
   expect(denied.buttons).toEqual([]);
   expect(newTasks()).toEqual([]);
   const allowed = await reply(claim(trusted));
   expect(allowed.buttons?.[0]?.[0]?.url).toContain("#task=");
   expect(newTasks()).toMatchObject([{ project: atlas, status: "assigned" }]);
-  expect(directives).toMatchObject([{ conversationId: "conversation_atlas", origin: { kind: "operator" } }]);
+  expect(directives).toMatchObject([{ conversationId: "conversation_atlas", origin: asRequester }]);
+  expect(directives[0]!.text).not.toMatch(/^(?:Owner request|Request of the installation's owner)/u);
+});
+
+const refusedOnce = async () => ({ ok: false, structured: true, status: 503, outcome: "failed", error: "Fixture refusal" }) as const;
+/** Whether the seat can record the words of what was sent as the operator's. */
+function operatorSaid({ conversationId, text, clientMessageId, origin }: StructuredMessageRequest, quote: string): boolean {
+  const recipient = conversationId as `conversation_${string}`;
+  const delivery = registry.holdDelivery(recipient, text, clientMessageId!, "text", [], null, { operationId: `op-${clientMessageId}`, origin });
+  registry.recordDeliveryOutcome(delivery.id, "delivered");
+  try { return findQuotedMessage(registry.recentTerminalDeliveryOwners(recipient), quote).clientMessageId === clientMessageId; }
+  catch (error) { if (error instanceof ChatDecisionRefusal) return false; throw error; }
+}
+async function recover() {
+  const recovery = new DmTaskDeliveryRecovery(() => true);
+  try { await recovery.run(); } finally { await recovery.close(); }
+}
+/** Another pairing with another owner: the installation has no proved owner any more, and this one keeps one project. */
+const ownerTierGone = () => updateRelayStore(store => ({ ...store, relays: [
+  { ...paired, targets: [{ ...paired.targets[0]!, requesters: { revision: 2, entries: [{ id: "paired", kind: "paired-owner" as const, project: atlas, label: "Paired owner", addedAt: stamp, source: "board" as const }] } }] },
+  { ...paired, id: "other-relay", owner: { ...paired.owner, id: String(200 + 1) }, targets: [] }] }));
+
+for (const [name, author, recovered] of [["the owner", owner, false], ["the owner", owner, true], ["a requester", trusted, false], ["a requester", trusted, true]] as const) {
+  test(`words of ${name} ${recovered ? "sent by recovery" : "sent at once"} are the operator's only when the owner wrote them`, async () => {
+    if (recovered) send.mockImplementationOnce(refusedOnce).mockImplementationOnce(refusedOnce);
+    await reply(claim(author));
+    if (recovered) { expect(directives).toEqual([]); await recover(); }
+    expect(directives).toMatchObject([{ origin: author.is_owner ? asOwner : asRequester }]);
+    expect(operatorSaid(directives[0]!, "Fix Atlas build output")).toBe(author.is_owner);
+  });
+}
+
+test("a paired owner whose owner tier is gone is sent as a requester, also when it goes just before admission", async () => {
+  send.mockImplementationOnce(async message => {
+    ownerTierGone();
+    expect(() => message.admissionGuard?.()).toThrow();
+    return await refusedOnce();
+  });
+  await reply(claim(owner));
+  expect(directives).toMatchObject([{ origin: asRequester }]);
+  expect(operatorSaid(directives[0]!, "Fix Atlas build output")).toBe(false);
+});
+
+test("a request an earlier release already handed to a seat is not sent again in the new form", async () => {
+  let first: StructuredMessageRequest | undefined;
+  send.mockImplementationOnce(async message => { first = message; return await refusedOnce(); }).mockImplementationOnce(refusedOnce);
+  await reply(claim(trusted));
+  const old = `${UNPROVED_RELAY_TASK_HEADER}${newTasks()[0]!.id}.\n\nRequest: "Fix Atlas build output"`;
+  registry.holdDelivery("conversation_atlas", old, first!.clientMessageId!, "text", [], null, { operationId: "op-earlier", origin: asOwner });
+  await recover();
+  expect(dmFiles("dm-task-pending")).toEqual([]);
+  expect(send).toHaveBeenCalledTimes(2);
+  expect(directives).toEqual([]);
 });
 
 test("seat delivery retries a temporary refusal with one durable directive identity", async () => {
@@ -521,9 +597,9 @@ test("pending owner delivery recovers after restart without Telegram replay and 
       const { DmTaskDeliveryRecovery } = await import("./src/lib/externalRelay/dmTask");
       const recovery = new DmTaskDeliveryRecovery(() => true);
       try {
-        await recovery.run(async (project, key, text, allowed) => {
+        await recovery.run(async (project, key, text, allowed, origin) => {
           if (!allowed()) return false;
-          await Bun.write(output, JSON.stringify({ project, key, text }) + "\\n");
+          await Bun.write(output, JSON.stringify({ project, key, text, origin }) + "\\n");
           return true;
         });
       } finally { await recovery.close(); }
@@ -538,7 +614,7 @@ test("pending owner delivery recovers after restart without Telegram replay and 
   await recoverInNewProcess();
   const recovered = fs.readFileSync(recoveryOutput, "utf8").trim().split("\n").map(line => JSON.parse(line));
   expect(recovered).toHaveLength(1);
-  expect(recovered[0]).toMatchObject({ project: atlas, key: first?.clientMessageId, text: first?.text });
+  expect(recovered[0]).toMatchObject({ project: atlas, key: first?.clientMessageId, text: first?.text, origin: asRequester });
   expect(newTasks()).toHaveLength(1);
   await recoverInNewProcess();
   expect(fs.readFileSync(recoveryOutput, "utf8").trim().split("\n")).toHaveLength(1);
@@ -641,6 +717,75 @@ test("ambiguity offers project choices and spends only a matching sender, chat, 
   expect((await wireReply(request(button(offered, "Atlas")))).text).toBe("This project choice was already used.");
   expect(newTasks()).toMatchObject([{ project: beacon }]);
   expect(directives).toHaveLength(1);
+});
+
+/** Holds a completed scan in memory the way the Viewer does, with no scan started. */
+async function withRetainedCatalog<T>(projectCatalog: { project: string; displayName?: string; projectRoot?: string }[], run: () => Promise<T>): Promise<T> {
+  const holder = globalThis as typeof globalThis & { __llvFilesRouteScans?: Map<string, unknown> };
+  const scans = holder.__llvFilesRouteScans ??= new Map();
+  const previous = scans.get("");
+  scans.set("", { snapshot: { files: [], projectCatalog } });
+  try { return await run(); }
+  finally { if (previous === undefined) scans.delete(""); else scans.set("", previous); }
+}
+const buttonLabels = (answer: ExternalRelayAnswer) => answer.choice_buttons?.rows.flat().map(item => item.text) ?? [];
+
+test("project buttons carry names from every source and never a key", async () => {
+  const key = (digit: string, kind = "repo") => `${kind}-${digit.repeat(32)}`;
+  const chosen = key("1"), scanned = key("2"), remote = key("3"), folder = key("4", "dir"), nameless = key("5"), alsoNameless = key("6");
+  const pierWork = key("7", "dir"), quayWork = key("8", "dir"), service = legatusProjectKey("fixture-install");
+  const seats = [chosen, scanned, remote, folder, nameless, alsoNameless, pierWork, quayWork, service];
+  seats.forEach((project, index) => designate(project, `conversation_named_${index}`));
+  startingTasks = loadTasks();
+  await setProjectPresentation(chosen, { name: "Harbor Board" }, "operator");
+  recordProjectRemote({ project: remote, canonicalRemote: "github.com/example/lantern-shop" });
+  // The scanner names a project it cannot name after its key.
+  const catalog = [
+    { project: chosen, displayName: "harbor" }, { project: scanned, displayName: "Quarry Notes" }, { project: remote, displayName: remote },
+    { project: folder, displayName: folder, projectRoot: "/srv/drafts/tide-tables" }, { project: nameless, displayName: nameless },
+    { project: pierWork, displayName: "work", projectRoot: "/srv/pier/work" }, { project: quayWork, displayName: "work", projectRoot: "/srv/quay/work" },
+  ];
+  await withRetainedCatalog(catalog, async () => {
+    const original = claim(owner, "Fix the build output", "named-buttons");
+    const offered = await wireReply(original);
+    const labels = buttonLabels(offered);
+    expect(labels.filter(label => isOpaqueProjectKey(label) || /(repo|dir)-[0-9a-f]{4}|legatus:/iu.test(label))).toEqual([]);
+    expect([...labels].sort()).toEqual(["Atlas", "Beacon", "Harbor Board", "Legatus", "lantern-shop", "Quarry Notes", "Unnamed project",
+      "Unnamed project (2)", "tide-tables", "work · pier", "work · quay"].sort());
+    // The button still selects the project its value names.
+    await wireReply({ ...original, ...nextClaimIds(), button_choice: button(offered, "work · quay") });
+    expect(newTasks()).toMatchObject([{ project: quayWork }]);
+  });
+});
+
+test("just after a start, with no scan in memory, buttons are named from the stored sources in the operator's language", async () => {
+  const remote = `repo-${"3".repeat(32)}`, nameless = `repo-${"5".repeat(32)}`;
+  designate(remote, "conversation_remote"); designate(nameless, "conversation_nameless");
+  startingTasks = loadTasks();
+  recordProjectRemote({ project: remote, canonicalRemote: "github.com/example/lantern-shop" });
+  expect(updateOperatorSettings({ locale: "uk" })).not.toBeNull();
+  const offered = await wireReply(claim(owner, "Fix the build output", "cold-buttons"));
+  expect(buttonLabels(offered).sort()).toEqual(["Atlas", "Beacon", "lantern-shop", "Проєкт без назви"]);
+});
+
+test("a retained scan never changes which project a message selects", async () => {
+  // The scan calls Beacon "Atlas" and a third seat "Quarry": neither spelling joins the vocabulary.
+  const quarry = `repo-${"2".repeat(32)}`;
+  designate(quarry, "conversation_quarry");
+  startingTasks = loadTasks();
+  const catalog = [{ project: beacon, displayName: "Atlas" }, { project: quarry, displayName: "Quarry", projectRoot: "/srv/quarry" }];
+  const outcomes = async (round: string) => {
+    const rows: unknown[] = [];
+    for (const [index, text] of ["Fix Atlas build output", "Fix Beacon build output", "Fix Quarry build output", "Fix the legatus build output"].entries()) {
+      const before = new Set(loadTasks().map(task => task.id));
+      const answer = await wireReply(claim(owner, text, `${round}-${index}`));
+      rows.push([loadTasks().filter(task => !before.has(task.id)).map(task => task.project), answer.choice_buttons?.rows.length ?? 0]);
+    }
+    return rows;
+  };
+  const cold = await outcomes("cold");
+  expect(cold).toEqual([[[atlas], 0], [[beacon], 0], [[], 3], [[], 3]]);
+  expect(await withRetainedCatalog(catalog, () => outcomes("warm"))).toEqual(cold);
 });
 
 test("overlapping presses choose one project and dispatch one owner request", async () => {

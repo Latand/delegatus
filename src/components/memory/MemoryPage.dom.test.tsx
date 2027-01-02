@@ -5,6 +5,8 @@ import { createRoot, type Root } from "react-dom/client";
 import { installActEnv } from "@/test-helpers/actEnv";
 import { setLocale, translate } from "@/lib/i18n";
 import { OPEN_KEYS_EVENT, type OpenKeysRequest } from "@/components/keys/openKeys";
+import type { MemorySourceView } from "@/lib/memory/viewTypes";
+import { MemorySourceRow } from "./MemorySourceRow";
 import { MemoryPanel, MemoryReadingProvider, MemoryStateWord } from "./MemoryPage";
 
 /* Shared memory's page of the header menu, over a stub of the product's own
@@ -221,7 +223,7 @@ for (const lang of ["en", "uk"] as const) test(`${lang}: a refresh that fails af
   expect(host.querySelector("[data-memory-numbers]")).not.toBeNull();
 });
 
-for (const lang of ["en", "uk"] as const) for (const reason of ["noCandidates", "noMatches", "candidateTimeout", "timeout", "failed", "delivered"] as const) test(`${lang}: the existing status row explains the last turn (${reason})`, async () => {
+for (const lang of ["en", "uk"] as const) for (const reason of ["noCandidates", "noMatches", "candidateTimeout", "late", "timeout", "failed", "unprovenOrigin", "delivered"] as const) test(`${lang}: the existing status row explains the last turn (${reason})`, async () => {
   setLocale(lang);
   serve(() => ({ enabled: true, reasons: [], lastTurn: reason }));
   const host = await render();
@@ -245,4 +247,145 @@ test("a refused toggle flips the switch back and marks the row failed", async ()
   await act(async () => { refuse(); await new Promise((resolve) => setTimeout(resolve, 0)); });
   expect(switchOf(host).getAttribute("aria-checked")).toBe("false");
   expect(host.textContent).toContain(translate("en", "memory.save.failed"));
+});
+
+/* The installation's own memory is on (memory-source-switch.md §2, item 8): the hook offers nothing. */
+for (const lang of ["en", "uk"] as const) test(`${lang}: while Delegatus memory is on, the header, the hint and the last-message line say one thing once`, async () => {
+  setLocale(lang);
+  for (const { enabled, reasons, lastTurn } of [
+    { enabled: true, reasons: ["memorySource"], lastTurn: "memorySource" },
+    { enabled: true, reasons: ["memorySource"], lastTurn: "noMatches" },
+    { enabled: true, reasons: ["memorySource", "noKey"], lastTurn: "noKey" },
+    { enabled: false, reasons: ["projectOff", "memorySource"], lastTurn: "delivered" },
+  ]) {
+    serve(() => view("working", { enabled, reasons, lastTurn, provider: "openrouter", counts: ZERO, spentUsd: 0 }));
+    const host = await render();
+    const [word, short] = [...host.querySelectorAll("[data-memory-state]")];
+    expect(word!.textContent).toBe(translate(lang, "memoryState.paused"));
+    expect(short!.textContent).toBe(translate(lang, "memoryState.short", { state: translate(lang, "memoryState.short.paused") }));
+    expect(word!.querySelector("span")!.className).not.toContain("bg-success");
+    expect(host.querySelectorAll("[data-memory-paused]")).toHaveLength(1);
+    expect(host.querySelector("[data-memory-setting] [role=status]")!.textContent).toBe(translate(lang, "memoryPage.paused"));
+    expect(host.querySelector("[data-memory-last-turn]")).toBeNull();
+    expect(host.querySelector("[data-memory-reason]")).toBeNull();
+    expect(host.querySelector("[data-memory-numbers]")).toBeNull();
+    expect(host.textContent).not.toMatch(/model|модел|Working|Працює|OpenRouter/);
+    /* The project's own switch keeps its setting and stays usable for when picking resumes. */
+    expect(switchOf(host).getAttribute("aria-checked")).toBe(String(enabled));
+    expect(switchOf(host).disabled).toBe(false);
+    expect(switchOf(host).querySelector("span")!.className.includes("bg-accent")).toBe(false);
+    act(() => root?.unmount()); root = undefined; document.body.innerHTML = "";
+  }
+});
+
+/* The source's row stands under the page in the Settings window, and only its own reads see an import finish. */
+const OFF: MemorySourceView = { choice: "engines", phase: null };
+const IMPORTING: MemorySourceView = { choice: "delegatus", phase: "importing" };
+const DRAINING: MemorySourceView = { choice: "delegatus", phase: "draining" };
+const settle = () => act(async () => { await new Promise((resolve) => setTimeout(resolve, 10)); });
+/** The Settings window's memory section: `open` shows it, as pressing its row does. */
+async function settings(source: () => unknown, memory: () => unknown) {
+  globalThis.fetch = (async (input: unknown) => {
+    const answer = await (String(input) === "/api/memory/source" ? source() : memory());
+    return answer instanceof Response ? answer : Response.json(answer);
+  }) as typeof fetch;
+  const host = document.createElement("div"); document.body.appendChild(host); root = createRoot(host);
+  const draw = (open: boolean) => act(async () => {
+    root!.render(<MemoryReadingProvider project="fixture-project"><MemoryStateWord />{open ? <><MemoryPanel /><MemorySourceRow readEveryMs={20} /></> : null}</MemoryReadingProvider>);
+  });
+  await draw(false); await settle();
+  return { host, open: async () => { await draw(true); await settle(); }, poll: () => act(async () => { await new Promise((resolve) => setTimeout(resolve, 50)); }) };
+}
+const toneOf = (host: HTMLElement) => host.querySelector("[data-memory-state]")!.getAttribute("data-memory-state");
+const failed = () => Response.json({ error: "read_failed" }, { status: 500 });
+function expectPaused(host: HTMLElement, lang: "en" | "uk") {
+  expect(toneOf(host)).toBe("paused");
+  expect(host.querySelector("[data-memory-paused]")!.textContent).toBe(translate(lang, "memoryPage.paused"));
+  expect(host.querySelector("[data-memory-last-turn]")).toBeNull();
+  expect(host.querySelector("[data-memory-reason]")).toBeNull();
+  expect(host.querySelector("[data-memory-page]")!.textContent).not.toMatch(/model|модел|Working|Працює|OpenRouter|OpenAI/);
+}
+
+for (const lang of ["en", "uk"] as const) test(`${lang}: an import that finishes with no press pauses the page on the row's first read, before the settings answer`, async () => {
+  setLocale(lang);
+  let source = IMPORTING, reads = 0;
+  const later = Promise.withResolvers<unknown>();
+  const { host, open } = await settings(() => source, () => ++reads === 1 ? view("working", { lastTurn: "late" }) : later.promise);
+  expect(toneOf(host)).toBe("working");
+  source = DRAINING;
+  await open();
+  expectPaused(host, lang);
+  expect(reads).toBe(2);
+  later.resolve(view("working", { reasons: ["memorySource"], lastTurn: "late", counts: ZERO }));
+  await settle();
+  expectPaused(host, lang);
+});
+
+test("an import that finishes while the page is open pauses it on the next poll, and a settings answer asked for earlier cannot undo it", async () => {
+  let source = IMPORTING, reads = 0;
+  const stale = Promise.withResolvers<unknown>();
+  const { host, open, poll } = await settings(() => source, () => ++reads === 2 ? stale.promise : view("working", { reasons: source === DRAINING ? ["memorySource"] : [], lastTurn: "late" }));
+  await open();
+  expect(toneOf(host)).toBe("working");
+  await act(async () => { window.dispatchEvent(new Event("delegatus:provider-key-changed")); });
+  source = DRAINING;
+  await poll();
+  expectPaused(host, "en");
+  stale.resolve(view("working", { lastTurn: "late" }));
+  await settle();
+  expectPaused(host, "en");
+  /* Unchanged polls ask for nothing more. */
+  const asked = reads;
+  await poll();
+  expect(reads).toBe(asked);
+});
+
+test("picking resumes when the row sees the source switched back, and the pause it ended is not told as news", async () => {
+  let source = DRAINING;
+  const { host, open, poll } = await settings(() => source, () => view("working", { reasons: source === DRAINING ? ["memorySource"] : [], lastTurn: "memorySource" }));
+  await open();
+  expectPaused(host, "en");
+  source = OFF;
+  await poll();
+  expect(toneOf(host)).toBe("working");
+  expect(host.querySelector("[data-memory-setting] [role=status]")!.textContent).toBe(translate("en", "memoryPage.explains"));
+  expect(host.querySelector("[data-memory-last-turn]")).toBeNull();
+});
+
+for (const lang of ["en", "uk"] as const) for (const [name, answer] of [["unavailable", () => ({ enabled: true, status: "unavailable" })], ["refused", failed]] as const) {
+  test(`${lang}: settings ${name}: a known pause holds, and without one the page names no model`, async () => {
+    setLocale(lang);
+    /* The source's own row knows of the pause. */
+    const known = await settings(() => DRAINING, answer);
+    await known.open();
+    expectPaused(known.host, lang);
+    expect(known.host.querySelector("[data-memory-numbers]")).toBeNull();
+    act(() => root?.unmount()); document.body.innerHTML = "";
+    /* An earlier OpenAI reading knew of it, and the source has not said otherwise. */
+    let reads = 0;
+    const earlier = await settings(() => DRAINING, () => ++reads === 1 ? view("working", { reasons: ["memorySource"], provider: "openai" }) : answer());
+    await earlier.open();
+    await act(async () => { window.dispatchEvent(new Event("delegatus:provider-key-changed")); });
+    await settle();
+    expect(reads).toBe(2);
+    expectPaused(earlier.host, lang);
+    act(() => root?.unmount()); document.body.innerHTML = "";
+    /* Nobody has said whether picking runs. */
+    for (const source of [() => OFF, failed]) {
+      const { host, open } = await settings(source, answer);
+      await open();
+      expect(toneOf(host)).toBe("unknown");
+      expect(host.querySelector("[data-memory-page] [data-memory-reason]")!.textContent).toBe(translate(lang, "memoryPage.reason.unknown"));
+      expect(host.querySelector("[data-memory-page]")!.textContent).not.toMatch(/model|модел|OpenRouter|OpenAI/);
+      act(() => root?.unmount()); document.body.innerHTML = "";
+    }
+    root = undefined;
+  });
+}
+
+test("until the first settings answer the page says it is loading and names no model", async () => {
+  serve(() => new Promise(() => undefined));
+  const host = await render();
+  expect(host.querySelector("[data-memory-setting] [role=status]")!.textContent).toBe(translate("en", "common.loading"));
+  expect(host.textContent).not.toMatch(/model|OpenRouter/);
 });

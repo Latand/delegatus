@@ -1,4 +1,5 @@
 import { readEvidenceWithin } from "./evidence";
+import { readDeliveryProgress } from "./deliveryProgress";
 import { createHash } from "node:crypto";
 import type { AgentRegistry } from "@/lib/agent/registry";
 import type { ViewerConversationId } from "@/lib/accounts/migration/contracts";
@@ -25,6 +26,10 @@ export interface SendFailureNotice {
   attempts?: number;
   fallbackConversationId?: string | null;
   suppressSenderWake?: boolean;
+  /** Written with the alarm. The writer records only deliberate sends, so the
+   * sender owns this warning even after retention removes the original owner.
+   * Rows from earlier releases lack it and keep the owner-based reading. */
+  provenance?: "deliberate";
 }
 const COLLECTION = "send_failure_notices";
 const HARVEST_COLLECTION = "send_failure_notice_harvest_cursors";
@@ -53,6 +58,7 @@ export function decodeSendFailureNotice(value: unknown): SendFailureNotice | nul
     && (row.attemptedAt === undefined || (typeof row.attemptedAt === "string" && Number.isFinite(Date.parse(row.attemptedAt))))
     && (row.attempts === undefined || (Number.isSafeInteger(row.attempts) && row.attempts >= 0))
     && (row.suppressSenderWake === undefined || typeof row.suppressSenderWake === "boolean")
+    && (row.provenance === undefined || row.provenance === "deliberate")
     && (row.fallbackConversationId === undefined || row.fallbackConversationId === null || row.fallbackConversationId.startsWith("conversation_"))
     && (row.settledAt === null || (typeof row.settledAt === "string" && Number.isFinite(Date.parse(row.settledAt))))
     ? row as SendFailureNotice : null;
@@ -85,6 +91,12 @@ function collection(create: boolean): SqliteStateCollection<SendFailureNotice> |
   return store;
 }
 
+function noticeText(row: Pick<SendFailureNotice, "operationId" | "targetConversationId" | "resend">, state: "failed" | "uncertain", detail: string): string {
+  return [`Message delivery ${state === "uncertain" ? "unconfirmed" : "failed"}: ${row.operationId} → ${row.targetConversationId}.`, detail,
+    row.resend === "safe" ? "The original operation is fenced and will not be resent automatically. A new send is safe."
+      : "Arrival is unconfirmed. Verify the recipient before sending again; a second send could duplicate it."].join("\n");
+}
+
 export function recordSendFailureNotice(registry: AgentRegistry, operationId: string,
   state: "failed" | "uncertain", reason: string | null): void {
   const file = registry.deliverySnapshotForOperation(operationId);
@@ -97,15 +109,17 @@ export function recordSendFailureNotice(registry: AgentRegistry, operationId: st
     // sender warning would start another child turn and another notice.
     || owner.clientMessageId?.startsWith(seatMessageKeys.spawn)) return;
   const resend = state === "failed" && owner.terminalDisposition === "lost" ? "safe" : "verify-first";
-  const detail = (reason ?? "delivery could not be confirmed").slice(0, 500);
-  const text = [`Message delivery ${state === "uncertain" ? "unconfirmed" : "failed"}: ${operationId} → ${owner.conversationId}.`, detail,
-    resend === "safe" ? "The original operation is fenced and will not be resent automatically. A new send is safe."
-      : "Arrival is unconfirmed. Verify the recipient before sending again; a second send could duplicate it."].join("\n");
+  // Settlement clears the hold fence. Its recorded cause survives on the
+  // operation owner, alongside the proof that dispatch never began.
+  const preDispatchFailure = resend === "safe" && delivery?.attempts === 0 ? owner.primaryFailure?.reason : null;
+  const detail = (preDispatchFailure ?? reason ?? "delivery could not be confirmed").slice(0, 500);
+  const text = noticeText({ operationId, targetConversationId: owner.conversationId, resend }, state, detail);
   collection(true)!.boundedPatch(2, tx => {
     if (tx.get(operationId)) return;
     tx.put({ operationId, senderConversationId: origin.conversationId!, targetConversationId: owner.conversationId,
       reason: detail, resend, createdAt: new Date().toISOString(), state: "pending", recipientConversationId: null,
-      clientMessageId: `send_failure_${createHash("sha256").update(operationId).digest("hex")}`, text, settledAt: null });
+      clientMessageId: `send_failure_${createHash("sha256").update(operationId).digest("hex")}`, text, settledAt: null,
+      provenance: "deliberate" });
   });
 }
 
@@ -114,6 +128,12 @@ export function initializeSendFailureNotices(): void { collection(true); }
 
 export function readSendFailureNotice(operationId: string): SendFailureNotice | null {
   return collection(false)?.get(operationId) ?? null;
+}
+
+/** Whether the sender still has this operation's warning open. */
+export function sendFailureNoticeOpen(operationId: string): boolean {
+  const row = readSendFailureNotice(operationId);
+  return !!row && controllerActive(row);
 }
 
 /** Startup dispatch can precede the bounded alarm sweep. Resolve only this
@@ -132,10 +152,11 @@ export function sendFailureWarningSuppressed(registry: AgentRegistry, operationI
   // admitted warning is obsolete even after the original owner is compacted.
   if (alarm.state === "cancelled" || alarm.suppressSenderWake) return true;
   const original = registry.deliverySnapshotForOperation(alarm.operationId).deliveryOperationOwners[alarm.operationId];
-  // Legacy alarms carry no independent automatic-notice provenance. Once
-  // retention removes the owner, surface the unresolved alarm rather than
-  // allowing its already-admitted warning to start a finished child's turn.
-  return !original || !!original.clientMessageId?.startsWith(seatMessageKeys.spawn);
+  if (original) return !!original.clientMessageId?.startsWith(seatMessageKeys.spawn);
+  // The alarm's own provenance outlives owner retention: a deliberate send's
+  // warning still reaches its sender. Legacy alarms carry none, so their
+  // admitted warning is held rather than allowed to start a finished child.
+  return alarm.provenance !== "deliberate";
 }
 
 /** A canonical arrival retires only this operation's alarm. No input is written. */
@@ -144,6 +165,17 @@ export function cancelSendFailureNotice(operationId: string): void {
   const row = store?.get(operationId);
   if (!row || (row.state !== "pending" && row.state !== "failed")) return;
   update(row, { state: "cancelled", settledAt: new Date().toISOString() });
+}
+
+/** Whether this warning no longer stands: already decided elsewhere, or
+    contradicted by the engine's own echo of the message. The echo is read from
+    the delivery's progress record, so one that arrived before a restart, or
+    before the warning was written, still counts. */
+function noticeWithdrawn(operationId: string): boolean {
+  if (readSendFailureNotice(operationId)?.state !== "pending") return true;
+  if (!readDeliveryProgress([operationId]).get(operationId)?.engineEchoAt) return false;
+  cancelSendFailureNotice(operationId);
+  return true;
 }
 
 export function pendingSendFailureNotices(): SendFailureNotice[] {
@@ -272,7 +304,9 @@ export async function sweepSendFailureNotices(ports: SendFailureNoticePorts): Pr
     resolveFallback(row);
   };
   const surfaceMissingOwner = (row: SendFailureNotice, snapshot: ReturnType<AgentRegistry["deliverySnapshotForOperation"]>) => {
-    if (snapshot.deliveryOperationOwners[row.operationId]) return false;
+    // A deliberate alarm was written from a durable failed receipt; losing the
+    // owner to retention changes nothing its sender must hear.
+    if (snapshot.deliveryOperationOwners[row.operationId] || row.provenance === "deliberate") return false;
     if (!row.suppressSenderWake) {
       update(row, { state: "failed", suppressSenderWake: true, settledAt: new Date().toISOString(),
         reason: `Original delivery record unavailable; warning held for review; original failure: ${row.reason}`.slice(0, 500) });
@@ -317,29 +351,46 @@ export async function sweepSendFailureNotices(ports: SendFailureNoticePorts): Pr
       }
       return;
     }
+    if (noticeWithdrawn(row.operationId)) return;
     update(row, { attemptedAt: new Date().toISOString() });
-    // Pending notices use only the keyed durable projection here.
-    let projected: SendReceipt | null;
-    try { projected = sendReceiptFor(snapshot!, row.operationId); }
-    catch (error) { receiptFailure(row, error, "registry projection"); return; }
-    if (projected?.state === "delivered") { update(row, { state: "cancelled", settledAt: new Date().toISOString() }); return; }
-    // Preparation is shared by this page, but every pending obligation owns
-    // its durable retry budget. No keyed recovery or dispatch is safe until
-    // preparation succeeds; a timeout must still leave an actionable alarm.
-    let receipt: SendReceipt | null;
-    try { receipt = await step(() => ports.receipt(row.operationId)); }
-    catch (error) { ports.assertActive(); receiptFailure(row, error); return; }
-    ports.assertActive();
-    if (receipt?.state === "delivered") { update(row, { state: "cancelled", settledAt: new Date().toISOString() }); return; }
-    if (!receipt || receipt.state !== "failed") return;
-    let latest: SendReceipt | null;
-    try {
-      const current = ports.registry.deliverySnapshotForOperation(row.operationId);
-      if (surfaceMissingOwner(row, current)) return;
-      latest = sendReceiptFor(current, row.operationId);
+    // A deliberate alarm whose original owner retention removed has no
+    // receipt left to read; the failed receipt that wrote it stands.
+    if (snapshot!.deliveryOperationOwners[row.operationId]) {
+      // Pending notices use only the keyed durable projection here.
+      let projected: SendReceipt | null;
+      try { projected = sendReceiptFor(snapshot!, row.operationId); }
+      catch (error) { receiptFailure(row, error, "registry projection"); return; }
+      if (projected?.state === "delivered") { update(row, { state: "cancelled", settledAt: new Date().toISOString() }); return; }
+      // Preparation is shared by this page, but every pending obligation owns
+      // its durable retry budget. No keyed recovery or dispatch is safe until
+      // preparation succeeds; a timeout must still leave an actionable alarm.
+      let receipt: SendReceipt | null;
+      try { receipt = await step(() => ports.receipt(row.operationId)); }
+      catch (error) { ports.assertActive(); receiptFailure(row, error); return; }
+      ports.assertActive();
+      if (receipt?.state === "delivered") { update(row, { state: "cancelled", settledAt: new Date().toISOString() }); return; }
+      if (!receipt || receipt.state !== "failed") return;
+      let latest: SendReceipt | null;
+      try {
+        const current = ports.registry.deliverySnapshotForOperation(row.operationId);
+        if (surfaceMissingOwner(row, current)) return;
+        latest = sendReceiptFor(current, row.operationId);
+      }
+      catch (error) { receiptFailure(row, error, "registry projection"); return; }
+      if (latest?.state === "delivered") { update(row, { state: "cancelled", settledAt: new Date().toISOString() }); return; }
+      // Back in flight under its own key. No projection at all is retention
+      // during the read, which leaves a deliberate alarm standing.
+      if (latest && latest.state !== "failed") return;
+      /* The sender may have repeated the send under its own key since this row
+         was written, and that attempt can have ended without proof. Once handed
+         over the wording is fixed: a replay carries the same key and text. */
+      if (row.resend === "safe" && latest?.duplicateRisk && !row.recipientConversationId) {
+        const detail = (latest.reason ?? "delivery could not be confirmed").slice(0, 500);
+        const corrected = { ...row, reason: detail, resend: "verify-first" as const };
+        row = { ...corrected, text: noticeText(corrected, "uncertain", detail) };
+        update(row, { reason: row.reason, resend: row.resend, text: row.text });
+      }
     }
-    catch (error) { receiptFailure(row, error, "registry projection"); return; }
-    if (latest?.state === "delivered") { update(row, { state: "cancelled", settledAt: new Date().toISOString() }); return; }
     let recipient: ReturnType<SendFailureNoticePorts["recipient"]>;
     try { recipient = ports.recipient(row.recipientConversationId ?? row.senderConversationId); }
     catch (error) { receiptFailure(row, error, "recipient lookup"); return; }
@@ -368,6 +419,8 @@ export async function sweepSendFailureNotices(ports: SendFailureNoticePorts): Pr
       return;
     }
     if (original.kind !== "absent") return;
+    // An echo or a late receipt can have settled the row during the reads above.
+    if (noticeWithdrawn(row.operationId)) return;
     update(row, { recipientConversationId: recipient.conversationId });
     let result: { ok: boolean; status?: number; error?: string };
     try {

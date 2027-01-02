@@ -41,7 +41,7 @@ globalThis.fetch = (async (_input: RequestInfo | URL, init?: RequestInit) => {
   return { ok: true, status: 200, json: async () => view(true) } as Response;
 }) as unknown as typeof fetch;
 
-const { WorkspacesTab } = await import("./WorkspacesTab");
+const { ProjectChecklist, projectRows, WorkspacesTab } = await import("./WorkspacesTab");
 const { setWorkspacesForTests } = await import("./workspacesClient");
 
 const CLIENT = `w_${"c".repeat(32)}`;
@@ -160,4 +160,23 @@ test("New workspace refuses an empty name in the dialog, then creates at once wi
   expect(posts[0]).toMatchObject({ name: "Research", color: "coral", projects: ["scratch-notes"] });
   expect((posts[0] as { id: string }).id).toMatch(/^w_[0-9a-f]{32}$/);
   await act(async () => { release(); });
+});
+
+test("the checklist shows the catalog's names, tells unnamed projects apart, and each box toggles its own key", async () => {
+  const keys = ["1", "2", "3"].map((digit) => `repo-${digit.repeat(32)}`);
+  const names = ["Harbor Board", "Проєкт без назви", "Проєкт без назви (2)"];
+  const shown = { ...view(true), workspaces: [], catalog: { ready: true, projects: keys.map((project, index) => ({ project, displayName: names[index]!, smt: 0 })) } };
+  setLocale("uk");
+  const toggled: string[] = [];
+  await act(async () => {
+    const host = dom.document.createElement("div");
+    dom.document.body.appendChild(host);
+    root = createRoot(host as unknown as Element);
+    root.render(<ProjectChecklist view={shown} rows={projectRows(shown).rows} checked={new Set()} onToggle={(project) => toggled.push(project)} />);
+  });
+  const body = dom.document.body as unknown as HTMLElement;
+  expect([...body.querySelectorAll("[data-workspace-check-name]")].map((item) => item.textContent)).toEqual(names);
+  expect(body.textContent).not.toContain("repo-");
+  for (const box of body.querySelectorAll("[data-workspace-check] input")) await click(box);
+  expect(toggled).toEqual(keys);
 });

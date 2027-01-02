@@ -185,14 +185,44 @@ test("a send still follows routing once the placed account has no room left", as
   expect(registry.conversation(conversation.id)?.migration).toMatchObject({ targetId: ROUTED, phase: "requested" });
 });
 
-test("a send on an unbound project follows routing exactly as it always did", async () => {
+test("a send on an unbound project keeps the healthy account the conversation runs on", async () => {
   const { registry, conversation } = placedConversation();
-  quotas(registry, { [PLACED]: 40, [ROUTED]: 10 });
+  quotas(registry, { [PLACED]: 40, [ROUTED]: 90 });
+  const commands: string[] = [];
+
+  const result = await send(registry, conversation.id, commands);
+
+  expect(result).toMatchObject({ ok: true, structured: true, outcome: "queued" });
+  expect(commands).toEqual(["keep going"]);
+  const after = registry.conversation(conversation.id)!;
+  expect(after.migration).toBeNull();
+  expect(after.generations.at(-1)?.accountId).toBe(PLACED);
+  expect(registry.pendingDeliveries(conversation.id).filter((delivery) => delivery.state === "held")).toEqual([]);
+});
+
+test("a send on an unbound project still follows routing once its account is full", async () => {
+  const { registry, conversation } = placedConversation();
+  quotas(registry, { [PLACED]: 100, [ROUTED]: 10 });
   const commands: string[] = [];
 
   const result = await send(registry, conversation.id, commands);
 
   expect(result).toMatchObject({ ok: true, structured: true, outcome: "held" });
   expect(commands).toEqual([]);
-  expect(registry.conversation(conversation.id)?.migration).toMatchObject({ targetId: ROUTED });
+  expect(registry.conversation(conversation.id)?.migration).toMatchObject({ targetId: ROUTED, phase: "requested" });
+});
+
+test("a send carries out an engine-wide switch the operator made while the conversation was inactive", async () => {
+  const { registry, conversation } = placedConversation();
+  quotas(registry, { [PLACED]: 40, [ROUTED]: 10 });
+  registry.commitMigrationIntent({ engine: "codex", targetId: ROUTED, origin: "manual", requestId: "operator-switch",
+    expectedRevision: registry.engineRouting("codex").revision, scope: "active" });
+  expect(registry.conversation(conversation.id)?.migration).toBeNull();
+  const commands: string[] = [];
+
+  const result = await send(registry, conversation.id, commands);
+
+  expect(result).toMatchObject({ ok: true, structured: true, outcome: "held" });
+  expect(commands).toEqual([]);
+  expect(registry.conversation(conversation.id)?.migration).toMatchObject({ targetId: ROUTED, phase: "requested" });
 });

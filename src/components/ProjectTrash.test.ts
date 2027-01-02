@@ -25,14 +25,14 @@ test("project deletion loads and removes every conversation beyond the scheme ca
     const start = Number(url.searchParams.get("cursor") ?? "0");
     const items = catalog.slice(start, start + 100);
     const nextCursor = start + items.length < catalog.length ? String(start + items.length) : null;
-    return Response.json({ items, nextCursor, total: catalog.length });
+    return Response.json({ revision: "seen", items, nextCursor, total: catalog.length });
   };
 
   const complete = await loadProjectConversations("large project", fetcher);
   const failed = await deleteProjectFiles("large project", complete, fetcher);
 
-  expect(complete).toHaveLength(205);
-  expect(failed).toBe(0);
+  expect(complete.paths).toHaveLength(205);
+  expect(failed.ok).toBe(true);
   expect(deleted).toEqual(catalog.map((file) => file.path));
 });
 
@@ -53,9 +53,9 @@ test("project deletion preflights the uncapped targets before removing any trans
     return Response.json({ items: [], nextCursor: null, total: 0 });
   };
 
-  const failed = await deleteProjectFiles("large project", catalog, fetcher);
+  const failed = await deleteProjectFiles("large project", { revision: "seen", paths: catalog.map(row => row.path), retained: [] }, fetcher);
 
   expect(preflighted).toEqual(catalog.map((file) => file.path));
   expect(deleted).toEqual([]);
-  expect(failed).toBe(catalog.length);
+  expect(failed.ok).toBe(false);
 });

@@ -50,7 +50,8 @@ test.skipIf(process.platform !== "linux")("fresh pass processes resume a bounded
     expect(first.kept.map(row => row.reason)).toContain("pass-budget");
     const second = await runRetentionPass(h.record, h.inputs, h.options); h.ended();
     expect(second.errors).toEqual([]);
-    expect(second.removed.map(row => row.dir)).toEqual(h.dirs.slice(5, 8));
+    // The four a pass handles are all removals: the running release waits behind them.
+    expect(second.removed.map(row => row.dir)).toEqual(h.dirs.slice(5, 9));
     expect(fs.existsSync(h.dirs[0]!)).toBeTrue(); expect(fs.existsSync(h.dirs.at(-1)!)).toBeTrue();
     for (const dir of h.dirs.slice(1, 5)) expect(fs.existsSync(dir)).toBeTrue();
   } finally { read.mockRestore(); }

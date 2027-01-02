@@ -98,6 +98,19 @@ async function claudeProofs(target: Recipient, owners: DeliveryOperationOwner[],
   signal.throwIfAborted();
   const found: Proofs = new Map();
   const pending = new Map<typeof states[number], string[]>();
+  /* The broker settles an ordinary (non-native) Claude send by its echo: it
+     allocates the one transcript user record that matches the input's content
+     after its queue time, and stores that record's uuid. Every such delivery is
+     `inferred`, so without this a delivered Claude message could never read as
+     delivered (incident 2026-12-19). The allocation is proof only once the
+     recipient's own history holds that exact record with this payload, and no
+     other input of the session claims the same record. */
+  const inferred = new Map<string, { id: string; state: typeof states[number] }>();
+  const claimed = new Map<string, number>();
+  for (const state of states) {
+    if (state.delivered && state.engineMessageId) claimed.set(state.engineMessageId, (claimed.get(state.engineMessageId) ?? 0) + 1);
+  }
+  const unverifiedNative = states.some(state => state.nativeUnverified);
   for (const owner of owners) {
     const id = owner.command.operationId;
     const state = states.find(s => s.entry.id === (owner.batchId ?? id));
@@ -109,6 +122,8 @@ async function claudeProofs(target: Recipient, owners: DeliveryOperationOwner[],
     // Ledger replay validates session, process, writer and ordered membership.
     if (!state.native) {
       if (state.delivered && state.confirmation === "operation-bound" && state.engineMessageId) found.set(id, "claude-echo");
+      else if (state.delivered && state.confirmation === "inferred" && state.engineMessageId && !owner.batchId
+        && !unverifiedNative && claimed.get(state.engineMessageId) === 1) inferred.set(state.engineMessageId, { id, state });
     } else if (state.nativeResult?.inputUuids.includes(state.native.inputUuid)) found.set(id, "claude-result");
     else pending.set(state, [...pending.get(state) ?? [], id]);
   }
@@ -135,6 +150,29 @@ async function claudeProofs(target: Recipient, owners: DeliveryOperationOwner[],
       });
       for (const state of verified) for (const id of pending.get(state) ?? []) found.set(id, "claude-input");
     } catch { /* Independent result and echo records still stand. */ }
+  }
+  if (inferred.size) {
+    const seen = new Map<string, number>();
+    const verified = new Set<string>();
+    try {
+      // Only lines naming an allocated record are parsed.
+      const uuids = [...inferred.keys()];
+      await scan(target.path, signal, line => uuids.some(uuid => line.includes(uuid)), record => {
+        const user = claudeTranscriptUserFromRecord(record);
+        const candidate = user?.uuid ? inferred.get(user.uuid) : undefined;
+        if (!user?.uuid || !candidate) return;
+        seen.set(user.uuid, (seen.get(user.uuid) ?? 0) + 1);
+        const { entry, queuedAt } = candidate.state;
+        const timestamp = Date.parse(user.timestamp ?? "");
+        const queued = Date.parse(queuedAt ?? "");
+        const sameContent = user.contentDigest === entry.contentDigest
+          || (entry.content.images.length > 0 && user.imageCount === entry.content.images.length && user.text === entry.content.text);
+        if (user.prompt !== false && !user.nativeIdentityInvalid && sameContent
+          && Number.isFinite(timestamp) && Number.isFinite(queued) && timestamp >= queued) verified.add(user.uuid);
+      });
+      // A record copied under the same uuid is ambiguous and proves nothing.
+      for (const uuid of verified) if (seen.get(uuid) === 1) found.set(inferred.get(uuid)!.id, "claude-transcript");
+    } catch { /* A missing or changed history leaves these unconfirmed. */ }
   }
   return revision === await ledger.revision(target.session) ? found : new Map();
 }

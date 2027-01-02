@@ -46,12 +46,20 @@ export interface SeatTickReading {
   status: { headline: string; detail: string | null };
   /** The wake as one line for a surface that gives it only one: the next wake
       and the schedule while the tick is healthy, what holds the next wake back,
-      else the headline, which says why nothing is due. */
+      the schedule alone while a sent wake awaits its confirmation, else the headline, which says why nothing is due. */
   wakeLine: string;
   /** The last delivery the journal holds, for Details. */
   lastDelivery: string;
-  /** What holds the next wake back, in one clause, or null. */
+  /** What holds the next wake back, in one clause, or null. A sent wake whose
+      delivery nobody confirmed is not one: the tick settles it by itself, so
+      it stays in the tick's journal and is named on no surface. */
   blocker: string | null;
+  /** The next wake as the status row's value («in 4 min»), while the tick is
+      healthy; null in every other state, whose row names the state instead,
+      and while a sent wake stands unconfirmed, when no next wake is promised. */
+  next: string | null;
+  /** The next wake is due at the next check, so the row says that alone. */
+  nextDue: boolean;
   /** The record departs from the default, so Restore default has something to
       restore and a reason is owed for the next change. */
   offDefault: boolean;
@@ -81,6 +89,7 @@ const REASONS: Record<SeatTickWakeReasonKind, MessageKey> = {
   "capacity-critical": "seatTick.reason.capacityCritical",
   "operator-launch": "seatTick.reason.operatorLaunch",
   "legatus-message": "seatTick.reason.legatusMessage",
+  "seat-wakes": "seatTick.reason.seatWakes",
 };
 
 /** Every reason key, so the parity test can hold all of them in both locales. */
@@ -153,6 +162,12 @@ function outcomeWord(outcome: string, t: TFunction): string {
   return key ? t(key) : outcome;
 }
 
+/** The last wake was sent and its delivery has no confirmation yet. Nothing
+    names it, and nothing promises when the next wake is due while it stands. */
+function wakeUnconfirmed(answer: SeatTickSettingsAnswer): boolean {
+  return answer.state?.outstandingWake?.dispatch === "returned";
+}
+
 /** Repeated check failures take precedence over retained source diagnostics.
  * Otherwise show the outstanding send, retry guard, source or accounting gap. */
 function blockerOf(answer: SeatTickSettingsAnswer, confirming: boolean, now: number, t: TFunction): string | null {
@@ -162,10 +177,10 @@ function blockerOf(answer: SeatTickSettingsAnswer, confirming: boolean, now: num
   }
   const state = answer.state;
   if (!state) return null;
-  if (state.outstandingWake && !confirming) {
-    const age = seatTickAge(state.outstandingWake.preparedAt, now, t) ?? t("seatTick.unknown");
-    const dispatch = state.outstandingWake.dispatch;
-    if (dispatch === "returned") return t("seatTick.blocker.unconfirmed", { age });
+  const outstanding = state.outstandingWake;
+  if (outstanding && !confirming && outstanding.dispatch !== "returned") {
+    const age = seatTickAge(outstanding.preparedAt, now, t) ?? t("seatTick.unknown");
+    const dispatch = outstanding.dispatch;
     return dispatch
       ? t("seatTick.blocker.unresolvedDispatch", { age, dispatch: t(DISPATCH[dispatch]) })
       : t("seatTick.blocker.unresolved", { age });
@@ -262,6 +277,12 @@ function nextWakeValue(answer: SeatTickSettingsAnswer, blocker: string | null, n
     : t("seatTick.nextWake.inMin", { n: minutes });
 }
 
+/** The next wake falls on the next check: no wake landed yet, or its interval is spent. */
+function nextWakeDue(answer: SeatTickSettingsAnswer, now: number): boolean {
+  const last = answer.state?.lastWakeAt ? Date.parse(answer.state.lastWakeAt) : Number.NaN;
+  return !Number.isFinite(last) || last + answer.effective.wakeIntervalMinutes * 60_000 <= now;
+}
+
 function lastWakeValue(answer: SeatTickSettingsAnswer, now: number, t: TFunction): string {
   const state = answer.state;
   const wakeAge = seatTickAge(state?.lastWakeAt ?? null, now, t);
@@ -299,6 +320,7 @@ function statusDetail(
   }
   if (kind === "paused" || kind === "confirming") return null;
   const last = t("seatTick.status.lastWake", { value: lastWakeValue(answer, now, t) });
+  if (wakeUnconfirmed(answer)) return last;
   return `${last} · ${t("seatTick.status.nextWake", { value: nextWakeValue(answer, blocker, now, t) })}`;
 }
 
@@ -372,6 +394,8 @@ export function seatTickReading(
       lastDelivery: t("seatTick.unknown"),
       blocker: null,
       offDefault: false,
+      next: null,
+      nextDue: false,
     };
   }
   const answer = read.answer;
@@ -425,12 +449,15 @@ export function seatTickReading(
     line: t("seatTick.line", { summary }),
     sentence,
     status: { headline, detail },
-    wakeLine: kind === "healthy"
+    wakeLine: kind === "healthy" && !wakeUnconfirmed(answer)
       ? t("seatTick.status.wakeLine", { value: nextWakeValue(answer, blocker, now, t), every: interval })
-      : kind === "blocked" && detail ? detail : headline,
+      : kind === "blocked" && detail ? detail
+        : kind === "confirming" ? t("seatTick.status.wakes", { summary: t("seatTick.summary", { configured, actual: quiet }) }) : headline,
     lastDelivery: lastDeliveryOf(answer, now, t),
     blocker,
     offDefault: !effective.isDefault,
+    next: kind === "healthy" && !wakeUnconfirmed(answer) ? nextWakeValue(answer, blocker, now, t) : null,
+    nextDue: kind === "healthy" && !wakeUnconfirmed(answer) && nextWakeDue(answer, now),
   };
 }
 
@@ -588,4 +615,201 @@ export function maintenanceReading(
     cardTaskId: m.live?.taskId ?? last?.taskId ?? null,
     warning,
   };
+}
+
+/*
+ * The panel's root list (docs/design/seat-ticker-menu/build-brief.md §1.1):
+ * one row per section, each with its value in one short line. The values are
+ * what Save would store — the drafts — so an edit on a sub-page shows on its
+ * row the moment the operator steps back. The component maps these rows to
+ * buttons and keeps no wording rule of its own.
+ */
+
+export type SeatTickPageKey = "status" | "autonomy" | "turbo" | "wakes" | "orders" | "maintenance" | "curation" | "autoRotate" | "release" | "details";
+export type SeatTickPage = "root" | SeatTickPageKey;
+
+export interface SeatTickRootRow {
+  key: SeatTickPageKey;
+  title: string;
+  /** Empty when the row has nothing to say beyond its title (Details at rest). */
+  value: string;
+  tone: SeatTickTone;
+  /** A dot in a mode's own colour in place of the tone's. */
+  dot?: "autonomy" | "turbo";
+  /** No dot at all; the slot stays so the titles line up. */
+  noDot?: boolean;
+  /** The second line, on the auto-rotation row only. */
+  hint?: { text: string; warn: boolean };
+}
+
+export interface SeatTickRootInput {
+  record: SeatTickSettingsAnswer;
+  reading: SeatTickReading;
+  wakes: { enabled: boolean; interval: string };
+  /** Seat notes Save would keep. */
+  notes: number;
+  /** Orders the draft strikes out, by id. */
+  struckOrders: readonly string[];
+  autonomy: { enabled: boolean; hours: string };
+  storedAutonomy: { state: "off" | "timed" | "unlimited"; until: string | null };
+  turbo: { state: string; on: boolean; answer: SeatTickSettingsAnswer["turbo"] | null };
+  maintenance: { enabled: boolean; hours: string };
+  maintenanceView: MaintenanceReading | null;
+  curation: { enabled: boolean; hours: string };
+  autoRotate: { enabled: boolean; percent: string; hours: string };
+  release: { enabled: boolean; ask: boolean; changes: string; clearHold: boolean };
+}
+
+/** A typed field as the number Save would send, or the stored one while the
+    field holds something Save would be refused for. */
+function typed(value: string, fallback: number): number {
+  const parsed = Number(value.trim());
+  return value.trim() !== "" && Number.isFinite(parsed) ? parsed : fallback;
+}
+
+/** The operator's orders have something to show: some stand, or the list could not be read. */
+export function hasOrders(record: SeatTickSettingsAnswer | null): boolean {
+  return !!record?.orders && (record.orders.items === null || record.orders.items.length > 0);
+}
+
+export function seatTickRootRows(input: SeatTickRootInput, now: number, locale: string, t: TFunction): SeatTickRootRow[] {
+  const { record, reading } = input;
+  const off = t("seatTick.state.off");
+  const time = (iso: string | null) => seatTickLocalTime(iso, now, locale) ?? t("seatTick.unknown");
+  const rows: SeatTickRootRow[] = [];
+
+  /* 1. Status: the state, or the next wake while healthy, or the schedule
+     alone while a sent wake stands unconfirmed. */
+  const status = reading.state === "unknown" ? t("seatTick.unknown")
+    : reading.state === "paused" ? off
+      : reading.state === "blocked" ? t("seatTick.status.rootBlocked")
+        : reading.state === "stale" ? t("seatTick.status.rootStale")
+          : reading.state === "confirming" ? t("seatTick.status.rootConfirming")
+            : !reading.next ? seatTickIntervalWord(record.effective.wakeIntervalMinutes, t)
+              : reading.nextDue ? t("seatTick.nextWake.due")
+                : t("seatTick.status.rootNext", { value: reading.next });
+  rows.push({ key: "status", title: t("seatTick.nav.status"), value: status, tone: reading.tone });
+
+  /* 2. Full autonomy: the end Save would store. */
+  const autonomy = input.autonomy;
+  let autonomyValue = off;
+  if (autonomy.enabled) {
+    if (autonomy.hours === "keep") {
+      autonomyValue = input.storedAutonomy.state === "timed" ? t("seatTick.autonomy.rootUntil", { time: time(input.storedAutonomy.until) }) : t("seatTick.autonomy.rootUnlimited");
+    } else if (autonomy.hours === "unlimited") {
+      autonomyValue = t("seatTick.autonomy.rootUnlimited");
+    } else {
+      autonomyValue = t("seatTick.autonomy.rootUntil", { time: time(new Date(now + Number(autonomy.hours) * 3_600_000).toISOString()) });
+    }
+  }
+  rows.push({ key: "autonomy", title: t("seatTick.autonomy.head"), value: autonomyValue, tone: "muted", ...(autonomy.enabled ? { dot: "autonomy" as const } : {}) });
+
+  /* 3. Turbo: saved at once, so its value is the record's. */
+  const turbo = input.turbo;
+  const episode = turbo.answer?.episode ?? null;
+  const progress = turbo.answer?.progress;
+  let turboValue = off;
+  if (turbo.state === "disabled") turboValue = t("seatTick.state.unavailable");
+  else if (turbo.state === "switching" && progress) {
+    const done = progress.switched + progress.armed + progress.skipped + progress.failed;
+    turboValue = t("seatTick.turbo.rootSwitching", { done, total: done + progress.pending });
+  } else if (turbo.on) {
+    turboValue = episode?.until
+      ? t(episode.credits.approved ? "seatTick.turbo.rootUntilPaid" : "seatTick.turbo.rootUntil", { time: time(episode.until) })
+      : t("seatTick.turbo.rootUnlimited");
+  }
+  rows.push({ key: "turbo", title: t("seatTick.turbo.head"), value: turboValue, tone: "muted", ...(turbo.on ? { dot: "turbo" as const } : {}) });
+
+  /* 4. Wakes: the cadence Save would store, and the notes it would keep. */
+  const interval = seatTickIntervalWord(typed(input.wakes.interval, record.defaultWakeIntervalMinutes), t);
+  rows.push({
+    key: "wakes",
+    title: t("seatTick.wakesHead"),
+    value: !input.wakes.enabled ? off : input.notes > 0 ? t("seatTick.wakes.rootWithNotes", { interval, count: input.notes }) : interval,
+    tone: input.wakes.enabled ? "ok" : "muted",
+  });
+
+  /* 5. The operator's orders in force: how many Save would leave standing. */
+  if (hasOrders(record)) {
+    const items = record.orders?.items ?? null;
+    rows.push({
+      key: "orders",
+      title: t("seatTick.orders.head"),
+      value: items ? String(items.filter(order => !input.struckOrders.includes(order.id)).length) : t("seatTick.details.rootError"),
+      tone: items ? "ok" : "warn",
+    });
+  }
+
+  /* 6. Board maintenance. */
+  const maintenance = record.maintenance;
+  if (maintenance) {
+    const last = maintenance.lastRun;
+    const needYou = last && last.state !== "failed" && last.attentionCount > 0 ? last.attentionCount : 0;
+    const value = !input.maintenance.enabled ? off
+      : maintenance.live ? t("seatTick.state.running")
+        : last?.state === "failed" ? t("seatTick.state.failed")
+          : needYou > 0 ? t("seatTick.maintenance.rootNeedYou", { count: needYou })
+            : maintenance.waitingOn === "wakes-off" ? t("seatTick.state.paused")
+              : t("seatTick.everyHour", { n: typed(input.maintenance.hours, maintenance.intervalHours) });
+    const tone: SeatTickTone = !input.maintenance.enabled ? "muted" : needYou > 0 ? "warn" : input.maintenanceView?.tone ?? "ok";
+    rows.push({ key: "maintenance", title: t("seatTick.nav.maintenance"), value, tone });
+  }
+
+  /* 7. Role-memory curator. */
+  const curation = record.curation;
+  if (curation) {
+    const failed = curation.lastRun?.state === "failed" || !!curation.runsError;
+    const paused = curation.waitingOn === "wakes-off" || curation.waitingOn === "memory-off";
+    const value = !input.curation.enabled ? off
+      : curation.live ? t("seatTick.state.running")
+        : failed ? t("seatTick.state.failed")
+          : paused ? t("seatTick.state.paused")
+            : curation.waitingOn === "no-rules" ? t("seatTick.curation.rootNoRules")
+              : t("seatTick.everyHour", { n: typed(input.curation.hours, curation.intervalHours) });
+    const tone: SeatTickTone = !input.curation.enabled ? "muted" : failed ? "warn" : paused || curation.waitingOn === "no-rules" ? "muted" : "ok";
+    rows.push({ key: "curation", title: t("seatTick.nav.curation"), value, tone });
+  }
+
+  /* 8. Auto-rotation: «every 24 h» from the hours Save would store, and one
+     hint that says where the context trigger sits. */
+  const rotate = record.autoRotate;
+  if (rotate) {
+    const draft = input.autoRotate;
+    const hours = typed(draft.hours, rotate.maxAgeHours ?? rotate.defaultAgeHours ?? 6);
+    const percent = typed(draft.percent, rotate.thresholdPercent);
+    const value = !draft.enabled ? off
+      : hours > 0 ? t("seatTick.autoRotate.rootEveryHours", { n: hours })
+        : t("seatTick.autoRotate.rootAtPercent", { percent });
+    let hint: SeatTickRootRow["hint"];
+    if (draft.enabled) {
+      if (rotate.lastAttempt) hint = { text: t("seatTick.autoRotate.rootHintFailed", { time: time(rotate.lastAttempt.startedAt), next: time(rotate.lastAttempt.nextAttemptAt) }), warn: true };
+      else if (rotate.windowKnown === false) hint = { text: t("seatTick.autoRotate.rootHintWindowUnknown"), warn: true };
+      else if (rotate.compaction) hint = { text: t("seatTick.autoRotate.rootHintCompaction", { percent, compact: Math.round(rotate.compaction.compactAtTokens / 1000), rotate: Math.round(rotate.compaction.rotateAtTokens / 1000) }), warn: false };
+      else if (hours === 0) hint = { text: t("seatTick.autoRotate.rootHintPercentOnly"), warn: false };
+      else hint = { text: t("seatTick.autoRotate.rootHint", { percent }), warn: false };
+    }
+    const tone: SeatTickTone = rotate.lastAttempt || rotate.windowKnown === false ? "warn" : draft.enabled ? "ok" : "muted";
+    rows.push({ key: "autoRotate", title: t("seatTick.nav.autoRotate"), value, tone, ...(hint ? { hint } : {}) });
+  }
+
+  /* 9. Releases. */
+  const release = record.release;
+  if (release?.available) {
+    const draft = input.release;
+    const mismatch = release.status.observation?.reason === "release-version-mismatch";
+    const observation = release.status.observation;
+    const target = typed(draft.changes, release.minChanges);
+    const value = !draft.enabled ? off
+      : mismatch ? t("seatTick.release.rootMismatch")
+        : release.status.live ? t("seatTick.state.running")
+          : release.status.hold && !draft.clearHold ? t("seatTick.state.paused")
+            : observation ? t(draft.ask ? "seatTick.release.rootSummaryAsk" : "seatTick.release.rootSummaryAuto", { count: observation.count, target })
+              : t(draft.ask ? "seatTick.release.rootAsk" : "seatTick.release.rootAuto");
+    rows.push({ key: "release", title: t("seatTick.release.head"), value, tone: mismatch ? "warn" : !draft.enabled ? "muted" : "ok" });
+  }
+
+  /* 10. Details: says something only when a store could not be read. */
+  const readError = !!record.stateError || !!record.journalError;
+  rows.push({ key: "details", title: t("seatTick.details"), value: readError ? t("seatTick.details.rootError") : "", tone: readError ? "warn" : "muted", ...(readError ? {} : { noDot: true }) });
+  return rows;
 }

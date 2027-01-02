@@ -273,12 +273,13 @@ test("an incomplete production allocation keeps old bytes until a later full sam
     const ports = { scan: () => ({ ownNamespace: null, processes: [] }), references: async () => true };
     expect(await runAttemptTempSweep(ports, { NODE_ENV: "test", LLV_TEMP_SWEEP: "on" })).not.toBeNull();
     expect(store.owner(first)?.bytes).toBe(8 * 1024 ** 3);
-    expect(measured).toEqual([[first, second]]);
+    // Only due roots are sampled. The second root's sample is still fresh.
+    expect(measured).toEqual([[first]]);
     clock.mockReturnValue(NOW + 61_000);
     complete = true;
     expect(await runAttemptTempSweep(ports, { NODE_ENV: "test", LLV_TEMP_SWEEP: "on" })).not.toBeNull();
     expect(measured).toHaveLength(2);
-    expect(measured.map(paths => [...paths].sort())).toEqual([[first, second].sort(), [first, second].sort()]);
+    expect(measured.map(paths => [...paths].sort())).toEqual([[first], [first, second].sort()]);
     expect(store.owner(first)?.bytes).toBe(9 * 1024 ** 3);
     expect(store.owner(second)?.bytes).toBe(3 * 1024 ** 3);
   } finally {
@@ -2233,6 +2234,37 @@ for (const source of ["manifest", "active", "history"] as const) {
     } finally { f.close(); }
   });
 }
+
+test.each(["pin", "partial"] as const)("bound quarantine replay preserves the inode on %s refusal", async kind => {
+  const f = await lostTrashFixture("manifest");
+  try {
+    fs.renameSync(f.trash, f.directory);
+    f.store.register({ directory: f.directory, pipelineId: f.pipeline.id, launchId: "retention-launch",
+      retainUntilClose: true, createdAt: NOW - 4 * 86400_000 });
+    f.store.queueTrashIntent(f.directory, f.identity);
+    fs.renameSync(f.directory, f.trash);
+    if (kind === "pin") plantKeepMarker(path.join(f.trash, ".delegatus-keep"), "pinned");
+    // A scheduled replay only visits the root after the paged manifest
+    // observer establishes its binding. Leave it off the unrelated due page.
+    const report = await f.run({ scheduledOnly: true, remove: async (_: string, _guard: unknown, _dispatch: unknown, started: () => void) => {
+      started();
+      throw new Error("interrupted during removal");
+    } });
+    expect(report.removed).toBe(0);
+    if (kind === "partial") {
+      expect(report.errors, JSON.stringify(report.outcomes)).toBe(1);
+      f.retained();
+      return;
+    }
+    expect(fs.existsSync(f.directory), JSON.stringify(report.outcomes)).toBeTrue();
+    const restored = fs.statSync(f.directory);
+    expect(restored.dev + ":" + restored.ino).toBe(f.identity);
+    expect(fs.readFileSync(path.join(f.directory, ".delegatus-keep"), "utf8")).toBe("pinned");
+    expect(fs.existsSync(f.journal)).toBeFalse();
+    expect(f.store.recoveredTrash(f.directory)).toBeFalse();
+    expect((await f.tick()).removed).toBe(0);
+  } finally { f.close(); }
+});
 
 test("manifest recovered quarantine honors the ledger permission retry time while another due root retires", async () => {
   const f = await lostTrashFixture("manifest");

@@ -10,6 +10,7 @@ afterAll(() => fs.rmSync(sandbox, { recursive: true, force: true }));
 const { viewerMcpBindings } = await import("./bindings");
 const { createMcpToolService, MemoryMcpReceiptStore } = await import("./server");
 const { learnedRulesBlock, roleMemoryCollection, projectView } = await import("@/lib/memory/roleStore");
+const { ADMITTED_LESSONS, REFUSED_LESSONS } = await import("@/lib/memory/lessonCases.fixture");
 
 const project = "seat-lessons";
 const conversationId = "seat";
@@ -68,7 +69,7 @@ test("seat defects steer to a board task and leave neither rules nor problem sig
   const before = roleMemoryCollection()?.snapshot() ?? [];
   for (const args of [
     { lesson: lesson("The activity signal is broken and reports stalled agents while they work.") },
-    { lesson: lesson("Check src/activity.ts before reporting an agent as stalled.") },
+    { lesson: lesson("The activity check in src/activity.ts reads only the catalog.") },
     { problem: { statement: "The activity signal is broken.", evidence: "A working transcript was reported stalled." } },
   ]) {
     const result = await call(args);
@@ -140,4 +141,33 @@ test("designation is read again on the next call after revocation", async () => 
   seats.length = 0;
   expect(await call({ lesson: lesson("Present reviewed prototypes before starting implementation.") }, api)).toMatchObject({ ok: false, details: { code: "LESSON_NOT_A_SEAT" } });
   expect(roleMemoryCollection()!.snapshot()).toEqual(before);
+});
+
+test("a seat stores every working way, those that name a script included", async () => {
+  for (const [, admitted, scope] of ADMITTED_LESSONS) {
+    expect(await call({ lesson: lesson(admitted, scope) })).toMatchObject({ ok: true, left: [{ state: "active" }] });
+  }
+  const stored = projectView(project).scopes.flatMap(scope => scope.active).map(entry => entry.rule);
+  expect(stored.sort()).toEqual(ADMITTED_LESSONS.map(([, admitted]) => admitted).sort());
+});
+
+test("a seat's refused statements store nothing", async () => {
+  const before = roleMemoryCollection()?.snapshot() ?? [];
+  for (const [, refused, scope, code] of REFUSED_LESSONS) {
+    expect(await call({ lesson: lesson(refused, scope) })).toMatchObject({ ok: false, details: { code } });
+  }
+  expect(roleMemoryCollection()?.snapshot() ?? []).toEqual(before);
+});
+
+test("a failure stated in the rule is steered to why, and the rewrite that names a script is stored", async () => {
+  const [, failure, scope] = REFUSED_LESSONS.find(([id]) => id === "R4")!;
+  const refused = await call({ lesson: lesson(failure, scope) });
+  if (refused.ok) throw Error("accepted a statement of failure");
+  expect(refused.error).toContain("put what failed in why");
+  const left = await call({ lesson: lesson("Run heavy checks through scripts/gate-slot.sh so they get their own memory scope.", "project") });
+  expect(left).toMatchObject({ ok: true });
+  const id = projectView(project).scopes.flatMap(entry => entry.active)[0]!.id;
+  const better = "Run every heavy check, builds included, through scripts/gate-slot.sh.";
+  expect(await call({ rewrite: { id, rule: better, why } })).toMatchObject({ ok: true, left: [{ id, action: "rewrite" }] });
+  expect(learnedRulesBlock(project, "orchestrator")).toContain(better);
 });

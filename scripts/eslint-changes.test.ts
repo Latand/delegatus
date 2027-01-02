@@ -45,6 +45,20 @@ test("a deleted file is ignored without linting the checkout", async () => {
   const f = fixture(); rmSync(path.join(f.root, "old.js")); f.write("unselected.js", "missing();\n");
   expect(await lintChanges(f.root, f.base, ["old.js"])).toEqual({ introduced: [], baseErrors: 0 });
 });
+test("with a tree, a file is linted as that tree holds it", async () => {
+  const f = fixture();
+  const stage = () => { execFileSync("git", ["add", "new.js"], { cwd: f.root }); return execFileSync("git", ["write-tree"], { cwd: f.root, encoding: "utf8" }).trim(); };
+  f.write("new.js", "missing();\n");
+  const broken = stage();
+  f.write("new.js", "export const used = 1;\n");
+  const clean = stage();
+  const lint = async (tree?: string) => (await lintChanges(f.root, f.base, ["old.js", "new.js"], tree)).introduced.map(site => [site.file, site.ruleId]);
+  expect(await lint()).toEqual([]); expect(await lint(clean)).toEqual([]);
+  expect(await lint(broken)).toEqual([["new.js", "no-undef"]]);
+  rmSync(path.join(f.root, "new.js"));
+  expect(await lint()).toEqual([]); expect(await lint(clean)).toEqual([]);
+  expect(await lint(broken)).toEqual([["new.js", "no-undef"]]);
+});
 test("missing base and ESLint config crashes fail closed", async () => {
   const f = fixture();
   await expect(lintChanges(f.root, "missing-base", ["old.js"])).rejects.toThrow();

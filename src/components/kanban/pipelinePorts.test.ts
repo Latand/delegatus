@@ -43,6 +43,13 @@ test("pause and resume predict the record the engine writes; other actions predi
   expect(withFinishesTask(lane({ finishesTaskIds: ["t-1"] }), "t-1", false).finishesTaskIds).toEqual([]);
 });
 
+test.each(["pause", "account"] as const)("resume predicts no running lane while the %s stop still settles", reason => {
+  const attempt = { n: 1, state: "running", suspension: { reason, detail: "stopped", requestedAt: "2026-10-16T10:00:00.000Z" } };
+  const stopped = lane({ state: "paused", pausedState: "running", cursor: { stageId: "build", state: "running" },
+    runs: [{ stageId: "build", attempts: [attempt] }] } as unknown as Partial<Pipeline>);
+  expect(predictedPauseResume(stopped, "resume")).toBeNull();
+});
+
 test("a predicted pause is drawn before the request and confirmed by its echo", async () => {
   drawn.length = 0;
   const held = holdFetch();
@@ -89,4 +96,10 @@ test("the finishes-the-task check says it at once, hands the port the flipped re
   await done;
   expect(shown.at(-1)).toEqual([translate("en", "pipelineBlock.finish.failed", { title: "Ship it", error: "store busy" }), true]);
   expect(sent).toHaveLength(1);
+});
+
+test("resume has no optimistic running state while a stopped turn is awaiting settlement", () => {
+  const paused = lane({ state: "paused", pausedState: "running",
+    cursor: { stageId: "build", state: "running" }, runs: [{ stageId: "build", attempts: [{ suspension: { reason: "pause" } }] }] } as unknown as Partial<Pipeline>);
+  expect(predictedPauseResume(paused, "resume", "2026-10-16T10:01:00.000Z")).toBeNull();
 });

@@ -1,3 +1,4 @@
+import { attemptConversation } from "@/components/pipelines/pipelineModel";
 import type { ClearedNeed } from "@/components/attention/needReason";
 import type { DismissedBy } from "@/lib/attention/dismissalTypes";
 import { attemptAnswers, laneAnswers, stageResultLine } from "@/lib/pipelines/answers";
@@ -134,6 +135,7 @@ export function taskChronology(input: ChronologyInput): ChronologyEntry[] {
       const kind = laneStopKind(pipeline)!.kind;
       const at = ms(attempt?.completedAt) ?? ms(attempt?.report?.at) ?? ms(attempt?.startedAt) ?? createdAt ?? 0;
       const detail = (attempt?.error ?? pipeline.stateDetail ?? "").replace(PUBLICATION_TAIL, "").trim();
+      const conversation = stop.stageId ? attemptConversation(pipeline, stop.stageId, attempt) : null;
       entries.push({
         key: `${id}:stop:${stop.stageId ?? "lane"}:${attempt?.n ?? 0}`,
         kind: "attempt-stopped",
@@ -144,7 +146,7 @@ export function taskChronology(input: ChronologyInput): ChronologyEntry[] {
         stop: true,
         stopKind: kind,
         ...(detail ? { detail } : {}),
-        ...(attempt && (attempt.agentPath || attempt.conversationId) ? { conversation: { path: attempt.agentPath, conversationId: attempt.conversationId } } : {}),
+        ...(conversation ? { conversation: { path: conversation.agentPath, conversationId: conversation.conversationId } } : {}),
       });
     }
     for (const answer of pipeline.decisionAnswers ?? []) {

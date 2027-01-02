@@ -128,9 +128,9 @@ async function exchange(clientId: string, code: string, verifier: string, extra:
   return { status: response.status, body: await response.json() as Record<string, unknown> };
 }
 
-async function refresh(clientId: string, refreshToken: string) {
+async function refresh(clientId: string, refreshToken: string, scope?: string) {
   const response = await tokenEndpoint(request("/oauth/token", { method: "POST", headers: FORM,
-    body: form({ grant_type: "refresh_token", refresh_token: refreshToken, client_id: clientId, resource: RESOURCE }) }));
+    body: form({ grant_type: "refresh_token", refresh_token: refreshToken, client_id: clientId, resource: RESOURCE, ...(scope && { scope }) }) }));
   return { status: response.status, body: await response.json() as Record<string, unknown> };
 }
 
@@ -155,12 +155,12 @@ describe("discovery", () => {
     const resource = await protectedResourceMetadata(request("/.well-known/oauth-protected-resource/api/observer/mcp")).json();
     const server = await authorizationServerMetadata(request("/.well-known/oauth-authorization-server")).json();
     expect(performance.now() - started).toBeLessThan(1000);
-    expect(resource).toMatchObject({ resource: RESOURCE, authorization_servers: [ORIGIN], scopes_supported: ["delegatus.read"] });
+    expect(resource).toMatchObject({ resource: RESOURCE, authorization_servers: [ORIGIN], scopes_supported: ["delegatus.read", "delegatus.act"] });
     expect(server).toMatchObject({
       issuer: ORIGIN, authorization_endpoint: `${ORIGIN}/oauth/authorize`, token_endpoint: `${ORIGIN}/oauth/token`,
       registration_endpoint: `${ORIGIN}/oauth/register`, revocation_endpoint: `${ORIGIN}/oauth/revoke`,
       code_challenge_methods_supported: ["S256"], token_endpoint_auth_methods_supported: ["none"],
-      client_id_metadata_document_supported: true, scopes_supported: ["delegatus.read", "offline_access"],
+      client_id_metadata_document_supported: true, scopes_supported: ["delegatus.read", "delegatus.act", "offline_access"],
     });
   });
 
@@ -182,7 +182,7 @@ describe("discovery", () => {
     if (verdict.ok) return;
     expect(verdict.response.status).toBe(401);
     expect(verdict.response.headers.get("www-authenticate"))
-      .toBe(`Bearer resource_metadata="${ORIGIN}/.well-known/oauth-protected-resource/api/observer/mcp", scope="delegatus.read"`);
+      .toBe(`Bearer resource_metadata="${ORIGIN}/.well-known/oauth-protected-resource/api/observer/mcp", scope="delegatus.read delegatus.act"`);
   });
 });
 
@@ -371,14 +371,33 @@ describe("authorization code flow", () => {
     expect(bearerStatus(access)).toBe(401);
   });
 
-  test("scope: no scope means read, unknown scopes are refused", () => {
+  test("scope: no scope means read, management carries read, unknown scopes are refused", () => {
     expect(grantedScope(undefined)).toBe("delegatus.read");
     expect(grantedScope("offline_access")).toBe("delegatus.read offline_access");
+    expect(grantedScope("delegatus.act offline_access")).toBe("delegatus.read delegatus.act offline_access");
+    expect(grantedScope("delegatus.act delegatus.manage")).toBeNull();
+    expect(grantedScope("delegatus.manage offline_access")).toBe("delegatus.read delegatus.manage offline_access");
     expect(grantedScope("delegatus.read admin")).toBeNull();
   });
 });
 
 describe("tokens", () => {
+  test("refresh can relinquish actions for the entire grant, and cannot restore them", async () => {
+    const clientId = await register();
+    const { verifier, challenge } = pkce();
+    const redirect = await consent(member, clientId, challenge, "allow", { scope: "delegatus.act offline_access" });
+    const first = await exchange(clientId, redirect.searchParams.get("code")!, verifier);
+    const read = await refresh(clientId, String(first.body.refresh_token), "delegatus.read");
+    expect(read.body.scope).toBe("delegatus.read");
+    for (const token of [first.body.access_token, read.body.access_token]) {
+      const current = verifyObserverBearer(request("/api/observer/mcp", { method: "POST", headers: { authorization: `Bearer ${token}` } }), ORIGIN, now);
+      expect(current.ok && current.grant.scope).toBe("delegatus.read");
+    }
+    const next = String(read.body.refresh_token);
+    expect((await refresh(clientId, next, "delegatus.act")).body.error).toBe("invalid_scope");
+    expect((await refresh(clientId, next)).body.scope).toBe("delegatus.read");
+  });
+
   test("refresh rotates; reusing a spent refresh token is invalid_grant and ends the whole grant", async () => {
     const first = await connect();
     const rotated = await refresh(first.clientId, first.refresh);

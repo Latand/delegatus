@@ -94,7 +94,11 @@ async function patchPipelineRecord(id: string, body: PatchPipelineRequest): Prom
 /** The record a pause or a resume leaves, as the engine writes it; null for any other action. */
 export function predictedPauseResume(pipeline: Pipeline, action: string, now = new Date().toISOString()): Pipeline | null {
   if (action === "pause" && pipeline.state !== "paused" && pipeline.state !== "draft") return { ...pipeline, pausedState: pipeline.state, state: "paused", pausedAt: now };
-  if (action === "resume" && pipeline.state === "paused") return { ...pipeline, state: pipeline.pausedState ?? "running", pausedState: null, resumedAt: now };
+  if (action === "resume" && pipeline.state === "paused") {
+    const attempt = pipeline.cursor && pipeline.runs.find(run => run.stageId === pipeline.cursor?.stageId)?.attempts.at(-1);
+    if (attempt?.suspension) return null;
+    return { ...pipeline, state: pipeline.pausedState ?? "running", pausedState: null, resumedAt: now };
+  }
   return null;
 }
 

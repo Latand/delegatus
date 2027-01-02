@@ -1,3 +1,4 @@
+import { darwinAttemptScan } from "@/lib/runtime/attemptDarwinScan";
 import fs from "node:fs";
 import path from "node:path";
 import { agentRegistry } from "@/lib/agent/registry";
@@ -28,6 +29,8 @@ export type CleanerSweepResult = CleanerSlice & { next: string | null; more: boo
   /** Fingerprint of the bounded evidence frontier left for the next slice. */
   progress?: string;
   deferred?: number;
+  /** Roots this scratch page removed; in dry-run mode, would have removed. */
+  removed?: number;
   /** Running processes could not be read, so no removal can be proven. */
   ownersUnreadable?: true;
   /** How long the sweep worker held this slice, set by its parent. */
@@ -39,6 +42,7 @@ export const OWNERS_UNREADABLE_HOLD = "process owners unreadable; items they may
 
 function productionScan(directories: readonly string[]) {
   if (retentionUnderTest()) throw new Error("disk cleaner tests must supply a private process scan");
+  if (process.platform === "darwin") return darwinAttemptScan(directories);
   const view = retentionProcessScan(path.dirname(directories[0]!));
   if (view.uncertain?.length) {
     // Keep only the operation and errno. The process id and paths stay private.
@@ -91,7 +95,11 @@ export async function runCleanerSweep(request: CleanerSweepRequest, ports: {
   // item is asked again with a fresh inventory: one process that cannot be
   // read no longer ends the pass, and nothing it may hold is removed.
   const scan: AttemptTempSweepOptions["scan"] = directories => {
-    try { return read(directories); }
+    try {
+      const result = read(directories);
+      if (result.unverified && result.reason) unreadable ??= result.reason;
+      return result;
+    }
     catch (error) {
       if (!(error instanceof ProcessOwnersUnreadable)) throw error;
       if (!unreadable) console.error("[disk cleaner] owner unreadable; holding its items", error.message);
@@ -140,7 +148,7 @@ export async function runCleanerSweep(request: CleanerSweepRequest, ports: {
         attemptTempAuthority(owner, inventory, ports.now ?? Date.now, 0, "scratch"),
       ]);
       const checkouts = [...new Set([...(attempt.checkouts ?? []), ...(scratch.checkouts ?? [])])];
-      return { ...attempt, ...(checkouts.length ? { checkouts } : {}),
+      return { ...attempt, missingCheckouts: scratch.missingCheckouts, ...(checkouts.length ? { checkouts } : {}),
         isCurrent: () => attempt.isCurrent() && scratch.isCurrent() };
     };
     const inUse = scratchRootUseCheck();
@@ -174,6 +182,7 @@ export async function runCleanerSweep(request: CleanerSweepRequest, ports: {
     // Skipping to the end here would repeatedly starve its fifteen neighbours.
     const last = untouched ? page[Math.max(0, page.findIndex(row => row.directory === untouched.directory) - 1)] : page.at(-1);
     const more = !!untouched || page.length === 16;
-    return { kept, errors: report?.errors ?? 0, ...(errorDetails.length ? { errorDetails } : {}), next: more ? last?.directory ?? null : null, more };
+    return { kept, errors: report?.errors ?? 0, ...(errorDetails.length ? { errorDetails } : {}), next: more ? last?.directory ?? null : null, more,
+      removed: report?.removed ?? 0 };
   } finally { store.close(); }
 }

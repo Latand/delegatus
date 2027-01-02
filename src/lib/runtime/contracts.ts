@@ -266,6 +266,10 @@ export interface RuntimeRetirementClaim {
   process: import("@/lib/processIdentity").ProcessIdentity;
 }
 
+/** The longest reason a failed delivery or launch keeps: room for a refusal
+    code and the five processes it may name. */
+export const DELIVERY_REASON_LIMIT = 1_200;
+
 /** The journal's original refusal, retained beside the canonical settlement reason. */
 export interface RuntimeDeliveryFailure { status: "failed" | "rejected"; reason: string | null }
 export function normalizeRuntimeDeliveryFailure(value: unknown): RuntimeDeliveryFailure | undefined {
@@ -275,7 +279,11 @@ export function normalizeRuntimeDeliveryFailure(value: unknown): RuntimeDelivery
     ? { status: failure.status, reason: failure.reason?.slice(0, 2048) ?? null } : undefined;
 }
 
+export const INPUT_WINDOW_RECHECK_MS = 30_000;
+
 export interface RuntimeOperationReceipt {
+  /** Computed on read, without rewriting the queued receipt on a timer. */
+  inputWindowOverdue?: true;
   redirectedTo?: { operationId: string; conversationId: string };
   /** Exclusive automatic teardown authority, held until actuation ends. */
   retirementClaim?: RuntimeRetirementClaim | null;
@@ -338,6 +346,18 @@ export interface RuntimeOperationReceipt {
 }
 export type RuntimeReceipt = RuntimeOperationReceipt;
 
+/** A window annotation can be the sole transition since admission. A claim
+ * followed by any requeue costs at least two revisions, even if it carries
+ * the same wait reason. Keep older ambiguous receipts fenced. */
+export function pristineJournalAdmission(receipt: {
+  kind?: string; status: string; revision?: number; reason?: string | null; deliveryUnverified?: boolean;
+} | null | undefined): boolean {
+  if (!receipt || receipt.deliveryUnverified === true || receipt.reason === "delivery-auto-retry") return false;
+  if (receipt.revision === 1) return receipt.status === "pending" || receipt.status === "queued";
+  return receipt.revision === 2 && receipt.kind === "send" && receipt.status === "queued"
+    && receipt.reason === "input-window-full" && receipt.deliveryUnverified === false;
+}
+
 /** `interrupt-then-turn-started`: the running turn was interrupted and this
     message started the next one (docs/design/copilot-engine.md 3.4). */
 export type RuntimeDeliveryMode = "interrupt-then-turn-started";
@@ -362,8 +382,8 @@ export interface RuntimeTransitionOptions {
   retirementClaim?: RuntimeRetirementClaim;
   /** Compare-and-set fence evaluated inside the journal write transaction. */
   fromStatuses?: readonly RuntimeReceiptStatus[];
-  /** A dead-host failure is safe only while the original admission is still
-      untouched. Checked atomically against the journal receipt revision. */
+  /** A dead-host failure is safe only while the admission remains unclaimed.
+      Checked atomically against the journal receipt revision. */
   requirePristineAdmission?: boolean;
   /** A pristine recipient-expiry fence is refused when its admitted inject
       writer has been replaced. Checked with the receipt CAS in the journal. */
@@ -614,6 +634,9 @@ export interface RuntimeAnswerCommand extends RuntimeCommandBase {
   kind: "answer";
   attentionId: string;
   resolution: unknown;
+  /** Who answered, stamped by the admission surface. Absent on answers
+      journaled before it was recorded. */
+  origin?: MessageOrigin;
 }
 
 export interface RuntimeSpawnCommand extends RuntimeCommandBase {
@@ -1064,21 +1087,24 @@ export interface DeploymentWorkItem {
   hostKey: string | null;
   stage: { pipelineId: string; stageId: string | null; attempt: number | null } | null;
   owner: "structured startup" | "pipeline controller" | "review flow" | "operator";
-  state: "recovered" | "owed" | "given_up";
+  state: "recovered" | "owed" | "given_up" | "closed";
+  /** Identifies an unresolved row across preview reordering and late recovery. */
+  rowId?: string;
   reason: string;
 }
 
 export interface DeploymentWorkVerdict {
   noRestart?: true;
-  state: "observing" | "recovered" | "needs_decision";
+  state: "observing" | "recovered" | "needs_decision" | "closed";
   cutAt: string;
   deadlineAt: string;
   settledAt: string | null;
   recovered: number;
   owed: number;
   givenUp: number;
+  closed?: number;
   inventoryError?: string;
-  /** A bounded sample, with unresolved identities first. */
+  /** Status replies expand the stored preview to every counted identity, unresolved first. */
   items: DeploymentWorkItem[];
   /** Relative to the installation state directory. */
   inventory: string;
@@ -1169,24 +1195,29 @@ export function viewerDeploymentListLimit(limit?: number): number {
 
 /** Stable keyset cursor; creation time is immutable across deployment updates. */
 export function viewerDeploymentListCursor(startedAt: number, id: string, legacySnapshot = false): string {
-  return Buffer.from(JSON.stringify([1, startedAt, id, ...(legacySnapshot ? ["snapshot"] : [])])).toString("base64url");
+  return Buffer.from(JSON.stringify([2, startedAt, id, ...(legacySnapshot ? ["snapshot"] : [])])).toString("base64url");
 }
 
-export function parseViewerDeploymentListCursor(cursor?: string): [number, string, boolean] | null {
+/** A v1 cursor carries a key from the rounded julianday ordering; continuing
+    it under exact milliseconds can skip a row, so paging restarts instead. */
+export const VIEWER_DEPLOYMENT_CURSOR_RESTART = "deployment list cursor predates exact-time ordering; restart pagination";
+
+/** The fourth field marks v1 cursors that predate exact-time SQLite ordering. */
+export function parseViewerDeploymentListCursor(cursor?: string): [number, string, boolean, boolean] | null {
   if (cursor === undefined) return null;
   try {
     if (typeof cursor !== "string" || cursor.length > 2048 || !/^[A-Za-z0-9_-]+$/.test(cursor)) throw new Error();
     const value: unknown = JSON.parse(Buffer.from(cursor, "base64url").toString());
-    if (!Array.isArray(value) || (value.length !== 3 && !(value.length === 4 && value[3] === "snapshot")) || value[0] !== 1 || !Number.isSafeInteger(value[1])
+    if (!Array.isArray(value) || (value.length !== 3 && !(value.length === 4 && value[3] === "snapshot")) || (value[0] !== 1 && value[0] !== 2) || !Number.isSafeInteger(value[1])
       || typeof value[2] !== "string" || !value[2] || value[2].length > 512) throw new Error();
-    return [value[1], value[2], value[3] === "snapshot"];
+    return [value[1], value[2], value[3] === "snapshot", value[0] === 1];
   } catch { throw new Error("deployment list cursor is invalid"); }
 }
 
 /** One keyset page of an in-memory ledger, newest first: the snapshot of an
     older host and the ledger of a checkout install page the way the host's
     journal does. */
-export function viewerDeploymentPage(rows: ViewerDeploymentStatus[], limit: number, cursor: [number, string, boolean] | null,
+export function viewerDeploymentPage(rows: ViewerDeploymentStatus[], limit: number, cursor: [number, string, boolean, boolean] | null,
   compact = false, legacySnapshot = false): Pick<ViewerDeploymentList, "deployments" | "nextCursor" | "hasMore"> {
   const after = rows.slice()
     .sort((a, b) => viewerDeploymentStartedAt(b) - viewerDeploymentStartedAt(a) || b.deploymentId.localeCompare(a.deploymentId))

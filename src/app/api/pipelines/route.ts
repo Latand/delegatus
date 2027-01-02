@@ -9,7 +9,7 @@ import { withViewerOperation } from "@/lib/viewerLoopMonitor";
 import { authenticatedAgentSpawnCaller, isAgentInitiatedSpawn } from "@/app/api/spawn/admission";
 import { recordOperatorRequest } from "@/lib/activity/requestLedger";
 import { agentRegistry } from "@/lib/agent/registry";
-import { revokedSeatPipelineRefusal, SeatRevocationStoreUnavailableError } from "@/lib/orchestrator/seatAuthority";
+import { registryIdentities, revokedSeatPipelineRefusal, SeatRevocationStoreUnavailableError } from "@/lib/orchestrator/seatAuthority";
 import { directOperatorActivityAuthority, requireOperatorAuthority } from "@/lib/agent/operatorAuthority";
 import { conversationAgentRole, isSpawnDeniedRole, reviewerOriginSpawnGuidance, type SpawnRejectionCode } from "@/lib/agent/spawnAdmission";
 import { VIEWER_SPAWN_CAPABILITY_HEADER } from "@/lib/agent/spawnPolicy";
@@ -130,7 +130,7 @@ function pipelineOrigin(req: NextRequest, body: CreatePipelineRequest): NextResp
        own capability is the operator (docs/design/model-sizing-tiers.md §2). */
     if (caller.kind === "operator") return { kind: "operator" };
     if (caller.kind === "agent") {
-      const revoked = revokedSeatPipelineRefusal(caller.conversationId, id => registry.canonicalConversationId(id as `conversation_${string}`));
+      const revoked = revokedSeatPipelineRefusal(caller.conversationId, registryIdentities);
       if (revoked) return NextResponse.json({ error: revoked, code: "orchestrator_seat_revoked" }, { status: 403 });
       const role = conversationAgentRole(registry.readOnlySnapshot(), caller.conversationId);
       if (isSpawnDeniedRole(role)) {
@@ -150,7 +150,7 @@ function pipelineOrigin(req: NextRequest, body: CreatePipelineRequest): NextResp
   const srcPath = typeof body.src === "string" && body.src.trim() ? body.src.trim() : null;
   const srcConversation = srcPath ? registry.conversationForPath(srcPath) : null;
   if (srcConversation) {
-    const revoked = revokedSeatPipelineRefusal(srcConversation.id, id => registry.canonicalConversationId(id as `conversation_${string}`));
+    const revoked = revokedSeatPipelineRefusal(srcConversation.id, registryIdentities);
     if (revoked) return NextResponse.json({ error: revoked, code: "orchestrator_seat_revoked" }, { status: 403 });
     const role = conversationAgentRole(registry.readOnlySnapshot(), srcConversation.id);
     if (isSpawnDeniedRole(role)) {

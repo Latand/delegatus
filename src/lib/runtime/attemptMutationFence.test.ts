@@ -136,3 +136,24 @@ test.skipIf(process.platform !== "linux").each([false, true])("database traffic 
   else expect(run()).toBeTrue();
   expect(checks).toBe(2);
 });
+
+test.skipIf(process.platform !== "linux")("database metadata changes from the authority read itself neither refuse nor repeat it", () => {
+  const f = fixture(), database = path.join(f.checkout, "state.sqlite-wal");
+  fs.writeFileSync(database, "wal");
+  let checks = 0;
+  // Opening a connection as root changes the WAL's owner; utimes raises the same event.
+  const touch = () => fs.utimesSync(database, new Date(1_000 + checks), new Date(1_000 + checks));
+  expect(attemptMutationCurrent(attemptPathWatches([database], "authority"), () => { touch(); return true; }, 30_000, () => {
+    checks++; touch(); return true;
+  })).toBeTrue();
+  expect(checks).toBe(1);
+});
+
+test.skipIf(process.platform !== "linux")("a metadata change on a proof file or a watched tree still refuses dispatch", () => {
+  const f = fixture(), marker = path.join(f.checkout, "project-aliases.json"), entry = path.join(f.tree, "entry");
+  fs.writeFileSync(marker, "{}"); fs.writeFileSync(entry, "x");
+  expect(attemptMutationCurrent(attemptPathWatches([marker]), () => { fs.chmodSync(marker, 0o600); return true; })).toBeFalse();
+  expect(attemptMutationCurrent([f.tree], () => { fs.utimesSync(entry, new Date(1_000), new Date(1_000)); return true; })).toBeFalse();
+  expect(() => attemptMutationCurrent([f.tree], () => true, 30_000, () => { fs.chmodSync(entry, 0o600); return true; }))
+    .toThrow("filesystem proof changed");
+});

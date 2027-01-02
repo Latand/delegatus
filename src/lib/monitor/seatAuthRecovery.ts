@@ -6,6 +6,7 @@ import { bridgeReportsEnabled, reportHeaderName } from "@/lib/projects/settings"
 import { activeDrain } from "@/lib/selfUpdate/drain";
 import { readOrchestratorSeatFileOrNull } from "@/lib/orchestrator/seats";
 import { seatTurnProgressing } from "./seatTick";
+import { closeClaudeAccountDecisions, requestClaudeAccountDecision } from "@/lib/accounts/claudeAccountDecisions";
 import { normalizeSeatAuthTelegramNotice, openSeatAuthIncident, seatAuthAccounts, seatAuthCredentialStamp, seatAuthCredentialChangedAt, seatAuthCredentialsChanged, seatAuthIncidentRecovered, seatAuthNotice } from "./seatAuthIncident";
 import type { SeatAuthIncident } from "./seatAuthIncident";
 import type { SeatTickCheckInput, SeatTickCard } from "./types";
@@ -176,6 +177,8 @@ export async function recoverSeatAuthentication(
       }
     }
     input.state = { ...input.state, authIncident: undefined, authRecoveredThrough: Math.max(incident.lastFailedTs, recoveredThrough) };
+    const episode = incident.id;
+    if (incident.engine === "claude") closeClaudeAccountDecisions(work => work.kind === "seat" && work.episode === episode, "the seat's sign-in recovered or the seat changed");
     incident = undefined;
     closingThrough = undefined;
   };
@@ -269,7 +272,13 @@ export async function recoverSeatAuthentication(
     const refused = (error: unknown) => {
       incident!.rotation = { ...incident!.rotation, state: "refused", error: error instanceof Error ? error.message : "rotation failed" };
     };
-    try {
+    /* Operator decision, 2026-12-19: a Claude seat whose sign-in failed stays
+       on that account; the operator is asked in a decision form, and only that
+       answer rotates the seat. Codex keeps its automatic move. */
+    if (incident.engine === "claude") {
+      if (incident.accountId) requestClaudeAccountDecision({ work: { kind: "seat", project: input.project, seatEpoch: incident.seatEpoch,
+        conversationId: incident.conversationId, episode: incident.id }, accountId: incident.accountId, problem: "login" });
+    } else try {
       choice = incident.accountId ? accountManager.resolveProjectSpawn(incident.engine, {
         project: input.project, model: current.model ?? undefined, unavailableIds: [incident.accountId], ranking: "seat-recovery",
       }) : null;
@@ -338,6 +347,7 @@ export async function recoverSeatAuthentication(
     close();
     if (!incident) return recoverSeatAuthentication(input, sources, readState, writeState, ensureCard, ports);
   }
-  return incident.rotation.state === "none-allowed" ? `${incident.id}: no other allowed account has capacity`
+  return incident.rotation.state === "none-allowed" ? incident.engine === "claude"
+    ? `${incident.id}: waiting on its Claude account for the operator's decision` : `${incident.id}: no other allowed account has capacity`
     : `${incident.id}: ${incident.rotation.state}`;
 }

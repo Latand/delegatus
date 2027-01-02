@@ -36,6 +36,7 @@ import os from "node:os";
 import path from "node:path";
 import { procBackend } from "@/lib/proc";
 import { AgentMemoryCell, agentOomScore, parseMemorySize, probeAgentScopes, tickAgentMemoryWatchdogs, viewerUnitFromCgroup, wrapAgentCommand, wrapAgentLaunch, normalizeHostMemory, planAgentMemory, invalidateAgentScopeProbe, type AgentMemoryPlan } from "./agentMemory";
+import { onlineCpuCount, workAggregateCpuQuota } from "./cpuPlacement";
 const basePlan: AgentMemoryPlan = { mechanism: "scope", platform: "linux", limitBytes: 15 * GIB, budgetBytes: 106 * GIB, reserveBytes: 19 * GIB, totalBytes: 125 * GIB, score: 500, unit: "delegatus-agent-test-123.scope", slice: "delegatus-agents-test.slice", viewerUnit: "delegatus.service", systemdVersion: 255 };
 
 test("size overrides are binary, invalid values ignored, tiny hosts stay bounded", () => {
@@ -763,7 +764,7 @@ test("work scopes sit in the work slice with a per-scope quota whatever the memo
   expect(off.unit).toMatch(/^delegatus-agent-codex-[0-9a-f]{12}\.scope$/);
   const bare = wrapAgentCommand(off, "agent", ["x"]);
   expect(bare.args.slice(bare.args.indexOf("--") + 1)).toEqual(["agent", "x"]);
-  expect(propertiesOf(bare.args).filter((property) => !property.startsWith("BindsTo=") && !property.startsWith("After="))).toEqual(["Delegate=yes", "CPUWeight=100", "CPUQuota=300%", "CPUQuotaPeriodSec=20ms"]);
+  expect(propertiesOf(bare.args).filter((property) => !property.startsWith("BindsTo=") && !property.startsWith("After="))).toEqual(["Delegate=yes", "CPUWeight=100", "CPUQuota=300%", "CPUQuotaPeriodSec=20ms", "TasksMax=1024"]);
   const cell = new AgentMemoryCell(off, { cgroupForPid: () => null });
   try { expect(cell.memoryState()).toBeNull(); } finally { cell.close(); }
   expect(planAgentMemory({ engine: "codex", sessionKey: "off", liveAgents: 1 }, { NODE_ENV: "test", DELEGATUS_AGENT_MEMORY: "off" })).toBeNull();
@@ -798,4 +799,30 @@ test("a work scope nested below the memory slice still attributes a shared-budge
     cell.readEvents();
     expect(cell.snapshot().lastKill?.limit).toBe("shared");
   } finally { cell.close(); fs.rmSync(root, { recursive: true, force: true }); }
+});
+
+test("an agent scope without a CPU quota from placement still carries the runaway bounds", () => {
+  const without = (args: string[]) => propertiesOf(args).filter((property) => !property.startsWith("BindsTo=") && !property.startsWith("After="));
+  // The 2026-12-19 installation: memory scopes on, DELEGATUS_AGENT_CPU=off, so no CPU plan at all.
+  const env = { NODE_ENV: "test", DELEGATUS_AGENT_MEMORY: "scope", DELEGATUS_AGENT_SCOPE_CPU_QUOTA: "1500" };
+  invalidateAgentScopeProbe();
+  try {
+    const plan = planAgentMemory({ engine: "claude", sessionKey: "runaway", liveAgents: 1 }, env, { totalBytes: 16 * GIB, probe: () => 255, runner: () => "" })!;
+    expect(plan.mechanism).toBe("scope");
+    expect(plan.limits).toEqual({ tasksMax: 1024, cpuQuotaPercent: 1500 });
+    expect(without(wrapAgentCommand(plan, "agent", ["x"]).args))
+      .toEqual(["Delegate=yes", `MemoryMax=${plan.limitBytes}`, "MemorySwapMax=0", "OOMPolicy=continue", "TasksMax=1024", "CPUQuota=1500%"]);
+    // An operator scope keeps its weight and gains the ceiling; a work scope keeps its stricter quota alone.
+    expect(without(wrapAgentCommand({ ...plan, cpu: operatorCpu }, "agent", ["x"]).args))
+      .toEqual(["Delegate=yes", `MemoryMax=${plan.limitBytes}`, "MemorySwapMax=0", "OOMPolicy=continue", "CPUWeight=1000", "TasksMax=1024", "CPUQuota=1500%"]);
+    expect(without(wrapAgentCommand({ ...plan, cpu: workCpu }, "agent", ["x"]).args).filter((property) => property.startsWith("CPUQuota=") || property.startsWith("TasksMax=")))
+      .toEqual(["CPUQuota=300%", "TasksMax=1024"]);
+    // Both bounds can be turned off; the default ceiling is the aggregate work budget.
+    const unbounded = planAgentMemory({ engine: "claude", sessionKey: "unbounded", liveAgents: 1 },
+      { ...env, DELEGATUS_AGENT_SCOPE_CPU_QUOTA: "off", DELEGATUS_AGENT_TASKS_MAX: "off" }, { totalBytes: 16 * GIB, probe: () => 255, runner: () => "" })!;
+    expect(without(wrapAgentCommand(unbounded, "agent", ["x"]).args).some((property) => property.startsWith("TasksMax=") || property.startsWith("CPUQuota="))).toBe(false);
+    const automatic = planAgentMemory({ engine: "claude", sessionKey: "automatic", liveAgents: 1 }, { NODE_ENV: "test", DELEGATUS_AGENT_MEMORY: "scope" },
+      { totalBytes: 16 * GIB, probe: () => 255, runner: () => "" })!;
+    expect(automatic.limits).toEqual({ tasksMax: 1024, cpuQuotaPercent: workAggregateCpuQuota(onlineCpuCount()) });
+  } finally { invalidateAgentScopeProbe(); }
 });

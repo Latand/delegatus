@@ -1,3 +1,5 @@
+import { fakeAudioSession } from "@/test-helpers/audioSession";
+import { setVoiceConnected } from "@/lib/audio/app";
 import { afterAll, afterEach, expect, test } from "bun:test";
 import { Window } from "happy-dom";
 import { useLayoutEffect } from "react";
@@ -131,12 +133,56 @@ function audio(samples = 1600, value = 0.25) {
 }
 /* 400 ms of speech, then the 700 ms pause that ends the turn: the client commits it with the last chunk. */
 function phrase(value = 0.25) { for (let i = 0; i < 4; i++) audio(1600, value); for (let i = 0; i < 7; i++) audio(1600, 0); }
-/* The hook speaks the active UI locale; either shipped language is the same message. */
-const message = (key: Parameters<typeof translate>[1], params?: Record<string, string | number>) =>
-  (["en", "uk"] as const).map(locale => translate(locale, key, params));
+/* The exact words of a lost transcription; the hook speaks the active UI locale, so either shipped language. */
+const lostText = (seconds: number, shown: boolean, saved: boolean) => (["en", "uk"] as const).map(locale => [
+  translate(locale, "dictation.batchFailed", { status: 503 }),
+  translate(locale, "dictation.notRecognized", { seconds }), translate(locale, shown ? "dictation.shownKept" : "dictation.nothingShown"),
+  translate(locale, saved ? "dictation.audioSaved" : "dictation.audioNotSaved")].join(" "));
 const resampled = (samples: number) => Math.floor((samples - 1) * 1.5) + 1;
 afterEach(() => { flushSync(() => root?.unmount()); root = undefined; timers.clear(); dom.document.body.replaceChildren(); });
 afterAll(async () => { await new Promise(resolve => setTimeout(resolve, 20)); Date.now = originalNow; dom.setTimeout = originalWindowTimeout; dom.clearTimeout = originalWindowClear; for (const [key, d] of saved) { if (d) Object.defineProperty(globalThis, key, d); else Reflect.deleteProperty(globalThis, key); } });
+
+test("audio session covers dictation through microphone stop and survives a call ending", async () => {
+  mount();
+  const { session, changes, restore } = fakeAudioSession();
+  try {
+    const started = current.start();
+    expect(session.type).toBe("play-and-record");
+    await started;
+    setVoiceConnected("card", true);
+    setVoiceConnected("card", false);
+    await tick();
+    expect(session.type).toBe("play-and-record");
+    Socket.latest!.open();
+    const stopped = current.stop();
+    expect(session.type).toBe("ambient");
+    await stopped;
+    await current.start();
+    current.discard();
+    expect(changes).toEqual(["auto", "play-and-record", "ambient", "play-and-record", "ambient"]);
+  } finally { restore(); }
+});
+
+test("audio session is released on microphone refusal and discard during permission", async () => {
+  mount();
+  const { session, changes, restore } = fakeAudioSession();
+  const devices = navigator.mediaDevices;
+  const original = devices.getUserMedia;
+  try {
+    devices.getUserMedia = async () => { throw new Error("refused"); };
+    await current.start();
+    expect(session.type).toBe("ambient");
+    let grant!: (stream: MediaStream) => void;
+    devices.getUserMedia = () => new Promise(resolve => { grant = resolve; });
+    const pending = current.start();
+    await tick();
+    current.discard();
+    expect(session.type).toBe("ambient");
+    grant(stream as unknown as MediaStream);
+    await pending;
+    expect(changes).toEqual(["auto", "play-and-record", "ambient", "play-and-record", "ambient"]);
+  } finally { devices.getUserMedia = original; restore(); }
+});
 
 test("pre-connect audio: speech captured before the secret arrives is sent once, in order, at 24 kHz, before the live audio", async () => {
   mount(); let resolve!: (r: Response) => void; tokenAnswer = () => new Promise(r => { resolve = r; });
@@ -299,7 +345,7 @@ test("Stop: a socket held open past the drain deadline gives its unreleased turn
   expect(commits).toEqual(["kept"]); expect(uploads).toHaveLength(1);
 });
 
-test("Stop: a failed batch upload after the drain deadline keeps the confirmed draft and reports the missing tail", async () => {
+test("Stop: a failed batch upload after the drain deadline keeps the confirmed draft and says what was not transcribed", async () => {
   mount(); batchAnswer = () => new Response(null, { status: 503 });
   await current.start(); const ws = Socket.latest!; ws.open();
   phrase(); ws.turn("item_a", "kept");
@@ -307,7 +353,7 @@ test("Stop: a failed batch upload after the drain deadline keeps the confirmed d
   const stopped = current.stop(); await tick();
   await advance(DICTATION_DRAIN_MS);
   expect(await stopped).toBeNull(); expect(commits).toEqual(["kept"]); expect(uploads).toHaveLength(1);
-  expect(errors).toHaveLength(1); expect(message("dictation.tailMissing")).toContain(errors[0]);
+  expect(errors).toHaveLength(1); expect(lostText(1, false, false)).toContain(errors[0]);
   expect(traces.at(-1)).toMatchObject({ drainOutcome: "deadline", batchOutcome: "error", outcome: "incomplete" });
 });
 
@@ -388,8 +434,8 @@ test("reconnect: an error frame replaces the socket, which receives only the aud
   audio(1600, 0.75);
   await advance(1000); await tick(); await settle();
   const second = Socket.latest!; expect(second).not.toBe(first);
-  // The replaced connection's unconfirmed words leave the overlay; the resent audio is heard again.
-  expect(current.liveText).toBe("");
+  // The replaced connection's unconfirmed words stay on screen while the resent audio is heard again.
+  expect(current.liveText).toBe("дру");
   // Each attempt spends a fresh secret from the token route.
   expect(requests.filter(url => url.endsWith("/token"))).toHaveLength(2);
   second.open();
@@ -402,24 +448,23 @@ test("reconnect: an error frame replaces the socket, which receives only the aud
   expect(traces.at(-1)).toMatchObject({ provider: "openai", reconnects: 1, retireReasons: ["provider-error"], providerErrorCode: null, outcome: "complete" });
 });
 
-test("fallback: when every socket fails, the retained audio is transcribed through batch once the budget is spent", async () => {
+test("fallback: when every socket fails the recording goes on past the budget, and Stop transcribes the retained audio through batch", async () => {
   mount(); await current.start();
   await settle();
   expect(current.phase).toBe("rec");
   audio(1600, 0.25);
   // Every attempt closes before it opens.
-  for (let elapsed = 0; elapsed <= DICTATION_RECONNECT_MS + 1000 && current.phase === "rec"; elapsed += 500) {
+  for (let elapsed = 0; elapsed <= DICTATION_RECONNECT_MS + 20_000; elapsed += 500) {
     const ws = Socket.latest; if (ws && ws.readyState === 0) ws.drop();
     await advance(500); await settle();
   }
   await settle();
-  expect(current.phase).toBe("idle");
+  expect(current.phase).toBe("rec"); expect(current.reconnecting).toBe(true); expect(uploads).toHaveLength(0); expect(errors).toEqual([]);
   expect(Socket.all.length).toBeGreaterThan(5);
   expect(Socket.all.every(ws => ws.sent.length === 0 && ws.url === OPENAI_LIVE_WS_URL)).toBe(true);
+  expect(await current.stop()).toBe("recovered tail");
   expect(uploads).toHaveLength(1); expect(uploads[0].size).toBe(44 + 1600 * 2);
-  expect(unclaimed).toEqual(["recovered tail"]);
-  expect(errors).toHaveLength(1);
-  expect(message("dictation.reconnectFailed", { seconds: DICTATION_RECONNECT_MS / 1000 })).toContain(errors[0]);
+  expect(unclaimed).toEqual([]); expect(errors).toEqual([]);
   expect(traces.at(-1)).toMatchObject({ provider: "openai", path: "live-batch", batchOutcome: "ok", outcome: "reconnect-limit" });
 });
 

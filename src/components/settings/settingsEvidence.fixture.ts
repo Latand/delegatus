@@ -8,6 +8,7 @@
 import type { PlanStatus } from "@/lib/chatgptPlan/public";
 import { ROLE_DEFAULTS } from "@/lib/roles/defaults";
 import { ROLE_VARIANT_DEFAULTS } from "@/lib/roles/paramConfig";
+import { PERSON_BLOCKED_BOT, PERSON_NEVER_STARTED } from "@/lib/telegram/bot/postingRule";
 
 const params = new URLSearchParams(location.search);
 export const SETTINGS_SCENE = params.get("settings");
@@ -45,10 +46,21 @@ const CHATS = () => [
     bots: [chatBot({ canPost: false, member: false, status: "kicked", reason: "bot_not_in_chat" })],
     lastDelivery: { at: iso(30), state: "refused", refusals: [{ bot: { name: MAIN.name, username: MAIN.username }, code: "bot_not_in_chat", reason: "", source: "send", at: iso(30) }] },
     reports: [{ name: "Archive", refused: true }] }),
-  chat({ chatId: "700000303", title: L("Olena", "Олена"), type: "private", alias: null, postAllowed: false, postable: false, lastPostAt: null, lastPostBy: null, seesAllMessages: true }),
+  /* Two people who opened the bot: one as they arrive, open to agents with nothing set up, and one the operator turned off. */
+  chat({ chatId: "700000303", title: L("Olena", "Олена"), type: "private", alias: null, lastPostAt: null, lastPostBy: null, seesAllMessages: true }),
+  chat({ chatId: "700000404", title: L("Marko", "Марко"), type: "private", alias: "marko", postAllowed: false, postable: false, lastPostAt: null, lastPostBy: null, seesAllMessages: true }),
   chat({ chatId: "-1000000000505", title: "Реліз", type: "group", alias: null, postAllowed: false, postable: false, lastPostAt: null, lastPostBy: null }),
   chat({ chatId: "-1000000000606", title: L("Old planning group", "Стара група планування"), member: false, alias: null, postAllowed: false, postable: false, lastPostAt: null, lastPostBy: null }),
 ];
+/* People the bot cannot reach: a post refused after a block, one to a person who never pressed Start, and a block seen with no post since. */
+const person = (over: Record<string, unknown>) => chat({ type: "private", alias: null, lastPostAt: null, lastPostBy: null, seesAllMessages: true, ...over });
+const refusedBy = (code: string, reason: string) => ({ at: iso(30), state: "refused", refusals: [{ bot: { name: MAIN.name, username: MAIN.username }, code, reason, source: "send", at: iso(30) }] });
+const STOPPED_PEOPLE = () => CHATS().flatMap((row) => row.chatId !== "700000404" ? [row] : [
+  row,
+  person({ chatId: "700000505", title: L("Taras", "Тарас"), lastDelivery: refusedBy("forbidden", PERSON_BLOCKED_BOT) }),
+  person({ chatId: "700000606", title: L("Iryna", "Ірина"), lastDelivery: refusedBy("bot_not_in_chat", PERSON_NEVER_STARTED) }),
+  person({ chatId: "700000707", title: L("Danylo", "Данило"), member: false, postable: false }),
+]);
 const LONG_ROOT = "/srv/atlas/customer-documents/reports/2026/quarterly-board-review-materials";
 const connected = (over: Record<string, unknown> = {}) => ({
   connected: true, bots: [MAIN, SENDING], bot: { name: MAIN.name, username: MAIN.username, canReadAllGroupMessages: false, canJoinGroups: true }, receiving: "polling",
@@ -59,6 +71,7 @@ const SCENES: Record<string, () => Record<string, unknown>> = {
   "telegram-none": () => none,
   "telegram-clone": () => ({ ...none, chats: [chat({ chatId: "-1000000000202", title: L("Atlas support", "Підтримка Atlas"), alias: "atlas-support", bots: [clone], lastDelivery: null, lastPostAt: null, lastPostBy: null }), chat({ chatId: "-1000000000707", title: L("Customer pilots", "Пілоти клієнтів"), alias: "customer-pilots", bots: [clone], lastDelivery: null, lastPostAt: null, lastPostBy: null })] }),
   "telegram-rest": () => connected(),
+  "telegram-people-stopped": () => connected({ chats: STOPPED_PEOPLE() }),
   "telegram-intake": () => connected({ chats: CHATS().map((row) => row.chatId === "-1000000000202" ? { ...row, intake: { enabled: true, lastReadAt: iso(1), reason: null } } : row) }),
   "telegram-intake-refused": () => connected({ chats: CHATS().map((row) => row.chatId === "-1000000000202" ? { ...row, intake: { enabled: true, lastReadAt: iso(14), reason: "rate_limited" } } : row) }),
   "telegram-rejected": () => connected({ receiving: "token_rejected", bots: [{ ...MAIN, tokenState: "rejected" }, SENDING] }),
@@ -183,7 +196,7 @@ let services = [
   feature("memory", "openrouter", ["openrouter", "openai"]),
   feature("rules", "openrouter", ["openrouter", "openai"]),
   feature("dictation", "chatgpt", ["local", "chatgpt", "elevenlabs", "soniox", "openai"]),
-  feature("read", "elevenlabs", ["elevenlabs", "soniox", "fishaudio", "openai"]),
+  feature("read", "elevenlabs", ["elevenlabs", "soniox", "openai"]),
   feature("voice", String(voice.backend === "api" ? "api" : "codex"), ["codex", "api"]),
 ];
 
@@ -208,6 +221,22 @@ const MAPPING_ROLES = { schemaVersion: 2, revision: "rev-mapping", roles: ROLE_D
   const variants = ROLE_VARIANT_DEFAULTS[role.id as keyof typeof ROLE_VARIANT_DEFAULTS] as Record<string, unknown> | undefined;
   return { ...role, ...(variants ? { variants } : {}), promptPreview: role.promptScaffold, shipped: { config: role.config, promptScaffold: role.promptScaffold, ...(variants ? { variants } : {}) } };
 }) };
+/* The open project's own rows, kept as the server keeps them: a write sets or clears one, and the rest stay the machine's. */
+type ProjectRow = { engine: string; model: string; effort: string; until: string | null };
+const projectRows: Record<string, ProjectRow> = {};
+const projectRoles = (project: string) => ({ ...MAPPING_ROLES, project, projectRows, resets: [], roles: MAPPING_ROLES.roles.map((role) => {
+  const over = (row: string, config: unknown) => { const own = projectRows[row]; return own ? { engine: own.engine, model: own.model, effort: own.effort } : config; };
+  return { ...role, config: over(role.id, role.config), ...("variants" in role && role.variants ? { variants: Object.fromEntries(Object.entries(role.variants).map(([key, config]) => [key, over(`${role.id}:${key}`, config)])) } : {}) };
+}) });
+function writeProjectRoles(body: string): Response {
+  const { project, until = null, overrides } = JSON.parse(body) as { project: string; until?: string | null; overrides: Record<string, { config?: Omit<ProjectRow, "until"> | null; variants?: Record<string, Omit<ProjectRow, "until"> | null> }> };
+  const keep = (row: string, config: Omit<ProjectRow, "until"> | null) => { if (config) projectRows[row] = { ...config, until }; else delete projectRows[row]; };
+  for (const [id, entry] of Object.entries(overrides)) {
+    if (entry.config !== undefined) keep(id, entry.config);
+    for (const [variant, config] of Object.entries(entry.variants ?? {})) keep(`${id}:${variant}`, config);
+  }
+  return json(projectRoles(project));
+}
 const stale = (used: number) => ({ state: "stale", session: { usedPercent: used, resetsAt: Math.floor(NOW / 1000) + 3_600, windowMinutes: 300 }, weekly: { usedPercent: 99, resetsAt: Math.floor(NOW / 1000) + 86_400, windowMinutes: 10_080 }, tiers: [], checkedAt: iso(640) });
 const signedIn = (id: string, label: string, loginState: string, used: number) => ({ id, label, kind: "managed", authPresent: true, loginPending: false, loginState, attemptState: null, deviceAuth: null,
   auth: { state: "unknown", method: null, email: null, plan: "pro", checkedAt: iso(640) }, limits: stale(used), resetCredits: null, effective: null });
@@ -221,9 +250,10 @@ const AGY_MISSING = { cli: "missing", active: "default", accounts: [{ id: "defau
 const never = () => new Promise<Response>(() => {});
 const answered = SETTINGS_SCENE === "mapping-arrive" ? new Promise<void>((resolve) => window.addEventListener("mapping-answer", () => resolve(), { once: true })) : null;
 const onAnswer = (response: Response) => answered!.then(() => response.clone());
-function mappingRoute(url: URL, method: string): Promise<Response> | Response | null {
+function mappingRoute(url: URL, method: string, init?: RequestInit): Promise<Response> | Response | null {
   if (!SETTINGS_SCENE?.startsWith("mapping-")) return null;
-  if (url.pathname === "/api/roles") return json(MAPPING_ROLES);
+  if (url.pathname === "/api/roles" && method === "PUT") return writeProjectRoles(String(init?.body));
+  if (url.pathname === "/api/roles") { const project = url.searchParams.get("project"); return json(project ? projectRoles(project) : MAPPING_ROLES); }
   /* The section's Legatus row, on: the operator turned it on an hour and a half ago. */
   if (url.pathname === "/api/operator/settings" && method === "GET") return json({ ok: true, locale: null, timeZone: null, commitAttribution: null, legatus: { enabled: true, changedAt: iso(90), changedBy: { kind: "operator" } } });
   const accounts = () => SETTINGS_SCENE === "mapping-arrive" ? onAnswer(json({ claude: CLAUDE_CURRENT, codex: CODEX_SIGNED_IN, antigravity: AGY_MISSING, cliInstalls: {} }))
@@ -248,7 +278,7 @@ function mappingRoute(url: URL, method: string): Promise<Response> | Response | 
 
 export async function settingsEvidenceRoute(url: URL, method: string, init?: RequestInit): Promise<Response | null> {
   if (!SETTINGS_SCENE) return null;
-  const mapping = mappingRoute(url, method);
+  const mapping = mappingRoute(url, method, init);
   if (mapping) return mapping;
   const body = init?.body ? JSON.parse(String(init.body)) as Record<string, unknown> : {};
   const write = method !== "GET";
@@ -302,7 +332,9 @@ export async function settingsEvidenceRoute(url: URL, method: string, init?: Req
   if (url.pathname === "/api/telegram/bot") {
     if (write && REFUSE) return json({ code: body.action === "test" ? "forbidden" : body.action === "intake" ? "intake_not_owner_group" : "storage_unsafe" }, 400);
     const action = body.action;
-    if (action === "chat") bot = { ...bot, chats: (bot.chats as Record<string, unknown>[]).map((row) => row.chatId === body.chatId ? { ...row, alias: body.alias || null, postAllowed: body.postAllowed, postable: Boolean(body.postAllowed && body.alias && row.member) } : row) };
+    /* Like the server: a private chat needs no name to be open, and one turned off always has one. */
+    const named = (row: Record<string, unknown>) => body.alias || (row.type === "private" && !body.postAllowed ? row.alias || `chat-${String(row.chatId).slice(-6)}` : null);
+    if (action === "chat") bot = { ...bot, chats: (bot.chats as Record<string, unknown>[]).map((row) => row.chatId === body.chatId ? { ...row, alias: named(row), postAllowed: body.postAllowed, postable: Boolean(body.postAllowed && (row.type === "private" || body.alias) && row.member) } : row) };
     if (action === "intake") bot = { ...bot, chats: (bot.chats as Record<string, unknown>[]).map((row) => row.chatId === body.chatId ? { ...row, intake: { ...(row.intake as object), enabled: body.enabled } } : row) };
     if (action === "chat_bot") bot = { ...bot, chats: (bot.chats as Record<string, unknown>[]).map((row) => row.chatId === body.chatId ? { ...row, assignedBot: body.bot } : row) };
     if (action === "documents") bot = { ...bot, documents: (body.roots as string[]).length ? { roots: body.roots, custom: true } : { roots: ["/srv/atlas/documents/delegatus"], custom: false } };

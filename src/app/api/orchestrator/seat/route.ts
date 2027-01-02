@@ -16,7 +16,7 @@ import { canonicalProject } from "@/lib/projects/aliases";
 import { isCanonicalProjectId } from "@/lib/projects/identity";
 import { requireOperatorAuthority } from "@/lib/agent/operatorAuthority";
 import { viewerMcpRegistered } from "@/lib/agent/spawnPolicy";
-import { executeOrchestratorSeatRequest, productionSeatCommandDependencies, reconcileOrchestratorSeatLaunch, seatTransitionBlocker } from "@/lib/orchestrator/seatCommand";
+import { executeOrchestratorSeatRequest, productionSeatCommandDependencies, reconcileOrchestratorSeatLaunch, seatRequestAdmission, seatTransitionBlocker } from "@/lib/orchestrator/seatCommand";
 import type { SeatTransitionBlocker } from "@/lib/orchestrator/seatRecords";
 import { deputiesForSeatIn, deputyConversationRefsIn, readDeputyFileOrNull, type OrchestratorDeputy, type RetiredDeputyRef } from "@/lib/orchestrator/deputies";
 import { seatDeputyView, type SeatDeputyView } from "@/lib/orchestrator/deputyView";
@@ -28,7 +28,7 @@ import { rejectCrossOrigin } from "@/lib/sameOrigin";
 import type { ApiError } from "@/lib/types";
 
 import { seatTickSettingsAnswer, type SeatTickSettingsAnswer } from "@/lib/monitor/seatTickSettingsAnswer";
-import { seatRecoveryAlarmView } from "@/lib/monitor/seatRecoveryAlarmRead";
+import { seatAlarmProjectName, seatRecoveryAlarmView } from "@/lib/monitor/seatRecoveryAlarmRead";
 import { peekSeatTickState } from "@/lib/monitor/seatTickState";
 import type { SeatRecoveryAlarmView } from "@/lib/orchestrator/seatRecoveryAlarm";
 
@@ -131,6 +131,8 @@ async function workspaceGET(req: NextRequest): Promise<NextResponse<SeatStatus |
     if (!(error instanceof ProjectNameRefusal)) throw error;
     if (error.details.code !== "unknown_project") return NextResponse.json({ error: error.message, ...error.details }, { status: 400 });
   }
+  const resolvedName = displayName;
+  displayName = seatAlarmProjectName(project, () => resolvedName);
   const home = process.env.HOME?.trim() || os.homedir();
   /* ONE read of the seat record for the whole answer. Every part of it — this
      project's seat, the seats that held it before, and the conversations every
@@ -281,14 +283,17 @@ async function workspacePOST(req: NextRequest): Promise<NextResponse<Record<stri
   if (!operator.ok) {
     return NextResponse.json({ error: operator.error, admission: "refused" }, { status: operator.status });
   }
+  const caller = teamActor(req);
   let body: Record<string, unknown>;
   try {
     body = (await req.json()) as Record<string, unknown>;
   } catch {
     return NextResponse.json({ error: "invalid JSON", admission: "refused" }, { status: 400 });
   }
-  const actor = teamActor(req);
-  const result = await executeOrchestratorSeatRequest(body, undefined, null, actor.kind === "member" ? { workspaceMemberId: actor.memberId } : actor.kind === "agent" ? { workspace: conversationWorkspacePrincipal((id: string) => agentRegistry().conversation(id as `conversation_${string}`), actor.conversationId) ?? undefined } : undefined);
+  const admission = caller.kind === "agent"
+    ? { workspace: conversationWorkspacePrincipal((id: string) => agentRegistry().conversation(id as `conversation_${string}`), caller.conversationId) ?? undefined }
+    : seatRequestAdmission(req, caller);
+  const result = await executeOrchestratorSeatRequest(body, undefined, null, admission);
   return NextResponse.json(result.body, { status: result.status });
 }
 

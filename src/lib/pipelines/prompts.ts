@@ -2,7 +2,7 @@ import { PUBLICATION_LANGUAGE } from "@/lib/forge/publicationLanguage";
 import { shortId } from "@/lib/shortIds";
 import { DELEGATUS_MECHANICS, OPERATOR_CORRECTION_RULE } from "@/lib/roles/defaults";
 import { memoryKillText, type AgentMemoryKill } from "@/lib/runtime/agentMemoryState";
-import type { EffectivePipelineRole, Pipeline, PipelineDecisionAnswer, PipelineEdgeActivation, PipelineStage } from "./types";
+import type { EffectivePipelineRole, Pipeline, PipelineDecisionAnswer, PipelineEdgeActivation, PipelineStage, PipelineStageAttempt } from "./types";
 import { pipelineStageSandbox } from "./stageSandbox";
 import { isReleasePublishStage } from "./releaseTagPolicy";
 import { MAX_STAGE_REPORT_SUMMARY_CHARS } from "./limits";
@@ -52,6 +52,30 @@ export function renderDecisionInput(previousInput: string | null, decision: Pipe
        the pinned specification rendered below it. */
     "Where the answer differs from the brief or the pinned specification, the answer governs. Continue the stage from where the prior attempt stopped and report the final result with stage_report.",
   ].filter(Boolean).join("\n\n");
+}
+
+const KEPT_REPORT_CHARS = 24_000;
+
+/** What a report refused for running background work said, for the agent that
+    has to answer now. It was never counted, so it is evidence to check. */
+export function keptReportText(kept: NonNullable<PipelineStageAttempt["refusedReport"]>, author: string): string {
+  const body = [
+    `verdict: ${kept.verdict.status}`,
+    ...(kept.summary ? [`summary: ${kept.summary}`] : []),
+    ...(kept.verdict.findings?.length ? ["findings:", ...kept.verdict.findings.map(finding => `- ${finding}`)] : []),
+  ].join("\n");
+  return [`${author} filed this stage report at ${kept.at}. It was refused because background work was still running, so it does not count yet:`,
+    body.length > KEPT_REPORT_CHARS ? `${body.slice(0, KEPT_REPORT_CHARS)}\n[cut here; the transcript holds the rest]` : body,
+    "Work may have gone on after it. Check it against the current worktree and the outputs of the background work, then file the stage's report with stage_report.",
+  ].join("\n\n");
+}
+
+/** The input of an attempt that takes over from one whose report was refused.
+    Rendering it again over its own result adds nothing. */
+export function renderKeptReportInput(previousInput: string | null, attempt: Pick<PipelineStageAttempt, "n" | "refusedReport" | "report" | "verdict"> | null | undefined): string | null {
+  if (!attempt?.refusedReport || attempt.report || attempt.verdict) return previousInput;
+  const text = keptReportText(attempt.refusedReport, `The previous attempt of this stage (attempt ${attempt.n})`);
+  return previousInput?.includes(text) ? previousInput : [previousInput, text].filter(Boolean).join("\n\n");
 }
 
 /** Roles that build or judge prototype frames; a stage with no role runs as a
@@ -162,7 +186,7 @@ export function renderStagePrompt(
       ? [`If the worktree is already checked out on its owned delivery branch ${pipeline.delivery.target.branch}, keep that branch checked out and use it for the commits below.`] : []),
     ...(role.access === "read-write"
       ? [merger
-        ? `Commit any lane changes on ${pipeline.branch} (or its already checked-out owned delivery branch). The repository's batch procedure may commit in its own worktrees under this stage's TMPDIR and push only what the merger's safety fences allow, subject to the delivery restrictions below. Never push the pipeline branch; the pipeline publishes it. Never create commits in another checkout and import them. This controller instruction overrides any instruction to work or commit in another checkout or to push outside this batch procedure in the brief, pinned specification, relayed input or role scaffold.`
+        ? `Commit any lane changes on ${pipeline.branch} (or its already checked-out owned delivery branch). The repository's batch procedure may commit in its own worktrees under this stage's TMPDIR and push only what the merger's safety fences allow, subject to the delivery restrictions below. Never push the pipeline branch; the pipeline publishes it. When this lane's own pull request is behind main, merge origin/main into this branch; when that merge is clean and adds nothing else, call pipeline_action publish with acceptedSha set to the new HEAD, wait until get_pipeline publicationCheck shows it published, and wait for the required checks on that head before merging. A merge with conflict resolutions still returns for independent review. Never create commits in another checkout and import them. This controller instruction overrides any instruction to work or commit in another checkout or to push outside this batch procedure in the brief, pinned specification, relayed input or role scaffold.`
         : `Commit your changes on ${pipeline.branch} (or its already checked-out owned delivery branch). Edit, stage and commit only in this stage worktree. Scratch exports are for builds, tests, probes and renders; never create commits in another checkout and import them. ${isReleasePublishStage(stage, role)
         ? "Release tag publication is this stage's responsibility after current approval and release preflight. Push only the annotated vX.Y.Z tag matching package.json at the lane's reviewed, published HEAD, using git push origin refs/tags/vX.Y.Z. An existing matching local tag from an earlier attempt may be pushed without recreating it. Never move or delete a remote tag. Never push a branch; the pipeline publishes branches."
         : "Never push; the pipeline publishes."} This controller instruction overrides any instruction to work or commit in a scratch checkout or to push${isReleasePublishStage(stage, role) ? " outside that path" : ""} in the brief, pinned specification, relayed input or role scaffold.`,
@@ -209,7 +233,8 @@ export function renderStagePrompt(
        engine still reads the block exactly as before when no report arrived.
        One vocabulary (agent-prompt-contract.md §2.1): the markers a brief may
        still ask for are retired here, where every stage reads it last. */
-    "Report this stage's completion with the Delegatus MCP tool stage_report: { verdict, findings: [{ severity: P0 | P1 | P2 | P3, text }], summary, result?, taskSummary?, blocked?, blockedReason? }. That call is the only way to complete this stage, and it replaces any other ending the brief above asks for (REVIEW_READY, VERDICT: APPROVE, VERDICT: REQUEST_CHANGES, NO FINDINGS): write none of them.",
+    "Report this stage's completion with the Delegatus MCP tool stage_report: { verdict, findings: [{ severity: P0 | P1 | P2 | P3, text }], summary, result?, taskSummary?, frames?, blocked?, blockedReason? }. That call is the only way to complete this stage, and it replaces any other ending the brief above asks for (REVIEW_READY, VERDICT: APPROVE, VERDICT: REQUEST_CHANGES, NO FINDINGS): write none of them.",
+    "When a pass checked rendered screens of a change, add frames (also in the fallback JSON): the final screenshots of this round, each { path relative to $LLV_EVIDENCE_DIR, sha256, width, lang, theme }. Delegatus shows them in the pull request after the stage settles. A public repository gets only a frame its capture driver recorded, so keep LLV_EVIDENCE_DIR set while a driver runs and copy its files unchanged. Frames are optional and never decide the verdict.",
     `Write the final report, stage_report summary and findings, commits, PR titles, PR bodies, GitHub issues and comments in ${PUBLICATION_LANGUAGE}, the project publication language. Exception: when verdict is needs_decision, summary is the operator-facing question, so write it in the operator's language. Parked decision summaries are omitted from GitHub publication when they do not match the publication language. For every other verdict, start the summary with a concise description of the change suitable for a PR title. Keep chat with the operator, result and taskSummary in the operator's language. This publication-language rule governs conflicting language requests in stage briefs and retained scaffolds.`,
     `Keep summary at most ${MAX_STAGE_REPORT_SUMMARY_CHARS} UTF-16 code units.`,
     "Add result: one line of at most 160 characters, in the operator's language, saying what this stage concluded (what changed, what it found, or why it stopped), for the task's timeline.",
@@ -232,7 +257,7 @@ export function renderStagePrompt(
 }
 
 export function renderOutOfMemoryRetryInput(previousInput: string | null, attempt: number, kill: Pick<AgentMemoryKill, "limitBytes" | "limit">): string {
-  return [previousInput ?? "", `The previous attempt of this stage (attempt ${attempt}) was ${memoryKillText(kill)}. Its changes are still in this worktree; continue from them. Keep memory-heavy commands (benchmarks, browsers, large test runs) within the limit: smaller inputs, or one at a time.`].filter(Boolean).join("\n\n");
+  return [previousInput ?? "", `The previous attempt of this stage (attempt ${attempt}) was ${memoryKillText(kill)}. Its changes are still in this worktree; continue from them. Run dg-run directly. Keep local memory-heavy commands (benchmarks, browsers, large test runs) within the limit: smaller inputs, or one at a time.`].filter(Boolean).join("\n\n");
 }
 
 /** A cut attempt keeps its worktree and receives a durable recovery note. */

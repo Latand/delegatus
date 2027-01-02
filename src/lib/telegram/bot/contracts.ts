@@ -73,6 +73,8 @@ export const TELEGRAM_BOT_ERROR_TEXT = Object.freeze({
   storage_unsafe: "The Telegram store is unsafe",
   intake_not_owner_group: "The paired owner is not a member of that group",
   intake_unavailable: "Owner group history is unavailable",
+  secret_order_refused: "Only the operator or a current seat may send an operator-ordered secret",
+  secret_order_chat_refused: "An operator-ordered secret goes only to the paired owner's private chat",
 });
 
 export type TelegramBotErrorCode = keyof typeof TELEGRAM_BOT_ERROR_TEXT;
@@ -133,7 +135,7 @@ export function validTelegramChatId(value: unknown): string | null {
 export const TELEGRAM_BOT_LIMITS: readonly string[] = [
   "A bot sees only messages sent after it joined a chat. Telegram holds undelivered updates for at most 24 hours, and Delegatus keeps what it received since the bot was connected.",
   "In groups, a bot with privacy mode on sees only commands, replies and messages meant for it. It sees everything when it is an admin, or when privacy mode is turned off in @BotFather and the bot is then re-added to the group. Bots never see messages from other bots.",
-  "A bot cannot start a chat with a user who never wrote to it.",
+  "A bot cannot start a chat with a person: they open the bot and press Start first. Agents may then post in that private chat unless the operator turns it off; a group or channel needs the operator's permission.",
 ];
 
 export const RECEIVING_NOTES: Record<TelegramBotReceiving, string> = {
@@ -210,9 +212,10 @@ export type TelegramBotChatView = {
   isForum: boolean | null;
   member: boolean;
   alias: string | null;
-  /** The operator's switch, as stored. */
+  /** Whether agents may post here (`postingRule.ts`): a private chat unless
+      the operator turned it off, any other chat once they switched it on. */
   postAllowed: boolean;
-  /** Whether a post would actually be accepted: switch on, alias set, bot a member. */
+  /** Whether a post would actually be accepted: allowed, and a bot that may post. */
   postable: boolean;
   seesAllMessages: boolean;
   /** Needs the bot re-added before a privacy change reaches this group. */
@@ -349,6 +352,9 @@ export type TelegramBotSendAnswer = {
   parts: number;
   /** True when this clientRequestId had already posted: nothing was sent again. */
   alreadySent: boolean;
+  /** Present on an operator-ordered secret delivery: the class the content
+      scan found (null when it found none). The value itself is never echoed. */
+  secretDelivery?: { secretClass: string | null };
 };
 
 export type TelegramBotMediaInput = { path: string; caption: string };

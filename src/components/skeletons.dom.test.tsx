@@ -49,7 +49,7 @@ afterAll(async () => {
   setLocale("en");
 });
 
-const { AccountRowsSkeleton, BoardRowsSkeleton, FeedSkeleton, KanbanSkeleton, PhoneKanbanSkeleton } = await import("./skeletons");
+const { FirstCardsContext, AccountRowsSkeleton, BoardRowsSkeleton, FeedSkeleton, KanbanSkeleton, PhoneKanbanSkeleton } = await import("./skeletons");
 const { SEAT_HEIGHT_VERSION, SEAT_STORAGE_KEY } = await import("./kanban/kanbanSeatStore");
 
 let roots: Root[] = [];
@@ -126,8 +126,11 @@ test("the list and rail variants keep the row and drop what their content lacks"
   expect(list.querySelector("[data-skeleton-row]")!.className).toContain("bg-quiet");
   const rail = render(<BoardRowsSkeleton variant="rail" rows={2} />);
   const railRow = rail.querySelector("[data-skeleton-row]")!;
-  expect(railRow.className).toContain("min-h-11");
-  expect(railRow.querySelector(".rounded-full")).toBeNull();
+  /* The project list's flat row: 28 px, a dot and a name. */
+  expect(railRow.className).toContain("h-7");
+  expect(railRow.className).not.toMatch(/shadow|rounded|bg-card/);
+  expect(railRow.querySelector(".h-2.w-2.rounded-full")).not.toBeNull();
+  expect(railRow.querySelectorAll(".skeleton-pulse").length).toBe(1);
 });
 
 test("the desktop board skeleton is the kanban frame with the four real column heads, in en and uk", () => {
@@ -152,14 +155,16 @@ test("the desktop board skeleton sizes and folds the seat as this browser keeps 
   const folded = render(<KanbanSkeleton project="folded" />);
   expect(folded.querySelector(".seat")!.classList.contains("folded")).toBe(true);
   /* The cross-project board has no seat. */
-  expect(render(<KanbanSkeleton overview />).querySelector(".seat")).toBeNull();
+  expect(render(<KanbanSkeleton />).querySelector(".seat")).toBeNull();
 });
 
 test("the feed skeleton is anchored to the bottom, like the feed", () => {
   const host = render(<FeedSkeleton />);
   const root = host.querySelector<HTMLElement>('[data-skeleton="feed"]')!;
   expect(root.className).toContain("justify-end");
-  expect(host.querySelector("[data-skeleton-bubble]")!.className).toContain("ml-auto");
+  /* An answer, the operator's own block, and the answer that is loading. */
+  expect([...host.querySelectorAll("[data-skeleton-answer], [data-skeleton-bubble]")].map((row) => row.hasAttribute("data-skeleton-bubble"))).toEqual([false, true, false]);
+  expect(render(<FeedSkeleton latestOnly />).querySelectorAll("[data-skeleton-answer], [data-skeleton-bubble]")).toHaveLength(1);
 });
 
 test("every skeleton root is a busy status with a translated label, and its bars stop under reduced motion", () => {
@@ -201,4 +206,29 @@ test("a phone screen change slides without starting from a blank frame, and a pr
   expect(motion).not.toContain("opacity");
   expect(motion).not.toContain("switch:");
   expect(shell).toContain("motion-reduce:transition-none");
+});
+
+test("the first links belong only to the opening board, and a card's coming rows are bars no reader is told about", () => {
+  const card = { key: "task:one", title: "Check invoice", href: "#task=one", color: "teal" as const, projectName: undefined, heading: undefined, icon: true,
+    badges: [], rows: [{ c: "card-state phone", b: [{ c: "card-state-dot" }, { c: "card-state-words", t: "Working 5m" }] }], face: "face-of-the-card", frame: null, dismiss: false, foot: [] };
+  const framed = { ...card, key: "task:two", href: "#task=two", icon: false, frame: "frame-of-the-card", dismiss: true, foot: [{ c: "answer-row", t: "Answer" }], heading: "Not on a task" };
+  const host = render(<FirstCardsContext.Provider value={{ project: "fixture", status: "blocked", cards: [card, framed] }}>
+    <PhoneKanbanSkeleton project="elsewhere" /><PhoneKanbanSkeleton project="fixture" />
+  </FirstCardsContext.Provider>);
+  const links = [...host.querySelectorAll<HTMLAnchorElement>("[data-phone-card]")];
+  expect(links.map((link) => link.getAttribute("href"))).toEqual(["#task=one", "#task=two"]);
+  expect(links[0]!.className).toBe("face-of-the-card");
+  expect(links.map((link) => link.querySelector("[data-first-icon]") !== null)).toEqual([true, false]);
+  /* The only words a reader hears or sees are the title's. */
+  for (const link of links) {
+    const spoken = link.cloneNode(true) as HTMLElement;
+    spoken.querySelectorAll('[aria-hidden="true"]').forEach((node) => node.remove());
+    expect(spoken.textContent).toBe("Check invoice");
+  }
+  /* The answer row sits under the link, as it does under the full card. */
+  expect(host.querySelector(".frame-of-the-card > .answer-row")).not.toBeNull();
+  expect(links[1]!.querySelector(".answer-row")).toBeNull();
+  /* The coming cards are known, so no guessed placeholder stands under them. */
+  const board = links[0]!.closest('[data-skeleton="phone-kanban"]')!;
+  expect(board.querySelectorAll("[data-skeleton-card]")).toHaveLength(0);
 });

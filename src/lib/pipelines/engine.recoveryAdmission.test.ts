@@ -315,7 +315,8 @@ test("a read-only OOM uses memory retry, and positive verdict evidence still win
 test("an auto scope admission failure retries with a fresh launch before delivery", async () => {
   const h = harness();
   await create(h.ports);
-  await tickPipelines([], h.ports);
+  // The provisioning tick also starts the first stage (#4460), so the
+  // failing launcher is in place before it.
   const baseSpawn = h.ports.spawnAgent;
   let spawnCalls = 0;
   const clientAttemptIds: string[] = [];
@@ -479,13 +480,15 @@ for (const engine of ["claude", "codex"] as const) {
 
 
 test.each((["claude", "codex"] as const).flatMap(engine => (["capacity", "authentication", "signed-out"] as const)
-  .flatMap(kind => (["automatic", "pause-resume", "closed", ...(kind === "capacity" ? ["stale-capacity" as const] : [])] as const)
+  .flatMap(kind => (["automatic", "pause-resume", "closed", ...(kind === "capacity" ? ["stale-capacity" as const] : []),
+    ...(engine === "claude" && kind !== "signed-out" ? ["retained" as const] : [])] as const)
     .map(control => ({ engine, kind, control })))))
 ("a fresh allowed $engine account resumes unlaunched $kind admission with control=$control", async ({ engine, kind, control }) => {
   const h = harness();
   await create(h.ports, [{ id: "plan", kind: "run", engine, model: engine === "claude" ? "fable" : "gpt-5.6-sol",
     role: { roleId: "builder" }, prompt: "Build {{task}}", next: null }] as never);
-  await tickPipelines([], h.ports);
+  // The provisioning tick below also starts the stage (#4460): every port the
+  // refusal reads is set before it.
   let available = false;
   const project = loadPipelines()[0]!.project;
   h.ports.allowedAccountIds = () => available ? [LIMITED_ACCOUNT, SPARE_ACCOUNT] : [LIMITED_ACCOUNT];
@@ -510,7 +513,12 @@ test.each((["claude", "codex"] as const).flatMap(engine => (["capacity", "authen
   expect(h.spawnInputs).toHaveLength(0);
   expect(parked.runs[0]!.attempts[0]!.launchId).toBeNull();
   h.advanceWallClock(1000);
-  if (control === "pause-resume") {
+  if (control === "retained") {
+    // A replacement may be refused before reservation too. Its predecessor
+    // already ran, so even a resolver offering a spare must leave it parked.
+    parked.runs[0]!.attempts[0]!.claudeAccountKept = LIMITED_ACCOUNT;
+    savePipelines([parked]);
+  } else if (control === "pause-resume") {
     await patchPipeline(parked.id, { action: "pause" }, h.ports);
     await patchPipeline(parked.id, { action: "resume" }, h.ports);
   } else if (control === "closed") {
@@ -521,8 +529,51 @@ test.each((["claude", "codex"] as const).flatMap(engine => (["capacity", "authen
   for (let tick = 0; tick < 4; tick++) await tickPipelines([], { ...h.ports });
   const resumed = loadPipelines()[0]!;
   expect(h.spawnInputs).toHaveLength(control === "automatic" ? 1 : 0);
+  if (control === "retained") expect(resumed.state).toBe("needs_decision");
   expect(resumed.runs[0]!.attempts).toHaveLength(1);
   expect(resumed.worktreeDir).toBe(parked.worktreeDir);
+});
+
+
+test.each((["exhausted", "unavailable"] as const).flatMap(kind => (["named", "stored with the key", "renamed since"] as const).map(form => ({ kind, form }))))
+("an unlaunched $kind refusal resumes when its text is $form", async ({ kind, form }) => {
+  const { recordProjectRemote, persistProjectAliases } = await import("@/lib/projects/aliases");
+  // A key per case: the names a case stores stay for the file.
+  const digit = `${(kind === "exhausted" ? 1 : 4) + ["named", "stored with the key", "renamed since"].indexOf(form)}`;
+  const project = `repo-${digit.repeat(32)}`, shown = `lantern-shop (repo-${digit.repeat(8)})`;
+  recordProjectRemote({ project, canonicalRemote: "github.com/example/lantern-shop" });
+  const h = harness();
+  await create(h.ports, [{ id: "plan", kind: "run", engine: "codex", model: "gpt-5.6-sol",
+    role: { roleId: "builder" }, prompt: "Build {{task}}", next: null }] as never);
+  savePipelines([{ ...loadPipelines()[0]!, project }]);
+  let available = false;
+  const refusal = kind === "exhausted" ? { kind, resetsAt: null, allowedAccountIds: [LIMITED_ACCOUNT] } : { kind, allowedAccountIds: [LIMITED_ACCOUNT] };
+  h.ports.allowedAccountIds = () => available ? [LIMITED_ACCOUNT, SPARE_ACCOUNT] : [LIMITED_ACCOUNT];
+  h.ports.resolveProjectSpawn = () => available
+    ? { kind: "available", account: { engine: "codex", accountId: SPARE_ACCOUNT, kind: "managed", home: process.env.LLV_STATE_DIR!,
+      transcriptRoot: process.env.LLV_STATE_DIR!, env: { NODE_ENV: "test" } } } : refusal;
+  h.ports.accountRecovered = () => false;
+  const spawn = h.ports.spawnAgent;
+  h.ports.spawnAgent = async (input, reserved) => {
+    if (!available) throw new ProjectAccountRefusedError(refusal, "codex", project);
+    return spawn(input, reserved);
+  };
+  await tickPipelines([], h.ports);
+  const parked = loadPipelines()[0]!;
+  expect(parked.state).toBe("needs_decision");
+  expect(parked.stateDetail).toContain(`for project ${shown} (`);
+  if (form === "stored with the key") {
+    const text = parked.stateDetail!.replaceAll(shown, project);
+    parked.stateDetail = text;
+    parked.runs[0]!.attempts[0]!.error = text;
+    savePipelines([parked]);
+  } else if (form === "renamed since") persistProjectAliases([{ source: project, target: project, displayName: "Harbor" }]);
+  h.advanceWallClock(1000);
+  available = true;
+  for (let tick = 0; tick < 4; tick++) await tickPipelines([], h.ports);
+  expect(h.spawnInputs).toHaveLength(1);
+  // A capacity refusal keeps its exhausted pool out of the new admission.
+  if (kind === "exhausted") expect(h.spawnInputs[0]!.unavailableAccountIds).toContain(LIMITED_ACCOUNT);
 });
 
 
@@ -531,7 +582,7 @@ test.each((["claude", "codex"] as const).flatMap(engine => (["capacity", "authen
   const h = harness();
   await create(h.ports, [{ id: "plan", kind: "run", engine, model: engine === "claude" ? "fable" : "gpt-5.6-sol",
     role: { roleId: "builder" }, prompt: "Build {{task}}", next: null }] as never);
-  await tickPipelines([], h.ports);
+  // The provisioning tick below also starts the stage (#4460).
   const project = loadPipelines()[0]!.project;
   const accounts = [{ id: LIMITED_ACCOUNT, authPresent: true }, { id: SPARE_ACCOUNT, authPresent: true }];
   const observations: DurableQuotaObservation[] = [{ engine, accountId: LIMITED_ACCOUNT, authenticated: kind === "capacity",
@@ -576,7 +627,9 @@ test.each((["claude", "codex"] as const).flatMap(engine => (["capacity", "authen
 });
 
 
-test.each(parkedAccountCases.flatMap(item => (["binding", "login", "capacity"] as const).map(event => ({ ...item, event }))))
+/* Claude work never moves to another account by itself (operator decision,
+   2026-12-19; engine.claudeAccountStays.test.ts); Codex keeps this recovery. */
+test.each(parkedAccountCases.filter(item => item.engine === "codex").flatMap(item => (["binding", "login", "capacity"] as const).map(event => ({ ...item, event }))))
 ("a fresh allowed $engine account resumes a parked $kind stage after $event", async ({ engine, kind, event }) => {
   const f = await parkedAccountHarness(engine, kind);
   if (event !== "binding") f.allow([LIMITED_ACCOUNT, SPARE_ACCOUNT]);
@@ -624,7 +677,9 @@ test.each(parkedAccountCases)("a pinned $engine $kind park requires fresh proof 
 });
 
 
-test.each(["claude", "codex"] as const)("a fresh allowed %s account replaces an authentication target refused before reservation", async engine => {
+/* Claude work never moves to another account by itself (operator decision,
+   2026-12-19; engine.claudeAccountStays.test.ts); Codex keeps this recovery. */
+test.each(["codex"] as const)("a fresh allowed %s account replaces an authentication target refused before reservation", async engine => {
   const f = await parkedAccountHarness(engine, "auth_required");
   await tickPipelines([], f.h.ports);
   const spawn = f.h.ports.spawnAgent;

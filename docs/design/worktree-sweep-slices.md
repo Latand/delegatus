@@ -1,9 +1,11 @@
 # Worktree sweep slices and controller settlement
 
 The existing sweep helper owns discovery, accounting and retirement. Each request
-selects at most 16 candidates and stops selecting one second after its first
+selects at most 128 candidates and stops selecting 30 seconds after its first
 candidate, so a slow discovery (a cold forge cache, `gh`, a loaded host) still
-visits at least one. Once a slice is spent, later repositories are only
+visits at least one. Preparing a slice costs seconds whatever it checks, so few
+long slices finish a pass sooner than many short ones; measuring the retained
+trees gets five more seconds. Once a slice is spent, later repositories are only
 fingerprinted; their merged pull requests are read on their own turn. It yields
 between candidates. A final retirement already in progress
 finishes its safety checks under the existing command and helper deadlines;
@@ -46,7 +48,14 @@ supply deletion authority. Allocation-cache eviction cannot schedule a walk of
 every retained tree; the production helper discards old allocation inventories
 and keeps the small trim-candidate cache. Completed discovery returns to the
 hourly schedule; a pending queue resumes after five seconds, unless the slice
-visited nothing, which waits the hourly interval. Discovery,
+visited nothing, which waits the hourly interval. A failed slice is asked again
+within a minute and goes on from its cursor once the pass record's back-off
+allows. A pass resolves each project directory's repository once. A checkout
+whose owners, conversations or files moved while it was inspected is kept as
+`changed-during-inspection`, and the slice goes on with the next; a store that
+kept moving under a slice's inputs defers the slice. The checkout being
+inspected is noted in `state/maintenance/worktrees-in-flight.json`, so one whose
+inspection ended the helper sits out the rest of that pass. Discovery,
 candidate work and accounting have separate loop-monitor labels, forwarded by
 the helper protocol. Existing loop-gap and performance-summary logs remain.
 
@@ -58,7 +67,10 @@ HEAD supplies no preservation proof. Local remotes, stale tracking refs and
 unreadable remotes cannot authorize retirement. Existing retention periods apply.
 
 The existing path checks tracked and untracked changes with Git status, inventories
-ignored contents and preserves unknown output, source and evidence. It checks
+ignored contents and preserves unknown output, source and evidence. The stage
+inputs Delegatus itself wrote under `.artifacts` (named by label and digest) and
+pictures or documents a package ships below its own directory do not hold a
+checkout. It checks
 pipeline activity, process working directories and open files, conversation claims,
 merge-batch custody, nested registrations, mounts and recent writes. Measurement
 is followed by fresh guards. HEAD locks, a refreshed registration, tracked inode

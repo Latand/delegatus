@@ -12,7 +12,7 @@ import { installPrefix } from "./stamp";
 import { applyTaskRows } from "./taskApply";
 import { isPosition, PAGE_ROWS, type Position } from "./taskFeed";
 import { readLogPageInWorker as readLogPage, readScanPageInWorker as readScanPage } from "./taskPageWorker";
-import { decodeWireRow, MalformedRow, TASK_BOARD_WIRE_VERSION, TASK_PROTOTYPE_WIRE_VERSION, type WireRow } from "./taskWire";
+import { decodeWireRow, MalformedRow, LEGATUS_WIRE_VERSION, TASK_BOARD_WIRE_VERSION, TASK_OPERATOR_WAIT_WIRE_VERSION, TASK_PROTOTYPE_WIRE_VERSION, type WireRow } from "./taskWire";
 import { linkStoreStep } from "./syncFailure";
 
 /** `detail` names the check a malformed answer failed. */
@@ -24,6 +24,7 @@ export const SCAN_PROJECTS = 200;
 const IDLE_CURSOR_SAVE_MS = 600_000;
 /** Membership omitted before an older v3 cursor confirmed its first peer. */
 const BOARD_MEMBERSHIP_REPLAY_VERSION = 1;
+const OPERATOR_WAIT_REPLAY_VERSION = 2;
 const lastSaved = sharedLinkState("taskExchange.lastSaved", () => new Map<string, number>());
 /** One exchange per link and peer store, kept across calls: a cursor that
     moved in memory is what the next call sends. */
@@ -64,6 +65,7 @@ export class TaskExchange {
   private dirty = false;
   private moved = false;
   private peerTaskWireVersion: number;
+  private waitConfirmed = false;
   private hasConsumedPull: boolean;
   private boardReplayVersion: number;
   /** Rows applied or sent over this exchange. */
@@ -73,6 +75,11 @@ export class TaskExchange {
     const held = readTaskCursor(link.id, link.store);
     this.peerTaskWireVersion = readPeerTaskWireVersion(link.id, link.store);
     this.boardReplayVersion = held?.boardReplayVersion ?? 0;
+    // A v7 client could already have recorded a v8 server's capability
+    // while omitting the field on push and advertising only v7 on pull.
+    if (this.peerTaskWireVersion >= TASK_OPERATOR_WAIT_WIRE_VERSION && this.boardReplayVersion < OPERATOR_WAIT_REPLAY_VERSION) {
+      this.peerTaskWireVersion = TASK_OPERATOR_WAIT_WIRE_VERSION - 1;
+    }
     this.hasConsumedPull = Boolean(held && (held.pull !== null || held.pullCovered.length));
     this.pull = held?.pull ?? null;
     this.pushed = held?.pushed ?? null;
@@ -94,6 +101,7 @@ export class TaskExchange {
 
   /** Starts one sync: counts the rows it moves. */
   begin(): void {
+    this.waitConfirmed = false;
     this.movedRows = 0;
     this.pullMore = false;
     this.pushMore = false;
@@ -146,6 +154,13 @@ export class TaskExchange {
         this.pushMore = page.more;
       }
     }
+    // A peer can roll back between syncs while keeping its store. Hold only
+    // pages containing the v8 field until this sync confirms the receiver.
+    if (!this.waitConfirmed && Array.isArray(request.push?.rows) && request.push.rows.some(row => "operatorWait" in row)) {
+      delete request.push;
+      this.inflight = null;
+      this.pushMore = true;
+    }
     return request;
   }
 
@@ -153,8 +168,15 @@ export class TaskExchange {
       `still` throws when the link this answer came over no longer stands; it
       is asked after every wait for the store. */
   async accept(body: Record<string, unknown>, linked: ReadonlySet<string>, still: () => void = () => {}): Promise<void> {
-    const peerVersion = body.taskWireVersion;
-    const upgradeVersion = typeof peerVersion === "number" && Number.isSafeInteger(peerVersion) && peerVersion > this.peerTaskWireVersion ? peerVersion : null;
+    // A v9 peer changed only the seat address vocabulary.
+    const advertised = body.taskWireVersion === LEGATUS_WIRE_VERSION ? TASK_OPERATOR_WAIT_WIRE_VERSION : body.taskWireVersion;
+    const peerVersion = typeof advertised === "number" && Number.isSafeInteger(advertised) && advertised > 0 ? advertised : 0;
+    this.waitConfirmed = peerVersion >= TASK_OPERATOR_WAIT_WIRE_VERSION;
+    if (!this.waitConfirmed && this.peerTaskWireVersion >= TASK_OPERATOR_WAIT_WIRE_VERSION) {
+      this.peerTaskWireVersion = peerVersion;
+      this.dirty = true;
+    }
+    const upgradeVersion = peerVersion > this.peerTaskWireVersion ? peerVersion : null;
     const tasks = body.tasks as Record<string, unknown> | undefined;
     const replayPull = this.hasConsumedPull;
     if (tasks?.wait === true) {
@@ -224,7 +246,8 @@ export class TaskExchange {
   /** Replay even a fresh exchange: its first push preceded capability confirmation. */
   private confirmPeerTaskWireUpgrade(version: number, replayPull: boolean): void {
     this.peerTaskWireVersion = version;
-    if (version >= TASK_BOARD_WIRE_VERSION) this.boardReplayVersion = BOARD_MEMBERSHIP_REPLAY_VERSION;
+    if (version >= TASK_OPERATOR_WAIT_WIRE_VERSION) this.boardReplayVersion = OPERATOR_WAIT_REPLAY_VERSION;
+    else if (version >= TASK_BOARD_WIRE_VERSION) this.boardReplayVersion = BOARD_MEMBERSHIP_REPLAY_VERSION;
     // The confirming response already used the advertised request version.
     // Replay earlier pulls, while preserving a fresh v3 scan's current page.
     if (replayPull) {

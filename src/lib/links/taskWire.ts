@@ -13,7 +13,7 @@ import type { PrototypeReviewReplica } from "@/lib/prototypeReview/types";
 import { TASK_COLORS, TASK_DETAILS_LIMIT, TASK_SYNC_GROUPS, TASK_TEXT_LIMIT, type BoardTask, type TaskBoardVisibility, type TaskColor, type TaskPlacement, type TaskStatus, type TaskSyncGroup } from "@/lib/tasks/types";
 
 import { isStamp } from "./stamp";
-import { effectiveStamp, newestStamp } from "./taskStamp";
+import { declaresOperatorWait, effectiveStamp, newestStamp } from "./taskStamp";
 
 export type WireTask = {
   id: string; project: string; text: string; details?: string; status: TaskStatus; board?: TaskBoardVisibility;
@@ -21,6 +21,7 @@ export type WireTask = {
   workLinks?: StoredWorkLink[]; machine: string; handover?: { to: string };
   createdAt: string; updatedAt: string; s: Record<TaskSyncGroup, string>;
   prototypeReviewReplica?: PrototypeReviewReplica;
+  operatorWait?: true;
 };
 export type WireGone = { id: string; project: string; gone: string };
 export type WireStub = { id: string; project: string; withheld: string };
@@ -33,7 +34,17 @@ export const TASK_PROTOTYPE_WIRE_VERSION = 5;
 export const TASK_QUESTIONS_WIRE_VERSION = 6;
 /** v7 adds per-question skipped; a v6 peer's strict schema fails the exchange. */
 export const TASK_QUESTION_SKIP_WIRE_VERSION = 7;
-export const TASK_WIRE_VERSION = TASK_QUESTION_SKIP_WIRE_VERSION;
+/** v8 carries only the owning machine's affirmative operator wait. */
+export const TASK_OPERATOR_WAIT_WIRE_VERSION = 8;
+export const TASK_WIRE_VERSION = TASK_OPERATOR_WAIT_WIRE_VERSION;
+
+/** Board sync v9 adds the Legatus address to sm. Its task encoding stays
+ * at v8, so a peer upgrade must not invalidate task cursors. */
+export const LEGATUS_WIRE_VERSION = 9;
+export const BOARD_SYNC_VERSION = Math.max(TASK_WIRE_VERSION, LEGATUS_WIRE_VERSION);
+export function supportsLinkedLegatus(version: unknown): boolean {
+  return typeof version === "number" && Number.isSafeInteger(version) && version >= LEGATUS_WIRE_VERSION;
+}
 
 export const isWireGone = (row: WireRow): row is WireGone => "gone" in row;
 export const isWireStub = (row: WireRow): row is WireStub => "withheld" in row;
@@ -61,6 +72,8 @@ export function encodeTask(task: BoardTask, self: { id: string; prefix: string }
     id: task.id, project: task.project, text: task.text,
     ...(options.includeBoard !== false && task.board !== undefined ? { board: task.board } : {}),
     ...(task.details !== undefined ? { details: task.details } : {}), status: task.status,
+    ...(peer >= TASK_OPERATOR_WAIT_WIRE_VERSION && (task.machine ?? self.id) === self.id
+      && declaresOperatorWait(task) ? { operatorWait: true } : {}),
     ...(task.color ? { color: task.color } : {}), ...(task.icon ? { icon: task.icon } : {}),
     ...(task.priority === "high" || task.priority === "low" ? { priority: task.priority } : {}),
     placement: task.placement, ...(task.pos ? { pos: task.pos } : {}),
@@ -102,7 +115,7 @@ function validWorkLink(value: unknown): value is StoredWorkLink {
     && Object.keys(value).length === 5;
 }
 
-const GROUP_KEYS = new Set(["id", "project", "text", "details", "status", "color", "icon", "priority", "placement", "pos", "workLinks", "machine", "handover", "createdAt", "updatedAt", "s", "board", "prototypeReviewReplica"]);
+const GROUP_KEYS = new Set(["id", "project", "text", "details", "status", "color", "icon", "priority", "placement", "pos", "workLinks", "machine", "handover", "createdAt", "updatedAt", "s", "board", "prototypeReviewReplica", "operatorWait"]);
 
 function validateWireTask(row: Record<string, unknown>): asserts row is WireTask {
   const fail = (field: string): never => { throw new MalformedRow(field); };
@@ -114,6 +127,7 @@ function validateWireTask(row: Record<string, unknown>): asserts row is WireTask
   if (row.details !== undefined && (typeof row.details !== "string" || row.details.length > TASK_DETAILS_LIMIT)) fail("details");
   if (row.board !== undefined && row.board !== "hidden" && row.board !== "shown") fail("board");
   if (!["inbox", "assigned", "blocked", "done"].includes(row.status as string)) fail("status");
+  if (row.operatorWait !== undefined && (row.operatorWait !== true || row.status !== "blocked")) fail("operatorWait");
   if (row.color !== undefined && !(TASK_COLORS as readonly unknown[]).includes(row.color)) fail("color");
   if (row.icon !== undefined) { const icon = readTaskIconInput(row.icon); if (icon.kind !== "set" || icon.icon !== row.icon) fail("icon"); }
   if (row.priority !== undefined && row.priority !== "high" && row.priority !== "low") fail("priority");

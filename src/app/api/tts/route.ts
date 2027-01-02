@@ -125,13 +125,6 @@ function synthesisRequest(
   text: string,
   fast = false,
 ): { url: string; headers: Record<string, string>; body: string } {
-  if (backend === "fishaudio") {
-    return {
-      url: "https://api.fish.audio/v1/tts",
-      headers: { authorization: `Bearer ${apiKey}`, "content-type": "application/json", model: option.model },
-      body: JSON.stringify({ text, format: "pcm", sample_rate: 24000, latency: "balanced", ...(option.voice === "default" ? {} : { reference_id: option.voice }) }),
-    };
-  }
   if (backend === "soniox") {
     return {
       url: SONIOX_SPEECH_URL,
@@ -222,16 +215,13 @@ async function postSpeech(req: NextRequest, diagnostics: TtsDiagnostics): Promis
   const backend = resolution.effective;
   diagnostics.backend = backend;
   if (req.signal.aborted) return new Response(null, { status: 499 });
-  const option = ttsBackendInfo(Date.now(), true).options.find(row => row.id === backend)!;
+  const option = ttsBackendInfo(true).options.find(row => row.id === backend)!;
   const credential = resolution.apiKey;
   if (!credential) return NextResponse.json({ error: "text-to-speech is unavailable", keyPath: option.keyPath }, { status: 503 });
-  if (backend === "fishaudio" && option.model === "s2.1-pro-free" && option.freeEnded) {
-    return NextResponse.json({ error: "Fish Audio's free model ended on 2026-11-30; choose S2.1 Pro (paid)", code: "fishaudio-free-ended" }, { status: 410 });
-  }
 
   if (body.mode !== undefined && body.mode !== "soniox-pcm" && body.mode !== "pcm") return NextResponse.json({ error: "invalid speech mode" }, { status: 400 });
   const fast = body.mode === "soniox-pcm" || body.mode === "pcm";
-  if ((fast && !isPcmTtsBackend(backend)) || ((backend === "openai" || backend === "fishaudio" || backend === "elevenlabs") && body.mode !== "pcm")) return NextResponse.json({ error: "speech backend changed; refresh configuration" }, { status: 409 });
+  if ((fast && !isPcmTtsBackend(backend)) || ((backend === "openai" || backend === "elevenlabs") && body.mode !== "pcm")) return NextResponse.json({ error: "speech backend changed; refresh configuration" }, { status: 409 });
   if (typeof body.text !== "string" || !body.text.trim()) {
     return NextResponse.json({ error: "text must be a non-empty string" }, { status: 400 });
   }
@@ -306,13 +296,13 @@ async function respondToUpstream(
     });
     const message = backend === "elevenlabs" ? providerErrorMessage(payload, credential) : null;
     const status = providerRefusal ? upstream.status : 502;
-    return NextResponse.json({ error: message ?? `${backend} TTS failed (HTTP ${upstream.status})`, ...(backend === "fishaudio" && option.model === "s2.1-pro-free" && [402, 403, 404].includes(upstream.status) ? { code: "fishaudio-free-refused" } : {}) }, {
+    return NextResponse.json({ error: message ?? `${backend} TTS failed (HTTP ${upstream.status})` }, {
       status, headers,
     });
   }
 
   let contentType = upstream.headers.get("content-type")?.split(";", 1)[0].trim().toLowerCase() ?? "";
-  if ((backend === "fishaudio" || backend === "elevenlabs") && (contentType.startsWith("audio/") || contentType === "application/octet-stream")) contentType = "audio/pcm";
+  if (backend === "elevenlabs" && (contentType.startsWith("audio/") || contentType === "application/octet-stream")) contentType = "audio/pcm";
   if (!contentType.startsWith("audio/") || (fast && contentType !== "audio/pcm")) {
     diagnostics.failure("upstreamStatus", upstream.status);
     void upstream.body.cancel().catch(() => undefined);

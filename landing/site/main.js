@@ -1,6 +1,5 @@
 // Behaviour for the landing: language, install boxes, the legacy giggle and
-// the live demo frames. The hero's demo plays itself (boardDemo.js). Classic
-// script.
+// the live demo frames. The hero's film is film.js. Classic script.
 (function () {
   "use strict";
 
@@ -163,30 +162,8 @@
     box.anims = [];
   }
 
-  // The mascot appears once per viewport: while the hero's legacy box has it
-  // giggling, the hero's own bird steps out of view, and it comes back once
-  // the giggler has ducked ("I'll be in the browser").
-  const heroBirds = () => [...document.querySelectorAll(".hero .catcher")];
-
-  function awayHeroBirds(box, away) {
-    if (box.slot.dataset.install !== "hero") return;
-    for (const bird of heroBirds()) {
-      if (still) {
-        bird.style.visibility = away ? "hidden" : "";
-        continue;
-      }
-      bird.animate(
-        away
-          ? [{ opacity: 1, transform: "none" }, { opacity: 0, transform: "translateY(18px) scale(.9)" }]
-          : [{ opacity: 0, transform: "translateY(18px) scale(.9)" }, { opacity: 1, transform: "none" }],
-        { duration: 320, easing: EASE, fill: "forwards" },
-      );
-    }
-  }
-
   function openLegacy(box) {
     stopAnims(box);
-    awayHeroBirds(box, true);
     box.legacyState = "teasing";
     box.legacy.hidden = false;
     box.legacyLink.setAttribute("aria-expanded", "true");
@@ -222,11 +199,7 @@
   function settleLegacy(box) {
     box.legacyState = "settled";
     box.bubble.textContent = t("legacy.fine");
-    if (still) {
-      awayHeroBirds(box, false);
-      return;
-    }
-    setTimeout(() => { if (box.legacyState === "settled") awayHeroBirds(box, false); }, 1950);
+    if (still) return;
     const m = parts(box.legacy.querySelector(".giggler"));
     box.anims.push(
       m.host.animate([{ transform: "translateY(-60%)" }, { transform: "translateY(14%)" }], {
@@ -237,7 +210,6 @@
   }
 
   function closeLegacy(box) {
-    if (box.legacyState === "teasing") awayHeroBirds(box, false);
     stopAnims(box);
     box.legacyState = "closed";
     box.legacy.hidden = true;
@@ -254,6 +226,11 @@
     document.querySelector('meta[name="description"]').setAttribute("content", t("meta.description"));
     for (const el of document.querySelectorAll("[data-i18n]")) el.textContent = t(el.dataset.i18n);
     for (const el of document.querySelectorAll("[data-i18n-aria]")) el.setAttribute("aria-label", t(el.dataset.i18nAria));
+    for (const el of document.querySelectorAll("[data-i18n-alt]")) el.alt = t(el.dataset.i18nAlt);
+    for (const el of document.querySelectorAll("[data-lang-src]")) {
+      const src = el.dataset.langSrc.replace("{lang}", lang);
+      if (el.getAttribute("src") !== src) el.setAttribute("src", src);
+    }
     for (const el of document.querySelectorAll("[data-i18n-key]")) {
       el.innerHTML = escapeHtml(t(el.dataset.i18nKey)).replace("{key}", "<kbd>/</kbd>");
     }
@@ -267,6 +244,7 @@
       if (box.legacyState === "teasing") box.bubble.textContent = t("legacy.tease");
       if (box.legacyState === "settled") box.bubble.textContent = t("legacy.fine");
     }
+    document.dispatchEvent(new CustomEvent("dlg:lang", { detail: lang }));
     if (!persist) return;
     onLanguage();
     try { localStorage.setItem("dlg-lang", lang); } catch { /* private mode */ }
@@ -290,8 +268,8 @@
 
   // ---------- The phone visitor's action ----------
   //
-  // Delegatus runs on a computer, so on a phone the hero leads with sending
-  // this page there: the system share sheet, or a copied link without one.
+  // Delegatus runs on a computer, so on a phone the install section leads with
+  // sending this page there: the system share sheet, or a copied link without one.
 
   const share = document.querySelector("[data-share]");
   share?.addEventListener("click", async () => {
@@ -310,12 +288,9 @@
     setTimeout(() => { label.textContent = t("share.btn"); }, 2000);
   });
 
-  // The hero's demo counts once, when it first plays on screen.
-  document.addEventListener("demo-start", () => countEvent("demo_start"), { once: true });
-
   // ---------- The live frames ----------
   //
-  // The pictures of the product below the hero are the product: an iframe
+  // The pictures of the product below the Board are the product: an iframe
   // running Delegatus's own interface over invented data (demo/). The page
   // tells a frame which language, step and view to show.
 
@@ -699,7 +674,9 @@
     .then((pkg) => {
       const latest = pkg && pkg["dist-tags"] && pkg["dist-tags"].latest;
       if (!latest) return;
-      document.querySelector("[data-version]").textContent = latest;
+      const version = document.querySelector("[data-version]");
+      version.textContent = latest;
+      version.parentElement.hidden = false;
       if (!pkg.time || !pkg.time[latest]) return;
       // 0.0.0 held the name before the first release under it.
       const times = Object.entries(pkg.time)

@@ -319,7 +319,7 @@ describe.skipIf(!RUN_REAL_AGY_E2E)("in-process Antigravity E2E with real agy (AG
 
       // 1. In-process GET & PUT /api/roles
       const tRoles = performance.now();
-      const getRolesRes = await getRoles();
+      const getRolesRes = await getRoles(new NextRequest("http://127.0.0.1/api/roles"));
       expect(getRolesRes.status).toBe(200);
       const rolesPayload = await getRolesRes.json() as {
         launchChoices: Array<{ engine: string; models: Array<{ id: string; efforts: string[] }> }>;
@@ -339,7 +339,7 @@ describe.skipIf(!RUN_REAL_AGY_E2E)("in-process Antigravity E2E with real agy (AG
         }),
       }));
       expect(putRolesRes.status).toBe(200);
-      const getRolesAfter = await (await getRoles()).json() as typeof rolesPayload;
+      const getRolesAfter = await (await getRoles(new NextRequest("http://127.0.0.1/api/roles"))).json() as typeof rolesPayload;
       expect(getRolesAfter.roles.find((role) => role.id === "builder")?.config).toEqual({
         engine: "antigravity",
         model: "gemini-3.8-flash",

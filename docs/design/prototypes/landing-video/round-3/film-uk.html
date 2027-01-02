@@ -1,0 +1,136 @@
+<!doctype html>
+<html lang="uk">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Delegatus · Фабрика ПЗ, що вчиться</title>
+  <link rel="icon" href="../assets/delegatus-mark.svg">
+  <link rel="stylesheet" href="film.css">
+  <script defer src="../assets/uk/captions.js"></script>
+  <script defer src="player.js"></script>
+</head>
+<body class="film">
+  <a class="skip" href="#main">Перейти до вмісту</a>
+  <header class="mast wrap">
+    <a class="brand" href="#main"><img src="../assets/delegatus-mark.svg" width="36" height="36" alt="">Delegatus</a>
+    <nav aria-label="Навігація"><a href="#merge">Переваги</a><a href="#board">Дошка</a><a href="#install">Встановлення</a>
+      <span class="langs"><a lang="en" hreflang="en" href="film.html">EN</a> <a lang="uk" hreflang="uk" href="film-uk.html" aria-current="page">UK</a></span></nav>
+  </header>
+  <main id="main">
+    <section class="hero wrap"><div class="intro"><h1>Фабрика&nbsp;ПЗ, <span>що вчиться</span></h1><p>Агенти Delegatus пишуть і перевіряють код. Урок із попередньої задачі може підказати Розробнику, що перевірити в новій, аби не повторити помилку.</p></div>
+      <figure class="cinema">
+        <div class="screen">
+          <video playsinline preload="none" aria-label="Короткий фільм про Delegatus" src="media/film-uk.mp4"></video>
+          <div class="poster map" aria-hidden="true">
+            <svg class="wires" viewBox="0 0 800 450" fill="none">
+              <defs>
+                <marker id="arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+                  <path d="M0 0 10 5 0 10Z"/>
+                </marker>
+              </defs>
+              <g stroke-width="2" marker-end="url(#arrow)">
+                <path d="M163 112C220 112 199 195 253 195"/>
+                <path d="M163 291C213 291 209 253 253 253"/>
+                <path d="M540 202H620"/>
+              </g>
+            </svg>
+            <div class="node builder"><i></i>Розробник</div>
+            <div class="node orchestrator"><i></i>Оркестратор</div>
+            <div class="notebook">
+              <svg viewBox="0 0 260 220" fill="none" stroke-linecap="round">
+                <rect x="18" y="14" width="236" height="201" rx="10" fill="var(--stage-muted)"/>
+                <rect x="13" y="8" width="236" height="201" rx="10" fill="var(--paper)"/>
+                <path d="M6 40h15M6 75h15M6 110h15M6 145h15M6 180h15" stroke="var(--stage-muted)" stroke-width="5"/>
+                <path d="M38 66h184" stroke="currentColor" opacity=".32"/>
+                <path d="M46 101l6 6 12-16M46 153l6 6 12-16" stroke="currentColor" stroke-width="4"/>
+                <path d="M83 94h131M83 108h87M83 146h131M83 160h59" stroke="currentColor" stroke-width="6" opacity=".55"/>
+              </svg>
+              <strong>Спільна пам’ять</strong>
+            </div>
+            <div class="node builder next"><i></i>Інший Розробник</div>
+          </div>
+        </div>
+        <figcaption>
+          <div class="controls">
+            <label class="pick" hidden>Вибрати відеофайл <input type="file" accept="video/mp4"></label>
+            <button class="watch" type="button"><span aria-hidden="true">▶</span>Дивитися фільм</button>
+            <span>Українською<span> · 1:38</span></span>
+            <button class="toggle" type="button" aria-expanded="false" aria-controls="chapters">Розділи й субтитри</button>
+          </div>
+        </figcaption>
+      </figure>
+      <ol id="chapters" hidden>
+        <li><button type="button" data-start="0">Запуск Оркестратора</button></li>
+        <li><button type="button" data-start="11.383">Задачі на Дошці</button></li>
+        <li><button type="button" data-start="21.467">Дозволяєте обрати, де шукати</button></li>
+        <li><button type="button" data-start="36.817">Розробка й рев’ю</button></li>
+        <li><button type="button" data-start="56.867">Звіт приходить сам</button></li>
+        <li><button type="button" data-start="67.533">Звіт і злиття змін</button></li>
+        <li><button type="button" data-start="80.55">Уроки для наступних задач</button></li>
+      </ol>
+    </section>
+    <section class="merge wrap" id="merge">
+      <h2>Що можна доручити Delegatus</h2>
+      <article>
+        <h3>Не відкладайте всі зміни через один конфлікт</h3>
+        <p>Налаштуйте проєкт, щоб зливати сумісні зміни разом. Автоматичне злиття оновлює гілки й зупиняється в разі неочікуваних правок. Окремий Рев’юер перевіряє, як усунули конфлікт.</p>
+      </article>
+      <article>
+        <h3>Оберіть іншу модель для незалежного рев’ю</h3>
+        <p>Доручіть Codex перевірити код, який написав Claude. Щоразу новий Рев’юер отримує поточні зміни без історії чату Розробника.</p>
+      </article>
+      <article>
+        <h3>Перевірка стану задач не витрачає токенів</h3>
+        <p>Тікер стежить за роботою й може розбудити Оркестратора, якщо задача застрягла. Після перезапуску чи поновлення ліміту Delegatus може знову взятися за перервану задачу.</p>
+      </article>
+      <article>
+        <h3>Менше зайвих правил для кожної ролі</h3>
+        <p>Куратор переглядає уроки, які агенти зберегли для своєї ролі, об’єднує дублікати й архівує застарілі правила.</p>
+      </article>
+      <details>
+        <summary>Порівняти з Claude Code Review</summary>
+        <div class="sources">
+          <h3>Повторне рев’ю після виправлення</h3>
+          <p><strong>Delegatus</strong> Новий Рев’юер у кожному раунді перевіряє всі зміни.</p>
+          <p><a lang="en" href="https://code.claude.com/docs/en/code-review-pull-requests#what-a-later-review-covers">Claude Code Review</a> Автоматичне рев’ю дивиться насамперед на останні правки. Повне рев’ю запускають коментарем.</p>
+        </div>
+      </details>
+    </section>
+    <section class="interface" id="board">
+      <div class="wrap">
+        <div class="section-head"><h2>Одразу видно, де затримка</h2><p>Перевіряйте перебіг роботи, не чекаючи на звіт. На картках Дошки видно, над чим працюють агенти й що затримує інші задачі.</p></div>
+        <img class="board" width="1200" height="590" src="../round-2/board-uk.svg" alt="На Дошці чотири активні задачі. Ще дві чекають, поки фінансисти підтвердять правило округлення, а мерчанти перейдуть на нову версію.">
+      </div>
+    </section>
+    <section class="install" id="install"><div class="wrap section-head"><div><h2>Перевірте на реальній помилці</h2><p>Запустіть Delegatus локально двома командами. Дайте Оркестратору помилку з кроками відтворення й попросіть виправлення з тестом.</p></div>
+      <pre><code>bun add -g delegatus-cli
+delegatus</code></pre></div>
+    </section>
+  </main>
+  <script type="text/vtt" id="epilogue">
+44
+00:01:20.950 --> 00:01:23.650
+Через велику літеру пошук не спрацював.
+
+45
+00:01:23.700 --> 00:01:26.700
+Після виправлення Розробник зберігає правило.
+
+46
+00:01:26.800 --> 00:01:29.500
+Ви просите вказати у звіті кількість тестів.
+
+47
+00:01:29.550 --> 00:01:32.150
+Оркестратор теж записує урок.
+
+48
+00:01:32.250 --> 00:01:35.450
+Інший Розробник уже має правило для пошуку.
+
+49
+00:01:35.550 --> 00:01:38.450
+Обидва запити знаходять ті самі звіти.
+  </script>
+</body>
+</html>

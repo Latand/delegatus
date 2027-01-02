@@ -1,8 +1,12 @@
+import { openTaskWaits, PR_TITLE_LIMIT as PULL_REQUEST_TITLE_LIMIT, type ListLane } from "@/lib/pipelines/archiveList";
 import { checkCapacity } from "./capacityGovernor";
 import { acknowledgeSeatAgenda, pendingSeatAgenda, reconcileLegatusFormAgenda, reconcileOperatorLaunchAgenda } from "./seatAgenda";
 import { isLegatusProject } from "@/lib/projects/serviceProject";
 import { captureSeatWakeResponseStart, observeSeatWakeResponse, type SeatWakeResponse, type WakeResponseEvidence, type WakeResponseStart } from "./seatWakeResponse";
 import { seatTickInstructionLines, seatTickInstructionReview } from "./seatTickInstructions";
+import type { SeatOrderPorts } from "./seatTickOrders";
+import { readOrdersInForce } from "@/lib/decisions/orderReads";
+import { compactionMark } from "@/lib/orchestrator/compactionScan";
 import { issueDeliverySeatSignals } from "@/lib/forge/issueDelivery";
 import { sendFailureSignals } from "@/lib/runtime/sendFailureNotice";
 import { createInterface } from "node:readline";
@@ -18,7 +22,7 @@ import { deepFreeze } from "@/lib/deepFreeze";
 import { projectAliasResolver, projectAliasSnapshot } from "@/lib/projects/aliases";
 import { withViewerOperation } from "@/lib/viewerLoopMonitor";
 import { shortId } from "@/lib/shortIds";
-import { seatTickCatchUp, seatTickSignalVersion } from "./seatTick";
+import { childFactsSkipReason, seatTickCatchUp, seatTickSignalVersion } from "./seatTick";
 import { pendingAutonomyReports } from "./autonomy";
 import { withdrawRuntimeWake } from "@/lib/orchestrator/seatChannel";
 import { defaultSeatTickAdmissionSources } from "./seatTickAdmissionSources";
@@ -27,12 +31,11 @@ import { readSeatTurnOutcome, type SeatTurnOutcome } from "./seatAuthIncident";
 import { recoverSeatQuotaFromTick } from "./seatQuotaRecovery";
 import { effectiveWorkerLimit } from "@/lib/operator/workerLimit";
 import { projectWorkerCounts } from "@/lib/orchestrator/workerCount";
-import { contextWindowPolicyFor } from "@/lib/orchestrator/contextPolicy";
-import { contextReading, readOrchestratorTranscriptFacts } from "@/lib/orchestrator/health";
-import type { SeatContextUsage } from "./seatAutoRotation";
+import { readSeatContextUsage, type SeatContextUsage } from "./seatAutoRotation";
 import { readDiskPressure, diskPressureLabel, diskPressureWakeReady, type DiskPressure } from "@/lib/state/diskPressure";
 import { currentMemoryPressure, memoryPressureLine, memoryPressureSignals, type MemoryPressure } from "@/lib/state/memoryPressure";
-import { attemptTempSweepStatus, tempSweepStatus } from "@/lib/tempSweep";
+import { readPassState } from "@/lib/maintenance/passLedger";
+import { attemptTempSweepStatus, tempSweepMode, tempSweepStatus } from "@/lib/tempSweep";
 import { maintenanceRuns } from "@/lib/boardMaintenance/store";
 import { memoryProblemSignals, prepareMemoryProblemRead } from "@/lib/memory/roleProblems";
 import { acknowledgeCurationNoAccountWarning, curationNoAccountWarning } from "@/lib/memory/curation/store";
@@ -40,6 +43,7 @@ import { maintenanceRunIsLive, type MaintenanceRun } from "@/lib/boardMaintenanc
 import crypto from "node:crypto";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
+import { quotaWindowExpired } from "@/lib/accounts/migration/quotaPolicy";
 import { liveFreshObservation } from "@/lib/accounts/accountProjection";
 import { pauseReminderDue } from "@/lib/pipelines/pauseReminder";
 import { finishedLaneWorkDismissed, laneStoppedSinceMs } from "@/lib/pipelines/laneMovement";
@@ -47,7 +51,7 @@ import type { SeatAgendaPauses } from "@/lib/attention/seatAgenda";
 import type { DurableQuotaObservation } from "@/lib/accounts/migration/contracts";
 import fs from "node:fs";
 import path from "node:path";
-import { RUNNING_PAGE, RUNNING_ROTATE, SeatTickAccounting, type AccountingChild, type AccountingOwner, type TicketPosition } from "./seatTickAccounting";
+import { RUNNING_PAGE, RUNNING_ROTATE, SeatTickAccounting, missingLedgerWarning, type AccountingChild, type AccountingOutcome, type AccountingOwner, type TicketPosition } from "./seatTickAccounting";
 import { OUTCOME_LIMIT, readChildLedger } from "./seatTickChildLedger";
 
 import {
@@ -66,14 +70,17 @@ import { sessionKeyFromTranscript, sessionKeyId, type SessionKey } from "@/lib/a
 import { statePath } from "@/lib/configDir";
 import { readAuto, type AutoState } from "@/lib/selfUpdate/auto";
 import { readJsonCache } from "@/lib/state/durableJson";
-import { pageFromEvents, readLifecycleJournal } from "@/lib/lifecycle/journal";
-import { refreshLifecycleJournal } from "@/lib/lifecycle/projector";
+import { journaledDeliveries, pageFromEvents, readLifecycleJournal } from "@/lib/lifecycle/journal";
+import { refreshLifecycleJournal, type LifecycleDelivery } from "@/lib/lifecycle/projector";
 import { scopedReportId } from "@/lib/bridge/store";
 import { recordDeploySnapshots } from "@/lib/bridge/taskChanges";
 import type { SeatTickReportLog } from "./seatTickReports";
 import { operatorLocale } from "@/lib/operator/settings";
 import { bridgeReportsEnabled } from "@/lib/projects/settings";
 import { diskCleanerSignals } from "@/lib/cleaner/diskReport";
+import { diskCleanerMode } from "@/lib/cleaner/mode";
+import { cleanupAlarmSignals } from "@/lib/maintenance/cleanupAlarm";
+import { worktreeSweepMode } from "@/lib/pipelines/worktreeSweep";
 import { viewerRepositoryProjects } from "@/lib/projects/viewerRepository";
 import viewerPackageManifest from "../../../package.json";
 import type { AgentLivenessRecord } from "@/lib/lifecycle/liveness";
@@ -82,16 +89,16 @@ import { canonicalOrchestratorProject, orchestratorSeatEverHeld, orchestratorSea
 import type { RotationRecord } from "@/lib/orchestrator/authority";
 import { activeSeatsByCurrentProject } from "@/lib/orchestrator/seatProjectIdentity";
 import { pipelineCompletedUnreviewed, pipelineReviewSummary } from "@/lib/pipelines/failEdgeBudget";
-import { loadArchivedPipelinesForList, loadArchivedPipelinesForListAsync, loadPipelinesForList, loadPipelinesForListAsync } from "@/lib/pipelines/store";
+import { loadArchivedPipelinesForList, loadArchivedPipelinesForListAsync, loadBoardPipelines, loadPipelinesForListAsync } from "@/lib/pipelines/store";
 import { pipelineTreeContainsWork } from "@/lib/pipelines/git";
 import type { ExecPort } from "@/lib/workflows/provision";
 import { projectTaskPipelineIds } from "@/lib/pipelines/taskBinding";
-import { PIPELINE_MERGE_LIVE_STATES, type Pipeline } from "@/lib/pipelines/types";
+import { PIPELINE_MERGE_LIVE_STATES, type Pipeline, type PipelineStageAttempt } from "@/lib/pipelines/types";
 import { forgeCacheView } from "@/lib/forge/cache";
-import { canonicalRepository, lanePullRequest, pipelineWorkLinks } from "@/lib/forge/resolve";
+import { canonicalRepository, indexMergeHolds, lanePullRequest, pipelineWorkLinks } from "@/lib/forge/resolve";
 import type { ForgeCacheView } from "@/lib/forge/workLinks";
 import { runtimeHostClient, type RuntimeHostClient } from "@/lib/runtime/client";
-import type { RuntimeReceiptStatus } from "@/lib/runtime/contracts";
+import type { RuntimeReceiptStatus, ViewerDeploymentStatus } from "@/lib/runtime/contracts";
 import { latestLedgerDeployment, ledgerDeployment, ledgerDeployments } from "@/lib/runtime/deploymentLedger";
 import { findSeatDeploymentByKey, recoverSeatDeploymentRequests, seatDeploymentsFor, type SeatDeploymentRecord } from "@/lib/orchestrator/seatDeployments";
 import {
@@ -131,6 +138,7 @@ import {
 import { effectiveSeatTickSettings, type SeatTickSettings } from "./seatTickSettings";
 import type { PipelineSummary, TaskSummary } from "./viewerApi";
 import {
+  laneAnnouncementKey,
   SEAT_TICK_CHILDREN_GAPS,
   type SeatTickActivity,
   type SeatTickCheckInput,
@@ -182,8 +190,6 @@ const PULL_REQUEST_ENRICHMENT_BUDGET_MS = 5_000;
 const LOCAL_FINISHED_LANE_LIMIT = 60;
 const LOCAL_GIT_BATCH_SIZE = 8;
 const LOCAL_GIT_TIMEOUT_MS = 250;
-/** Bounded pull request title carried into a wake item. */
-const PULL_REQUEST_TITLE_LIMIT = 120;
 /** Liveness rows one project's check asks for. */
 const LIVENESS_LIMIT = 60;
 /** Bounded child title carried into a wake item. */
@@ -550,7 +556,7 @@ function overdueTaskInputs(sources: SeatTickSources, project: string, now: numbe
   });
 }
 
-export interface SeatTickSources {
+export interface SeatTickSources extends SeatOrderPorts {
   wakeResponse?: (row: SeatWakeResponse, project?: string) => Promise<WakeResponseEvidence>;
   wakeResponseStart?: (conversationId: string) => Promise<WakeResponseStart | undefined>;
   prepareRead?: () => Promise<void>;
@@ -568,7 +574,8 @@ export interface SeatTickSources {
   recoverQuota?: (project: string, rotate: Parameters<typeof recoverSeatQuotaFromTick>[1],
     reportRotationWait: NonNullable<Parameters<typeof recoverSeatQuotaFromTick>[2]>,
     ports?: Parameters<typeof recoverSeatQuotaFromTick>[3],
-    reconcilePendingRotation?: Parameters<typeof recoverSeatQuotaFromTick>[4]) => Promise<boolean>;
+    reconcilePendingRotation?: Parameters<typeof recoverSeatQuotaFromTick>[4],
+    reportWakes?: Parameters<typeof recoverSeatQuotaFromTick>[5]) => Promise<boolean>;
   /** Start a fresh host for a designated seat whose host is gone, without a
       model turn. Absent: the check records the loss and revives nothing. */
   reviveSeatHost?: import("./seatHostRecovery").SeatHostRevival;
@@ -577,7 +584,7 @@ export interface SeatTickSources {
   /** RAM, swap and the tmpfs /tmp; absent reads as no machine line. */
   memoryPressure?: () => MemoryPressure | null;
   /** The last temp sweep's stray counts, for the machine line. */
-  tempSweep?: () => ReturnType<typeof tempSweepStatus>;
+  tempSweep?: () => SeatTempSweep | Promise<SeatTempSweep>;
   attemptTempSweep?: () => ReturnType<typeof attemptTempSweepStatus>;
   maintenanceRuns?: (project: string) => readonly MaintenanceRun[];
   seatFor: typeof orchestratorSeatFor;
@@ -596,8 +603,8 @@ export interface SeatTickSources {
       so it is read only once a check has decided it would pay for a `gh`
       subprocess anyway — and it has to be read at all because the obligation a
       finished lane leaves behind outlives the lane's three days of residence. */
-  archivedPipelines: () => readonly Pipeline[];
-  archivedPipelinesAsync?: () => Promise<readonly Pipeline[]>;
+  archivedPipelines: () => readonly ListLane[];
+  archivedPipelinesAsync?: () => Promise<readonly ListLane[]>;
   tasks: () => readonly BoardTask[];
   overdueTasks?: (project: string, now: number, shown: readonly string[], cursor: OverdueTaskCursor | null, known: readonly string[]) => readonly OverdueBoardTask[];
   registry: () => ReturnType<typeof agentRegistry>;
@@ -654,7 +661,7 @@ export interface SeatTickSources {
   /** Runs the lifecycle projection over the pipelines before the journal is
       paged, so stage events reach `lane-event` (docs/design/orchestrator-reports.md
       §1.9). Absent: the journal is read as it stands. */
-  refreshLifecycle?: (pipelines: readonly Pipeline[]) => void;
+  refreshLifecycle?: (pipelines: readonly Pipeline[], deployments: ViewerDeploymentStatus[]) => void;
   /** The report log, the project's Bridge reports setting and the operator's
       language (§5.1). Absent: the check keeps no report ledger, as with bridge
       reports off. */
@@ -864,16 +871,12 @@ export function defaultSeatTickSources(): SeatTickSources {
       const { runSeatSourceInWorker } = await import("@/lib/scanner/filesResponseWorker");
       await runSeatSourceInWorker({ type: "seat-rule-reports", project, at });
     })),
-    seatContextUsage: (conversationId) => {
-      const conversation = agentRegistry().conversation(conversationId as never);
-      const generation = conversation?.generations.at(-1);
-      if (!conversation || !generation || (conversation.engine !== "claude" && conversation.engine !== "codex")) return null;
-      const model = generation.launchProfile?.model ?? null;
-      const facts = readOrchestratorTranscriptFacts(generation.path, null);
-      const policy = contextWindowPolicyFor(conversation.engine, model, facts);
-      const reading = contextReading({ policy, facts });
-      return { engine: conversation.engine, model, tokens: reading.tokens, windowTokens: reading.limit, estimated: reading.estimated };
+    operatorOrders: project => readOrdersInForce(project),
+    seatCompaction: (conversationId) => {
+      const generation = agentRegistry().conversation(conversationId as never)?.generations.at(-1);
+      return generation ? compactionMark(generation.path) : null;
     },
+    seatContextUsage: (conversationId) => readSeatContextUsage(agentRegistry().conversation(conversationId as never)),
     seatTurnOutcome: async (conversationId) => {
       const conversation = agentRegistry().conversation(conversationId as never);
       const generation = conversation?.generations.at(-1);
@@ -892,7 +895,7 @@ export function defaultSeatTickSources(): SeatTickSources {
     activeSeats: () => activeSeatsByCurrentProject().map((seat) => seat.project),
     capacityGovernor: checkCapacity,
     workerCounts: projectWorkerCounts,
-    pipelines: () => deepFreeze(loadPipelinesForList()),
+    pipelines: () => deepFreeze(loadBoardPipelines()),
     archivedPipelines: () => loadArchivedPipelinesForList(),
     archivedPipelinesAsync: () => withViewerOperation("seat-tick.prepare", loadArchivedPipelinesForListAsync),
     tasks: () => loadTasksForList(),
@@ -903,7 +906,7 @@ export function defaultSeatTickSources(): SeatTickSources {
     deployment: (deploymentId) => ledgerDeployment(deploymentId),
     diskPressure: () => readDiskPressure(),
     memoryPressure: () => currentMemoryPressure(),
-    tempSweep: () => tempSweepStatus(),
+    tempSweep: latestTempSweep,
     attemptTempSweep: () => attemptTempSweepStatus(),
     retirementReport: () => {
       const report = readJsonCache(statePath("host-retirement-report.json"));
@@ -940,8 +943,14 @@ export function defaultSeatTickSources(): SeatTickSources {
         () => registry.withdrawHeldDelivery(delivery.id, operationId, reason));
       return withdrawn.acquired ? withdrawn.value : "unknown";
     },
-    refreshLifecycle: (pipelines) => {
-      refreshLifecycleJournal({ pipelines: [...pipelines] });
+    refreshLifecycle: (pipelines, deployments) => {
+      let deliveries: LifecycleDelivery[] = [];
+      try {
+        deliveries = agentRegistry().lifecycleDeliveries(journaledDeliveries());
+      } catch (error) {
+        console.error("[seat tick] lifecycle deliveries unavailable", error instanceof Error ? error.name : "unknown");
+      }
+      refreshLifecycleJournal({ pipelines: [...pipelines], deliveries, deployments });
     },
     reports: {
       log: (project) => withViewerOperation("seat-tick.reports", () => performanceSpans.wait("seat-tick.reports", async () => {
@@ -1088,12 +1097,12 @@ function isOpen(pipeline: Pipeline): boolean {
  * discarded draft never ran, so nothing it names was ever published and there
  * is nothing for it to have left behind.
  */
-function isFinished(pipeline: Pipeline): boolean {
+function isFinished(pipeline: ListLane): boolean {
   return !pipeline.hiddenAt && (!!pipeline.closedAt || pipeline.state === "completed" || pipeline.state === "closed");
 }
 
-function showsLocalFinishedWork(pipeline: Pipeline): boolean {
-  return isFinished(pipeline) && pipeline.state !== "closed" && !finishedLaneWorkDismissed(pipeline);
+function showsLocalFinishedWork(pipeline: ListLane): boolean {
+  return isFinished(pipeline) && pipeline.state !== "closed" && !("archiveFacts" in pipeline ? pipeline.archiveFacts.dismissed : finishedLaneWorkDismissed(pipeline));
 }
 
 /** The projection `evidence.ts` correlates on, built in-process rather than
@@ -1116,6 +1125,9 @@ export function pipelineSummary(pipeline: Pipeline): PipelineSummary {
   };
 }
 
+type LaneSettlement = Pick<SeatTickOwnLaneInput, "settled" | "decisionAttempt">;
+type LaneAttempt = { stageId: string; attempt: PipelineStageAttempt };
+
 /**
  * What settled about a lane, or nothing (#1749).
  *
@@ -1128,35 +1140,37 @@ export function pipelineSummary(pipeline: Pipeline): PipelineSummary {
  * board. Completion writes closedAt automatically, so that timestamp cannot
  * stand for the seat hearing that the lane completed (#2081).
  */
-function laneSettlement(pipeline: Pipeline): SeatTickOwnLaneInput["settled"] | null {
-  if (deeplyFrozen(pipeline) && seatProjectionHost.__llvSeatTickPipelineSettlement?.has(pipeline)) {
-    return seatProjectionHost.__llvSeatTickPipelineSettlement.get(pipeline) ?? null;
-  }
+function laneSettlementFromAttempts(pipeline: Pipeline, attempts: number, newest: LaneAttempt | null): LaneSettlement | null {
   if (pipeline.hiddenAt || pipeline.dismissedAt || pipeline.state === "closed") return null;
-  const attempts = pipeline.runs.flatMap((run) => run.attempts);
   /* #1938: a spent review budget left an unreviewed head. It is never
      "completed", and it outranks the passed fix attempt it ended on. */
-  if (pipeline.state === "needs_review" || pipeline.pausedState === "needs_review") return "needs_review";
-  if (pipeline.state === "completed") return "completed";
+  if (pipeline.state === "needs_review" || pipeline.pausedState === "needs_review") return { settled: "needs_review" };
+  if (pipeline.state === "completed") return { settled: "completed" };
   if (pipeline.state === "needs_decision" || pipeline.pausedState === "needs_decision") {
     /* A lane that parked with no attempt behind it never ran a stage, so what
        stopped it is its own provisioning (#1799): the base fetch or the
        worktree the controller makes after the create call was answered. The
        seat is told that as what it is, with the reason, rather than as a lane
        "parked on a decision" it would have to go and read. */
-    return attempts.length === 0 ? "provisioning-failed" : "needs_decision";
+    if (attempts === 0) return { settled: "provisioning-failed" };
+    const currentRun = pipeline.runs.find(run => run.stageId === pipeline.cursor?.stageId);
+    const current = currentRun?.attempts.findLast(attempt => !attempt.historical);
+    if (currentRun && current) return decisionSettlement({ stageId: currentRun.stageId, attempt: current });
+    if (newest) return decisionSettlement(newest);
+    // Older rows can lack both a cursor and attempt timestamps.
+    const lastRun = pipeline.runs.findLast(run => run.attempts.length > 0)!;
+    return decisionSettlement({ stageId: lastRun.stageId, attempt: lastRun.attempts.at(-1)! });
   }
   /* Otherwise the lane is still open, and only its newest attempt can say it
      stopped: a stage that failed — a spawn that never came up among them —
      leaves the lane holding an attempt in that state with nothing after it. A
      lane whose newest attempt is running or pending is simply working. */
-  const newest = attempts.reduce<typeof attempts[number] | null>((held, attempt) => {
-    const at = Date.parse(attempt.completedAt ?? attempt.startedAt ?? "");
-    const heldAt = held ? Date.parse(held.completedAt ?? held.startedAt ?? "") : Number.NEGATIVE_INFINITY;
-    return Number.isFinite(at) && at >= heldAt ? attempt : held;
-  }, null);
-  if (newest?.state === "failed") return "failed";
-  if (newest?.state === "needs_decision") return "needs_decision";
+  if (newest?.attempt.state === "failed") return { settled: "failed" };
+  if (newest?.attempt.state === "needs_decision") {
+    // A replacement can own the cursor before it has any movement timestamps.
+    const current = stageAttempt(pipeline);
+    if (!current || current === newest.attempt) return decisionSettlement(newest);
+  }
   /* The answer the seat's own create call could not give it (#1799): the call
      is answered while the base is still unresolved, so "the lane you asked for
      is up and its first stage is running" arrives here instead. It is the
@@ -1165,8 +1179,25 @@ function laneSettlement(pipeline: Pipeline): SeatTickOwnLaneInput["settled"] | n
 
      A lane still in `provisioning` has not been provisioned; one that is
      running with no attempt yet is between the two and settles nothing. */
-  if (pipeline.state === "running" && attempts.length === 1) return "provisioned";
+  if (pipeline.state === "running" && attempts === 1) return { settled: "provisioned" };
   return null;
+}
+
+function decisionSettlement({ stageId, attempt }: LaneAttempt): LaneSettlement {
+  return { settled: "needs_decision", decisionAttempt: { stageId, attempt: attempt.n } };
+}
+
+function laneSettlement(pipeline: Pipeline): LaneSettlement | null {
+  const cache = seatProjectionHost.__llvSeatTickLaneSettlement;
+  if (deeplyFrozen(pipeline) && cache?.has(pipeline)) return cache.get(pipeline) ?? null;
+  let attempts = 0, newestTime = Number.NEGATIVE_INFINITY;
+  let newest: LaneAttempt | null = null;
+  for (const run of pipeline.runs) for (const attempt of run.attempts) {
+    attempts++;
+    const time = Date.parse(attempt.completedAt ?? attempt.startedAt ?? "");
+    if (Number.isFinite(time) && time >= newestTime) { newest = { stageId: run.stageId, attempt }; newestTime = time; }
+  }
+  return laneSettlementFromAttempts(pipeline, attempts, newest);
 }
 
 /** Newest movement instant of a lane, for the backlog bound the decision
@@ -1191,8 +1222,8 @@ function laneMovedAt(pipeline: Pipeline): string | null {
  */
 /** How many other open pipelines a finished marked lane's task waits on
     (#2187 §5.3), the most over its tasks; absent when none waits. */
-export function taskWaitField(pipeline: Pipeline): { taskWaits?: number } {
-  const open = Math.max(0, ...(pipeline.taskFinishWaits ?? []).map((wait) => wait.open.length));
+export function taskWaitField(pipeline: ListLane): { taskWaits?: number } {
+  const open = "archiveFacts" in pipeline ? pipeline.archiveFacts.taskWaits : openTaskWaits(pipeline);
   return open > 0 ? { taskWaits: open } : {};
 }
 
@@ -1211,7 +1242,7 @@ function ownSettledLanes(
      before it could be read, so paying for cold storage on every check would
      buy nothing — and the archive read is the one #1289 kept behind a check
      that had already decided to pay for a subprocess. */
-  const candidates: Array<{ pipeline: Pipeline; settled: NonNullable<SeatTickOwnLaneInput["settled"]>; updatedAt: string | null }> = [];
+  const candidates: Array<{ pipeline: Pipeline; settlement: LaneSettlement; updatedAt: string | null }> = [];
   const before = (left: typeof candidates[number], right: typeof candidates[number]) => {
     const time = (value: string | null) => value ? Date.parse(value) : Number.NaN;
     return (time(right.updatedAt) || 0) - (time(left.updatedAt) || 0) || left.pipeline.id.localeCompare(right.pipeline.id);
@@ -1219,13 +1250,13 @@ function ownSettledLanes(
   for (const pipeline of pipelines) {
     if (canonicalProject(pipeline.project) !== project) continue;
     if (pipeline.srcConversationId !== seat.conversationId) continue;
-    const settled = laneSettlement(pipeline);
-    if (!settled) continue;
-    /* The legacy bare id announced only provisioning. A later state is new
-       news, and a landed wake records that state separately (#2081). */
-    if (announced.includes(`${pipeline.id}:${settled}`)
-      || (settled === "provisioned" && announced.includes(pipeline.id))) continue;
-    const candidate = { pipeline, settled, updatedAt: laneMovedAt(pipeline) };
+    const settlement = laneSettlement(pipeline);
+    if (!settlement) continue;
+    /* A bare id credits provisioning (#2081). A legacy decision token
+       identifies no attempt, so the current park can earn its own credit. */
+    if (announced.includes(laneAnnouncementKey({ id: pipeline.id, ...settlement }))
+      || (settlement.settled === "provisioned" && announced.includes(pipeline.id))) continue;
+    const candidate = { pipeline, settlement, updatedAt: laneMovedAt(pipeline) };
     if (!catchUp && candidates.length === OWN_LANE_LIMIT && before(candidate, candidates.at(-1)!) >= 0) continue;
     let low = 0, high = candidates.length;
     while (low < high) {
@@ -1236,15 +1267,15 @@ function ownSettledLanes(
     candidates.splice(low, 0, candidate);
     if (!catchUp && candidates.length > OWN_LANE_LIMIT) candidates.pop();
   }
-  return candidates.map(({ pipeline, settled, updatedAt }) => ({
+  return candidates.map(({ pipeline, settlement, updatedAt }) => ({
       id: pipeline.id,
       title: redactBounded(pipeline.task.split("\n")[0] ?? "", OWN_LANE_TITLE_LIMIT),
-      settled,
+      ...settlement,
       updatedAt,
-      ...(settled === "provisioning-failed"
+      ...(settlement.settled === "provisioning-failed"
         ? { detail: redactBounded(pipeline.stateDetail ?? "", OWN_LANE_DETAIL_LIMIT) || null }
         : {}),
-      ...(settled === "needs_review" && pipelineReviewSummary(pipeline) ? { review: pipelineReviewSummary(pipeline)! } : {}),
+      ...(settlement.settled === "needs_review" && pipelineReviewSummary(pipeline) ? { review: pipelineReviewSummary(pipeline)! } : {}),
       ...taskWaitField(pipeline),
     }));
 }
@@ -1399,7 +1430,7 @@ function pauseInputs(pipelines: readonly Pipeline[], seat: SeatTickSeatInput | n
         }
         const observation = observations.get(condition.engine)?.find(row => row.engine === condition.engine && row.accountId === condition.accountId);
         const window = observation?.limits?.[condition.window];
-        pauseConditionMet = liveFreshObservation(observation, now) && !!window
+        pauseConditionMet = !!observation && liveFreshObservation(observation, now) && !!window && !quotaWindowExpired(window, now, Date.parse(observation.observedAt))
           && Number.isFinite(window.usedPercent) && window.usedPercent >= 0 && window.usedPercent < condition.belowPercent;
       }
       return [pipeline.id, { pausedBy: by, pausedAt: pipeline.pausedAt ?? pipeline.createdAt,
@@ -1704,7 +1735,7 @@ export function readRetirementJournalWindow(filename: string, sinceMs: number): 
   return { covered: false, sweeps };
 }
 
-function signals(project: string, seat: SeatTickSeatInput | null, sources: SeatTickSources, shown: readonly string[] = [], projectKeys: readonly string[] = [project],
+function signals(project: string, seat: SeatTickSeatInput | null, sources: SeatTickSources, latest: ReturnType<typeof latestLedgerDeployment>, shown: readonly string[] = [], projectKeys: readonly string[] = [project],
   telegramFailuresShown: readonly SeatTickTelegramFailureShown[] = []): SeatTickSignalInput[] {
   /* A Telegram failure a landed wake showed is not raised again, also not to
      a successor seat after rotation, and is recorded on its round. */
@@ -1742,7 +1773,6 @@ function signals(project: string, seat: SeatTickSeatInput | null, sources: SeatT
      had all succeeded (#1262). A signal that says production rolled back is one
      an orchestrator acts on, so it has to be about the deployment that actually
      happened last. */
-  const latest = sources.latestDeployment();
   const last = latest.state === "ok" ? latest.value : null;
   if (last && last.terminal && last.phase !== "succeeded") {
     found.push({ id: "deploy", label: `the last deployment ended ${last.phase}` });
@@ -1779,6 +1809,22 @@ function signals(project: string, seat: SeatTickSeatInput | null, sources: SeatT
       const names = `: ${subjects.slice(0, 3).map(subject => subject.label).join("; ")}${more}`;
       found.push({ id: "host-retirement", actionable: true, label: redactBounded(`host retirement: ${failed.length} failed, ${unknown.length} undetermined${names}`, 800) });
     }
+    /* Agent scopes still holding processes after their agent ended, or holding
+       a runaway number of tasks. A scope no row records has no conversation,
+       so it goes to the seat of the Viewer's own project, as machine signals do. */
+    const machineSeat = viewerOwnProjectKeys().includes(project);
+    const scopes = (Array.isArray(report.leftoverScopes) ? report.leftoverScopes : []).flatMap(leftover => {
+      const conversation = subject(leftover.conversationId);
+      if (!conversation && !(leftover.conversationId === null && machineSeat)) return [];
+      const title = conversation ? `${redactBounded(conversation.generations.at(-1)?.launchProfile.title ?? "agent", 60)} (${conversation.id})` : "no recorded agent";
+      const why = leftover.reason === "task-count" ? "runaway task count" : leftover.reason === "agent-ended" ? "agent exited" : "agent gone";
+      return [`${leftover.unit} ${leftover.tasks} tasks, ${why}: ${title}`];
+    });
+    if (scopes.length > 0) {
+      const more = scopes.length > 3 ? `; and ${scopes.length - 3} more` : "";
+      found.push({ id: "agent-scope-leftovers", actionable: true,
+        label: redactBounded(`agent scopes left running or runaway: ${scopes.slice(0, 3).join("; ")}${more}`, 800) });
+    }
   }
   const stalled = sources.retirementJournal
     ? stalledRetirementClause(sources.retirementJournal(sources.now() - RETIREMENT_STALL_WINDOW_MS))
@@ -1806,17 +1852,55 @@ function memoryPressureOf(sources: SeatTickSources): MemoryPressure | null {
   try { return sources.memoryPressure?.() ?? null; } catch { return null; }
 }
 
+type SeatTempSweep = Pick<NonNullable<ReturnType<typeof tempSweepStatus>>, "at" | "stray" | "failed" | "failureReason"> | null;
+
+async function latestTempSweep(): Promise<SeatTempSweep> {
+  const { last } = await readPassState("temp");
+  const report = tempSweepStatus();
+  // A helper stopped by the supervisor leaves the preceding report in place.
+  if (!last || last.outcome === "done" || (report && Date.parse(report.at) > Date.parse(last.at))) return report;
+  const fallback = last.outcome === "memory-cap" ? "memory cap exceeded"
+    : last.outcome === "time-cap" ? "time limit exceeded"
+    : last.termination ? `worker ended by ${last.termination}` : report?.failed ? report.failureReason : last.outcome;
+  return { at: last.at, failed: true, failureReason: last.reason?.split("\n", 1)[0]?.trim() || fallback };
+}
+
 /** The wake's machine line: memory, swap, the tmpfs /tmp, and what the last
     temp sweep removed from /tmp and /var/tmp, and the minute scratch worker's results. */
-export function seatTickMachineLine(pressure: MemoryPressure | null, sweep: ReturnType<typeof tempSweepStatus> | undefined,
+export function seatTickMachineLine(pressure: MemoryPressure | null, sweep: SeatTempSweep | undefined,
   scratch?: ReturnType<typeof attemptTempSweepStatus>): string | null {
-  if (!pressure && !scratch) return null;
+  if (!pressure && !scratch && !sweep?.failed) return null;
   const stray = sweep?.stray;
   const lines: string[] = [];
   if (pressure) lines.push(memoryPressureLine(pressure));
-  if (stray && sweep) lines.push(`Last temp sweep at ${sweep.at}: removed ${stray.removed} stray director${stray.removed === 1 ? "y" : "ies"} older than ${stray.maxAgeHours} h from /tmp and /var/tmp (${(stray.removedBytes / 1e9).toFixed(2)} GB), ${stray.deferred} deferred.`);
-  if (scratch) lines.push(`Last stage scratch sweep at ${scratch.at}: ${scratch.removed} removed, ${scratch.held} held, ${scratch.deferred} deferred.`);
+  if (sweep?.failed) {
+    const reason = sweep.failureReason?.replace(/\s+/g, " ").trim().slice(0, 200) || "unknown error";
+    lines.push(`Last temp sweep failed at ${sweep.at}: ${reason}`);
+  } else if (stray && sweep) lines.push(`Last temp sweep at ${sweep.at}: removed ${stray.removed} stray director${stray.removed === 1 ? "y" : "ies"} older than ${stray.maxAgeHours} h from /tmp and /var/tmp (${(stray.removedBytes / 1e9).toFixed(2)} GB), ${stray.deferred} deferred.`);
+  if (scratch) {
+    const label = `Last stage scratch sweep at ${scratch.at}${scratch.status ? ` (${scratch.status})` : ""}`
+      + (scratch.alarm === "legacy_lock_unproven" ? `, alarm ${scratch.alarm}: a sweep-journal claim of the previous lock protocol has no proof its writer ended; the attempt-temp report names it and its recovery`
+        : scratch.alarm === "sweep_claim_unverifiable" ? `, alarm ${scratch.alarm} (${scratch.alarmReason ?? "unknown"}): a sweep-journal claim could not be verified and every sweep admission waits behind it; the attempt-temp report names it`
+          : "");
+    lines.push(scratch.removed === undefined ? `${label}. Counts unavailable.`
+      : `${label}: ${scratch.removed} removed, ${scratch.held} held, ${scratch.deferred} deferred.`);
+  }
   return lines.join(" ");
+}
+
+/** A cleanup pass that does not work is the Delegatus seat's to fix. An
+    installation without such a seat tells every seat, as it does a low disk. */
+async function cleanupSignals(project: string, sources: SeatTickSources, shown: readonly string[], seat: SeatTickSeatInput | null): Promise<SeatTickSignalInput[]> {
+  const { diskPressure } = sources;
+  if (!diskPressure) return [];
+  const own = viewerOwnProjectKeys();
+  if (!own.includes(project) && own.some(key => sources.seatEverHeld?.(key) ?? true)) return [];
+  const temp = tempSweepMode() === "on";
+  return cleanupAlarmSignals({ shown, seat, pressure: diskPressure, kinds: [
+    ...(worktreeSweepMode() === "on" ? ["worktrees" as const] : []),
+    ...(temp ? ["temp" as const, "attempt-temp" as const, "temporary-data" as const] : []),
+    "release-retention",
+    ...(diskCleanerMode(process.env) === "on" ? ["disk-cleaner" as const] : [])] });
 }
 
 async function diskPressureSignals(sources: SeatTickSources): Promise<SeatTickSignalInput[]> {
@@ -1872,7 +1956,7 @@ export function repoDirForProject(
       nothing because the hot store happens to be empty is the same silence
       read off a different shelf (#1289). Never read here on its own: the
       caller pays for the archive when it has already decided to. */
-  archived: readonly Pipeline[] = [],
+  archived: readonly ListLane[] = [],
 ): string | null {
   const canonicalProject = seatProjectResolver();
   const canonical = canonicalProject(project);
@@ -1921,7 +2005,7 @@ function changeFingerprint(
        so the guard has to see them move: closing the lane out is the discharge,
        and a guard blind to it would suppress the reason while a second lane
        settled behind the first. */
-    ...ownLanes.map((lane) => `o:${lane.id}:${lane.settled}:${lane.updatedAt ?? ""}`),
+    ...ownLanes.map((lane) => `o:${laneAnnouncementKey(lane)}:${lane.updatedAt ?? ""}`),
     /* A settled deploy decides a wake reason of its own (#2063), and a second
        deploy settling behind the first is movement the guard has to see. */
     ...settledDeploys.map((deploy) => `d:${deploy.deploymentId}:${deploy.phase}`),
@@ -1960,7 +2044,7 @@ function digest(parts: readonly string[]): string {
 /** Projects worth checking: everyone with a seat, plus everyone with work and
     nobody to do it. A project with neither is not a project the tick has an
     opinion about. */
-export function seatTickProjects(sources: SeatTickSources): string[] {
+export function seatTickProjects(sources: SeatTickSources, visitTask?: (task: BoardTask) => void): string[] {
   const canonicalProject = seatProjectResolver();
   const projects = new Set(sources.activeSeats().map(canonicalOrchestratorProject));
   for (const pipeline of sources.pipelines()) {
@@ -1970,6 +2054,7 @@ export function seatTickProjects(sources: SeatTickSources): string[] {
   const linked = tasks.some((task) => task.machine) ? linkedContext() : null;
   for (const task of tasks) {
     if (linked && !runsHere(task, linked)) continue;
+    visitTask?.(task);
     if ((task.status === "inbox" || task.status === "assigned") && task.project) projects.add(canonicalProject(task.project));
   }
   return [...projects].sort();
@@ -2094,7 +2179,7 @@ const execFileAsync = promisify(execFile);
 /** Internal output and comparison lanes owe no main-branch delivery. Legacy
  * local code lanes still work without a forge or a delivery remote. A linked
  * PR is an explicit delivery even when the lane otherwise stays internal. */
-function localLaneDelivery(pipeline: Pipeline, cache: ForgeCacheView): "none" | "merged" | "pending" {
+function localLaneDelivery(pipeline: ListLane, cache: ForgeCacheView): "none" | "merged" | "pending" {
   if (pipeline.delivery?.disposition === "comparison") return "none";
   if (pipeline.merge?.state === "merged") return "merged";
   // Only the explicitly recorded delivery PR proves the lane's delivery.
@@ -2140,7 +2225,7 @@ export async function localLaneContentMissing(base: string, sha: string, ref: st
  * forge account, remote, or `gh` response. The lane row and its accepted SHA
  * identify the exact work; the signal version includes that SHA so a later
  * accepted revision is a new item. */
-async function localFinishedLaneSignals(project: string, pipelines: readonly Pipeline[], cursor: string | null): Promise<{ signals: SeatTickSignalInput[]; cursor: string | null }> {
+async function localFinishedLaneSignals(project: string, pipelines: readonly ListLane[], cursor: string | null): Promise<{ signals: SeatTickSignalInput[]; cursor: string | null }> {
   const canonicalProject = seatProjectResolver();
   const cache = forgeCacheView();
   const finished = [...new Map(pipelines
@@ -2148,7 +2233,7 @@ async function localFinishedLaneSignals(project: string, pipelines: readonly Pip
       && !(pipeline.merge && (PIPELINE_MERGE_LIVE_STATES.has(pipeline.merge.state) || pipeline.merge.state === "refreshing")))
     .map((pipeline) => [pipeline.id, pipeline] as const)).values()]
     .sort((left, right) => {
-      const stamp = (pipeline: Pipeline) => {
+      const stamp = (pipeline: ListLane) => {
         const value = Date.parse(pipeline.closedAt ?? pipeline.createdAt);
         return Number.isFinite(value) ? value : 0;
       };
@@ -2320,7 +2405,7 @@ async function unmergedPullRequests(context: {
     return { pullRequests: [], localPending: [], observed: false, unavailable: standing.gap as SeatTickPullRequestGap, gap: standing };
   }
 
-  let archived: readonly Pipeline[];
+  let archived: readonly ListLane[];
   try {
     archived = await (context.sources.archivedPipelinesAsync ?? context.sources.archivedPipelines)();
   } catch {
@@ -2329,11 +2414,13 @@ async function unmergedPullRequests(context: {
     return failed("lanes-unreadable");
   }
   canonicalProject = seatProjectResolver();
-  const projectLanes = [...context.sources.pipelines(), ...archived]
-    .filter((pipeline) => canonicalProject(pipeline.project) === context.project && !pipeline.hiddenAt);
+  const allLanes = [...context.sources.pipelines(), ...archived]
+    .filter((pipeline) => canonicalProject(pipeline.project) === context.project);
+  const heldBy = indexMergeHolds(allLanes);
+  const projectLanes = allLanes.filter(pipeline => !pipeline.hiddenAt);
   const finished = projectLanes.filter(isFinished);
   if (finished.length === 0) return unasked;
-  const localScan = await localFinishedLaneSignals(context.project, projectLanes, localScanCursor);
+  const localScan = await localFinishedLaneSignals(context.project, projectLanes.filter(lane => !heldBy(lane)), localScanCursor);
   const localPending = localScan.signals;
   localScanCursor = localScan.cursor;
   const cwd = repoDirForProject(context.project, context.sources, archived);
@@ -2368,7 +2455,7 @@ async function unmergedPullRequests(context: {
   if (!result.ok) return failed(result.unavailable, localPending);
   const open = result.pullRequests;
   canonicalProject = seatProjectResolver();
-  const byBranch = new Map<string, Pipeline[]>();
+  const byBranch = new Map<string, ListLane[]>();
   for (const pipeline of projectLanes) {
     const delivery = pipeline.delivery?.target;
     const heads = [pipeline.branch];
@@ -2385,7 +2472,7 @@ async function unmergedPullRequests(context: {
   const found: SeatTickPullRequestInput[] = [];
   for (const pullRequest of open) {
     const lanes = byBranch.get(pullRequest.headRefName) ?? [];
-    const named = (lane: Pipeline) => (lane.delivery?.target.pr === pullRequest.number
+    const named = (lane: ListLane) => (lane.delivery?.target.pr === pullRequest.number
       && canonicalProject(lane.delivery.target.repository) === context.project)
       || lane.runs.some((run) => run.attempts.some((attempt) => attempt.report?.provenance?.pullRequest?.number === pullRequest.number));
     const openedAt = Date.parse(pullRequest.createdAt);
@@ -2397,7 +2484,7 @@ async function unmergedPullRequests(context: {
       return Number.isFinite(bornAt) && openedAt >= bornAt;
     });
     const lane = lanes.find(named) ?? owner;
-    if (!lane || !isFinished(lane)) continue;
+    if (!lane || !isFinished(lane) || heldBy(lane)) continue;
     /* #2187 §4.6: a pull request the merge runner is working on is the
        runner's, not the seat's; one it stopped on comes back with its reason. */
     if (lane.merge && (PIPELINE_MERGE_LIVE_STATES.has(lane.merge.state) || lane.merge.state === "refreshing")) continue;
@@ -2405,9 +2492,9 @@ async function unmergedPullRequests(context: {
       number: pullRequest.number,
       title: redactBounded(pullRequest.title, PULL_REQUEST_TITLE_LIMIT),
       pipelineId: lane.id,
-      pipelineTitle: redactBounded(lane.task.split("\n")[0] ?? "", PULL_REQUEST_TITLE_LIMIT),
+      pipelineTitle: "archiveFacts" in lane ? lane.archiveFacts.seatTitle : redactBounded(lane.task.split("\n")[0] ?? "", PULL_REQUEST_TITLE_LIMIT),
       updatedAt: pullRequest.updatedAt,
-      ...(pipelineCompletedUnreviewed(lane) ? { lastFixUnreviewed: true as const } : {}),
+      ...(("archiveFacts" in lane ? lane.archiveFacts.unreviewed : pipelineCompletedUnreviewed(lane)) ? { lastFixUnreviewed: true as const } : {}),
       ...(lane.merge?.state === "blocked" && lane.merge.reason ? { mergeBlocked: redactBounded(lane.merge.reason, PULL_REQUEST_TITLE_LIMIT) } : {}),
       ...taskWaitField(lane),
     });
@@ -2442,6 +2529,11 @@ const CHILD_LEDGER_BYTES = 16 * 1024 * 1024;
 export const POLL_VISITS = 40;
 const PROJECTION_LIMIT = 60;
 const READY_PAGE = 20;
+/** Ready outcomes one catch-up check projects, by count and by time (at most a
+    quarter of what is left of the check). A catch-up that walked the whole
+    queue outran its check, and the next one started again from zero. */
+export const CATCH_UP_READY_PAGE = 100;
+export const CATCH_UP_READY_MS = 10_000;
 const POLL_PROJECTION_LIMIT = PROJECTION_LIMIT - READY_PAGE;
 /** Lineage edges one discovery page reads. */
 const DISCOVERY_PAGE = 20;
@@ -2664,7 +2756,10 @@ function accountingGap(gap: string | null): SeatTickChildrenGap | null {
  *   re-queued — at the tail once read to the end, at the head when the budget
  *   cut the read, so the next check resumes it first. Every child is reached
  *   in turn; none is ever skipped for being past a page bound.
- * - **Ready.** Owed outcomes are handed to the decision in ready order.
+ * - **Ready.** Owed outcomes are handed to the decision in ready order, one
+ *   bounded page per check. The queue is its own durable position: a landed
+ *   wake removes what it showed, and while more wait behind the page an
+ *   outcome this seat is never shown moves to the tail, still owed.
  *
  * What a check could not account for leaves as a token, never as silence:
  * each condition has its own name in {@link SeatTickChildrenGap}, and the
@@ -2824,11 +2919,13 @@ async function childWork(
     if (ledgerGap && !read.cursor.atEnd && read.outcomes.length >= OUTCOME_LIMIT) readablePageLimited = true;
     if (ledgerGap) {
       if (child.input.status === "unknown") children.push(child.input);
-      const id = `child-ledger:${child.input.conversationId}:${generation.id}`;
-      ledgerWarnings.set(id, {
-        id, episode: JSON.stringify([source.cursor.identity, source.cursor.gap]), actionable: true,
+      const missing = source.cursor.gap === "ledger-missing" && child.owner !== seat.conversationId;
+      const warning = missing ? missingLedgerWarning(source, child.input.title) : {
+        id: `child-ledger:${child.input.conversationId}:${generation.id}`,
+        episode: JSON.stringify([source.cursor.identity, source.cursor.gap]), actionable: true,
         label: `${child.input.title} — spawned child's event ledger has incomplete evidence (${source.cursor.gap})`,
-      });
+      };
+      if (!missing || source.missingShown !== seatTickSignalVersion(warning, seat)) ledgerWarnings.set(warning.id, warning);
     } else unplaced();
     child.generationIndex = (child.generationIndex + 1) % generations.length;
     /* Resume budget-limited healthy reads first. A damaged ledger keeps its
@@ -2895,19 +2992,8 @@ async function childWork(
       observedRunning.add(child.key);
     }
     await seatTickMutation("rotateRunning", () => accounting.rotateRunning(running.slice(0, RUNNING_ROTATE)));
-    const catchUpPollThrough = catchingUp && !gaps.has("discovery-incomplete")
-      ? await seatTickMutation("beginCatchUpPoll", () => accounting.beginCatchUpPoll())
-      : null;
-    const pollTickets = accounting.pollPage(POLL_VISITS).filter(ticket => {
-      if (!catchingUp || catchUpPollThrough === null) return true;
-      if (ticket.kind !== "poll") return false;
-      // Priority tickets represent a ledger read cut during this same outage.
-      // Keep following them even though their replacement ticket has a newer
-      // sequence than the frozen snapshot.
-      if (ticket.key.startsWith(`poll/${encodeURIComponent(project)}/!`)) return true;
-      return Number(ticket.key.slice(ticket.key.lastIndexOf("/") + 1)) <= catchUpPollThrough;
-    });
-    for (const ticket of pollTickets) {
+    let unvisited = catchingUp ? accounting.page("poll", POLL_VISITS + 1).length : 0;
+    for (const ticket of accounting.pollPage(POLL_VISITS)) {
       await yieldToRuntime();
       if (bytesLeft <= 0) break;
       if (ticket.kind !== "poll") throw new Error("invalid poll ticket");
@@ -2915,7 +3001,7 @@ async function childWork(
       if (!child || child.kind !== "child") throw new Error("missing child provenance");
       const observedChild = child;
       child = await seatTickMutation("adoptPoll", () => accounting.adoptPoll(observedChild, ticket.key));
-      if (child.pollKey !== ticket.key) { await seatTickMutation("drop", () => accounting.drop(ticket)); continue; }
+      if (child.pollKey !== ticket.key) { await seatTickMutation("drop", () => accounting.drop(ticket)); unvisited--; continue; }
       // Reserve one uncached projection per ready outcome. If the required
       // refresh would spend that reserve, leave this ticket in place.
       if (projectedRows >= POLL_PROJECTION_LIMIT && !pages.has(`${child.owner}/${child.rowKey}`)) break;
@@ -2924,50 +3010,25 @@ async function childWork(
       const projected = classify(page, child.rowKey);
       if (projectedRows >= POLL_PROJECTION_LIMIT && needsRefresh(projected)) break;
       await poll(child, page, projected);
+      unvisited--;
       // A cold child re-instructed since its last poll contributes immediately.
       if (child.input.status === "running" && !observedRunning.has(child.key)) {
         children.push(child.input);
         observedRunning.add(child.key);
       }
     }
-    // Cold visits count as covered by this pass too; rotate their ticket
-    // before checking the frozen snapshot so an unchanged ledger does not
-    // force an unnecessary extra catch-up check.
     await seatTickMutation("rotateCold", () => accounting.rotateCold(coldVisits));
-    if (catchUpPollThrough !== null) {
-      const next = accounting.page("poll", 1)[0];
-      const pending = next?.kind === "poll" && (next.key.startsWith(`poll/${encodeURIComponent(project)}/!`)
-        || Number(next.key.slice(next.key.lastIndexOf("/") + 1)) <= catchUpPollThrough);
-      catchUpPending = !!pending || readablePageLimited;
-      if (catchUpPending) gaps.add("ledger-pending");
-      else await seatTickMutation("endCatchUpPoll", () => accounting.endCatchUpPoll());
-    }
-    // Page the persisted ready queue, yielding between pages. The cutoff is
-    // the snapshot gathered by this check; deliveries acknowledge its exact ids.
-    const ready = async function* () {
-      if (!catchingUp) {
-        yield* await seatTickMutation("ready", () => accounting.ready(READY_PAGE)); return;
-      }
-      let after: string | undefined;
-      const cutoff = accounting.row()!.sequence;
-      for (;;) {
-        const page = accounting.page("ready", 64, after);
-        for (const ticket of page) {
-          if (Number(ticket.key.slice(ticket.key.lastIndexOf("/") + 1)) > cutoff) return;
-          if (ticket.kind !== "ready") throw new Error("invalid ready ticket");
-          const outcome = accounting.get(ticket.target);
-          if (!outcome || outcome.kind !== "outcome") throw new Error("missing ready outcome");
-          if (outcome.status === "owed" && !outcome.gap) yield outcome;
-        }
-        if (page.length < 64) return;
-        after = page.at(-1)!.key;
-        await new Promise<void>(resolve => setTimeout(resolve, 0));
-      }
-    };
-    for await (const outcome of ready()) {
+    // One page of the persisted ready queue. Deliveries acknowledge its exact
+    // ids; whatever waits behind it is the next check's.
+    const readyPage = catchingUp ? CATCH_UP_READY_PAGE : READY_PAGE;
+    let readyMore = accounting.page("ready", readyPage + 1).length > readyPage;
+    const readyFrom = seatTickWorkRemainingMs() ?? Number.POSITIVE_INFINITY;
+    const readyUntil = readyFrom - Math.min(CATCH_UP_READY_MS, readyFrom / 4);
+    const passedOver: AccountingOutcome[] = [];
+    for (const [index, outcome] of (await seatTickMutation("ready", () => accounting.ready(readyPage))).entries()) {
+      if (catchingUp && index > 0 && (seatTickWorkRemainingMs() ?? Number.POSITIVE_INFINITY) < readyUntil) { readyMore = true; break; }
       await yieldToRuntime();
       if (catchingUp && projectedRows >= POLL_PROJECTION_LIMIT) {
-        await new Promise<void>(resolve => setTimeout(resolve, 0));
         pages.clear();
         projectedRows = 0;
       }
@@ -2991,7 +3052,7 @@ async function childWork(
          test. The child as it stands now is what the test must read. */
       const { terminalAt, lastRecordAt, transcript, transcriptReason, transcriptPath, engine, spawnedAt } = projected.input;
       const { transcriptReason: _frozen, transcriptPath: _frozenPath, ...frozen } = outcome.input;
-      children.push({
+      const owed: SeatTickChildInput = {
         ...frozen,
         terminalAt: terminalAt ?? outcome.input.terminalAt,
         lastRecordAt,
@@ -3000,8 +3061,14 @@ async function childWork(
         ...(transcriptPath ? { transcriptPath, engine } : {}),
         ...(spawnedAt ? { spawnedAt } : {}),
         ...(child.harvestedEpoch === undefined ? {} : { harvestedEpoch: child.harvestedEpoch }),
-      });
+      };
+      children.push(owed);
+      if (childFactsSkipReason(owed, seat)) passedOver.push(outcome);
     }
+    // No wake to this seat can acknowledge these, so at the head of the queue
+    // they would hold back every outcome behind them for good.
+    if (readyMore && passedOver.length) await seatTickMutation("defer", () => accounting.defer(...passedOver));
+    catchUpPending = catchingUp && (readyMore || readablePageLimited || unvisited > 0);
   } catch { gaps.add("registry-unreadable"); }
   return { children, unavailable: worstChildrenGap(gaps), catchUpPending, ledgerWarnings: [...ledgerWarnings.values()] };
 }
@@ -3216,7 +3283,7 @@ const seatProjectionHost = globalThis as typeof globalThis & {
   __llvSeatTickPipelineEvidence?: WeakMap<Pipeline, EvidenceItem>;
   __llvSeatTickTaskEvidence?: WeakMap<object, EvidenceItem>;
   __llvSeatTickPipelineMovement?: WeakMap<Pipeline, string | null>;
-  __llvSeatTickPipelineSettlement?: WeakMap<Pipeline, SeatTickOwnLaneInput["settled"] | null>;
+  __llvSeatTickLaneSettlement?: WeakMap<Pipeline, LaneSettlement | null>;
   __llvSeatTickStoppedLanes?: WeakMap<Pipeline, { by: SeatTickPipelineInput["pausedBy"]; value: Pick<SeatTickPipelineInput, "stopped"> }>;
 };
 function pipelineEvidence(pipeline: Pipeline): EvidenceItem {
@@ -3241,14 +3308,14 @@ async function preparePipelineEvidence(pipeline: Pipeline): Promise<void> {
     cache.set(pipeline, evidence);
   }
 }
-async function preparePipelineMetadata(pipeline: Pipeline): Promise<{ movement: string | null; settlement: SeatTickOwnLaneInput["settled"] | null }> {
+async function preparePipelineMetadata(pipeline: Pipeline): Promise<{ movement: string | null; settlement: LaneSettlement | null }> {
   const movementCache = seatProjectionHost.__llvSeatTickPipelineMovement ??= new WeakMap();
-  const settlementCache = seatProjectionHost.__llvSeatTickPipelineSettlement ??= new WeakMap();
+  const settlementCache = seatProjectionHost.__llvSeatTickLaneSettlement ??= new WeakMap();
   if (deeplyFrozen(pipeline) && movementCache.has(pipeline) && settlementCache.has(pipeline)) {
     return { movement: movementCache.get(pipeline) ?? null, settlement: settlementCache.get(pipeline) ?? null };
   }
   let movement: string | null = null, movementTime = Number.NEGATIVE_INFINITY;
-  let newest: Pipeline["runs"][number]["attempts"][number] | null = null, newestTime = Number.NEGATIVE_INFINITY, attempts = 0;
+  let newest: LaneAttempt | null = null, newestTime = Number.NEGATIVE_INFINITY, attempts = 0;
   const observeMovement = (value: string | null | undefined) => {
     if (!value) return;
     const time = Date.parse(value);
@@ -3262,18 +3329,10 @@ async function preparePipelineMetadata(pipeline: Pipeline): Promise<{ movement: 
     observeMovement(attempt.startedAt);
     observeMovement(attempt.completedAt);
     const time = Date.parse(attempt.completedAt ?? attempt.startedAt ?? "");
-    if (Number.isFinite(time) && time >= newestTime) { newest = attempt; newestTime = time; }
+    if (Number.isFinite(time) && time >= newestTime) { newest = { stageId: run.stageId, attempt }; newestTime = time; }
     if (performance.now() - started >= 8) { await yieldToRuntime(); started = performance.now(); }
   }
-  let settlement: SeatTickOwnLaneInput["settled"] | null = null;
-  if (!pipeline.hiddenAt && !pipeline.dismissedAt && pipeline.state !== "closed") {
-    if (pipeline.state === "needs_review" || pipeline.pausedState === "needs_review") settlement = "needs_review";
-    else if (pipeline.state === "completed") settlement = "completed";
-    else if (pipeline.state === "needs_decision" || pipeline.pausedState === "needs_decision") settlement = attempts === 0 ? "provisioning-failed" : "needs_decision";
-    else if (newest?.state === "failed") settlement = "failed";
-    else if (newest?.state === "needs_decision") settlement = "needs_decision";
-    else if (pipeline.state === "running" && attempts === 1) settlement = "provisioned";
-  }
+  const settlement = laneSettlementFromAttempts(pipeline, attempts, newest);
   if (deeplyFrozen(pipeline)) {
     movementCache.set(pipeline, movement);
     settlementCache.set(pipeline, settlement);
@@ -3456,21 +3515,23 @@ export async function refreshSeatTickEvidence(input: SeatTickCheckInput, sources
   let fresh = await refreshSeatTickInputCooperatively(input, sources);
   const key = await pullRequestEvidenceKey(fresh, sources);
   fresh = await refreshSeatTickInputCooperatively(fresh, sources);
-  const currentlyOwned = (ids: ReadonlySet<string>) => {
+  const currentlyOwned = async (ids: ReadonlySet<string>) => {
+    const archived = await (sources.archivedPipelinesAsync ?? sources.archivedPipelines)();
     const canonicalProject = seatProjectResolver();
     const cache = forgeCacheView();
-    const currentLanes = [...sources.archivedPipelines(), ...sources.pipelines()]
-      .filter(lane => ids.has(lane.id) && canonicalProject(lane.project) === fresh.project);
-    return new Map(currentLanes.map(lane => {
-      const delivery = lane.hiddenAt ? "none"
+    const currentLanes = [...archived, ...sources.pipelines()]
+      .filter(lane => (ids.has(lane.id) || lane.mergeHeldBy) && canonicalProject(lane.project) === fresh.project);
+    const heldBy = indexMergeHolds(currentLanes);
+    return new Map(currentLanes.filter(lane => ids.has(lane.id)).map(lane => {
+      const delivery = heldBy(lane) ? "owned" : lane.hiddenAt ? "none"
         : lane.merge && (PIPELINE_MERGE_LIVE_STATES.has(lane.merge.state) || lane.merge.state === "refreshing")
           ? "owned" : localLaneDelivery(lane, cache);
       return [lane.id, { delivery, local: delivery === "pending" && showsLocalFinishedWork(lane) }] as const;
     }));
   };
-  const excludeCurrentlyOwned = (value: SeatTickCheckInput): SeatTickCheckInput => {
+  const excludeCurrentlyOwned = async (value: SeatTickCheckInput): Promise<SeatTickCheckInput> => {
     if (!value.pullRequests.length && !value.signals.some(signal => signal.id.startsWith("local-unmerged-lane:"))) return value;
-    const owners = currentlyOwned(new Set([...value.pullRequests.map(pr => pr.pipelineId), ...value.signals
+    const owners = await currentlyOwned(new Set([...value.pullRequests.map(pr => pr.pipelineId), ...value.signals
       .filter(signal => signal.id.startsWith("local-unmerged-lane:"))
       .map(signal => signal.id.slice("local-unmerged-lane:".length))]));
     return {
@@ -3666,31 +3727,12 @@ async function gatherSeatTickInputWork(
   try { endedMaintenance = sources.maintenanceRuns?.(canonical) ?? []; }
   catch { /* The maintenance controller journals its own store failure; unrelated seat work still wakes. */ }
   const settledMaintenance = endedMaintenance.filter(run => !maintenanceRunIsLive(run) && run.endedAt && now - Date.parse(run.endedAt) <= policy.backlogAfterMs && !(state.announcedMaintenance ?? []).includes(run.runId)).slice(catchUp ? 0 : -3);
-  const releaseAlerts: NonNullable<SeatTickCheckInput["releaseAlerts"]> = [];
-  try {
-    const release = readReleaseProject(canonical);
-    for (const run of release.history) if (now - run.at <= policy.backlogAfterMs) releaseAlerts.push({ kind: "release-settled", id: `release-settled:${run.key}:${run.at}`, label: `Release ${run.outcome}; task ${run.taskId}, lane ${run.pipelineId}. Read its stage summaries for any product defect seen in the README pictures.` });
-    if (settings.release?.enabled && release.blocked && now - release.blocked.since >= 24 * 3_600_000) releaseAlerts.push({ kind: "release-blocked", id: `release-blocked:${release.blocked.episode}`, label: `A due release has waited 24 hours: ${release.observation?.reason ?? "unreadable blocker"}. Read seat_tick_settings release status.` });
-  } catch { /* The release controller journals store failures; other seat work still wakes. */ }
 
-
-  /* The open set spans EVERY project, not this one's lanes: an event is history
-     because its own lane finished, and reading a lane from another project as
-     terminal because it is not in this project's slice would be the same claim
-     made about the wrong pipeline. */
-  const openPipelineIds = openSeatPipelineIds(hotLanes);
-  /* The projection writes stage, verdict and deploy events into the journal;
-     nothing else runs it on a schedule, so the tick runs it before it reads. */
-  try {
-    sources.refreshLifecycle?.(hotLanes);
-  } catch (error) {
-    console.error("[seat tick] lifecycle projection failed", error instanceof Error ? error.name : "unknown");
-  }
-  const { events, cursor } = eventsSince(canonical, state.eventsThrough, openPipelineIds, hotLanes, sources, catchUp);
-  await yieldToRuntime();
-  const { children, unavailable: childrenUnavailable, catchUpPending: childrenCatchUpPending, ledgerWarnings } = await withViewerOperation("seat-tick.children", () => childWork(canonical, seat, state, policy, sources));
   /* An unreadable board costs this check its routed asks, never the check:
-     the waits stay routed and the next check reads them again. */
+     the waits stay routed and the next check reads them again. Routed asks are
+     read before the lifecycle projection and the children ledger, whose cost
+     grows with the project's history, so a busy seat's asks are not left the
+     last of the check's time. */
   let workerAsks: readonly SeatTickWorkerAskInput[] = [];
   let workerAsksObserved = true;
   let decisionForms: SeatTickCheckInput["decisionForms"];
@@ -3713,6 +3755,24 @@ async function gatherSeatTickInputWork(
       console.error("[seat tick] routed asks unavailable", error instanceof Error ? error.name : "unknown");
     }
   }
+  /* The open set spans EVERY project, not this one's lanes: an event is history
+     because its own lane finished, and reading a lane from another project as
+     terminal because it is not in this project's slice would be the same claim
+     made about the wrong pipeline. */
+  const openPipelineIds = openSeatPipelineIds(hotLanes);
+  // Share the ledger read with the latest-deployment signal. Preparing the
+  // ledger ordering twice would scan deployment metadata twice per check.
+  const latest = sources.latestDeployment(undefined, !!sources.refreshLifecycle);
+  /* The projection writes stage, verdict, delivery and deploy events into the journal;
+     nothing else runs it on a schedule, so the tick runs it before it reads. */
+  try {
+    sources.refreshLifecycle?.(hotLanes, latest.recent ?? (latest.state === "ok" && latest.value ? [latest.value] : []));
+  } catch (error) {
+    console.error("[seat tick] lifecycle projection failed", error instanceof Error ? error.name : "unknown");
+  }
+  const { events, cursor } = eventsSince(canonical, state.eventsThrough, openPipelineIds, hotLanes, sources, catchUp);
+  await yieldToRuntime();
+  const { children, unavailable: childrenUnavailable, catchUpPending: childrenCatchUpPending, ledgerWarnings } = await withViewerOperation("seat-tick.children", () => childWork(canonical, seat, state, policy, sources));
   /* The children source's run of failures (#1465), kept exactly as the
      pull-request source's: advanced by a check that could not account for
      every child, cleared by one that could, and reported once by the decision
@@ -3741,11 +3801,38 @@ async function gatherSeatTickInputWork(
 
   await yieldToRuntime();
   const memory = memoryPressureOf(sources);
-  let sweep: ReturnType<typeof tempSweepStatus> = null;
-  try { sweep = sources.tempSweep?.() ?? null; } catch { /* The line goes without the sweep. */ }
+  let sweep: SeatTempSweep = null;
+  try { sweep = await sources.tempSweep?.() ?? null; } catch { /* The line goes without the sweep. */ }
   let scratch: ReturnType<typeof attemptTempSweepStatus> = null;
   try { scratch = sources.attemptTempSweep?.() ?? null; } catch { /* The other observations still go in the wake. */ }
   const machine = seatTickMachineLine(memory, sweep, scratch);
+  const persisted = state.accounting ? guardedSeatTickPort(new SeatTickAccounting(state.accounting.filename, canonical), "accounting.sources").readState() : undefined;
+  const releaseAlerts: NonNullable<SeatTickCheckInput["releaseAlerts"]> = [];
+  try {
+    const release = readReleaseProject(canonical);
+    const retained = new Set<string>();
+    const shown = new Set(state.itemsShown);
+    // Previous releases used the ordinary signal digest. A first rotation
+    // can already have filtered it from this tick's view of the stored row.
+    const prior = persisted?.itemsShown ?? state.itemsShown;
+    const digest = (value: unknown) => crypto.createHash("sha256").update(JSON.stringify(value)).digest("hex");
+    for (const run of release.history) {
+      const id = `release-settled:${run.key}:${run.at}`;
+      const label = `Release ${run.outcome}; task ${run.taskId}, lane ${run.pipelineId}. Read its stage summaries for any product defect seen in the README pictures.`;
+      retained.add(id);
+      if (!shown.has(id) && prior?.length) {
+        const legacy = `${digest(["signal", id])}@${digest([label, null])}`;
+        if (prior.includes(legacy)) {
+          shown.delete(legacy);
+          shown.add(id);
+        }
+      }
+      if (now - run.at <= policy.backlogAfterMs) releaseAlerts.push({ kind: "release-settled", id, label });
+    }
+    if (shown.size) state = { ...state, itemsShown: [...shown].filter(item => !item.startsWith("release-settled:") || retained.has(item)) };
+    if (settings.release?.enabled && release.blocked && now - release.blocked.since >= 24 * 3_600_000) releaseAlerts.push({ kind: "release-blocked", id: `release-blocked:${release.blocked.episode}`, label: `A due release has waited 24 hours: ${release.observation?.reason ?? "unreadable blocker"}. Read seat_tick_settings release status.` });
+  } catch { /* The release controller journals store failures; other seat work still wakes. */ }
+
   const gathered: SeatTickCheckInput = {
     project: canonical,
     now,
@@ -3769,7 +3856,7 @@ async function gatherSeatTickInputWork(
     pullRequestsUnavailable,
     pullRequestsObserved,
     pullRequestEvidenceKey: pullRequestEvidenceKeyAtRead,
-    signals: [...ledgerWarnings, ...signals(canonical, seat, sources, state.itemsShown ?? [], canonicalProject.keys(canonical), state.telegramFailuresShown ?? []), ...(localPending ?? []), ...(sources.memoryProblems?.(canonical, state.itemsShown ?? [], seat?.conversationId ? seat : null) ?? []), ...await diskPressureSignals(sources), ...await diskCleanerSignals(canonical, state.itemsShown ?? [], seat), ...memoryPressureSignals(memory)],
+    signals: [...ledgerWarnings, ...signals(canonical, seat, sources, latest, state.itemsShown ?? [], canonicalProject.keys(canonical), state.telegramFailuresShown ?? []), ...(localPending ?? []), ...(sources.memoryProblems?.(canonical, state.itemsShown ?? [], seat?.conversationId ? seat : null) ?? []), ...await diskPressureSignals(sources), ...await diskCleanerSignals(canonical, state.itemsShown ?? [], seat), ...await cleanupSignals(canonical, sources, state.itemsShown ?? [], seat), ...memoryPressureSignals(memory)],
     ownLanes,
     settledDeploys,
     settledMaintenance,
@@ -3786,7 +3873,7 @@ async function gatherSeatTickInputWork(
        is what attempted the read, so the gather is what records what became of
        it, and the decision reads that row to know whether this is the outage
        worth putting on the board. */
-    state: { ...state, announcedLanes, eventsThrough: cursor, pullRequestGap, localFinishedLaneCursor: localScanCursor, childrenGap, harvestedChildren, accounting: state.accounting ? guardedSeatTickPort(new SeatTickAccounting(state.accounting.filename, canonical), "accounting.sources").readState().accounting : undefined },
+    state: { ...state, announcedLanes, eventsThrough: cursor, pullRequestGap, localFinishedLaneCursor: localScanCursor, childrenGap, harvestedChildren, accounting: persisted?.accounting },
     policy,
     settings,
     ...await (async () => {

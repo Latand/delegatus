@@ -1,4 +1,4 @@
-import { afterAll, describe, expect, spyOn, test } from "bun:test";
+import { afterAll, beforeEach, describe, expect, spyOn, test } from "bun:test";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -14,6 +14,8 @@ import {
   turnStateFromRecords,
 } from "./activity";
 import { OAUTH_FAILURE_AT, oauthFailureWithRecoveryTail } from "@/lib/accounts/migration/fixtures/claudeRecoveryTail";
+import { cacheSizes } from "@/lib/cacheTelemetry";
+import { globalCache } from "./caches";
 
 const sandbox = fs.mkdtempSync(path.join(os.tmpdir(), "llv-activity-test-"));
 
@@ -378,4 +380,225 @@ describe("readStableTailRecords", () => {
       }
     },
   );
+});
+
+describe("tail record cache weight budget", () => {
+  /* The weight is the decoded tail's UTF-16 estimate (`sourceBytes`). These
+     figures restate the budget in activity.ts: a default window weighs at most
+     256 KiB, one entry at most 16.25 MiB, all of them at most 48.5 MiB. */
+  const KiB = 1024;
+  const MiB = 1024 * KiB;
+  const NORMAL = 128 * KiB;
+  const MEDIUM = 2 * MiB;
+  const WIDE = 8 * MiB + 128 * KiB;
+  const ENTRY_CAP = 2 * WIDE;
+  const TOTAL_CAP = 64 * 2 * NORMAL + 2 * ENTRY_CAP;
+  type Entry = { size: number; mtimeMs: number; nbytes: number; prefixTruncated: boolean; sourceBytes: number };
+  const cache = globalCache<Entry>("tail-v3");
+  const directory = fs.mkdtempSync(path.join(sandbox, "tail-budget-"));
+  let clock = 1_700_000_000;
+  type Fixture = { file: string; size: number; mtimeMs: number; rows: number; tag: number };
+
+  /** Writes `bytes` of ASCII JSONL in rows of about 64 KiB and pins the mtime. */
+  function write(name: string, bytes: number, tag = 0): Fixture {
+    const file = path.join(directory, `${name}.jsonl`);
+    const rows = Math.ceil(bytes / (64 * KiB));
+    const lines: string[] = [];
+    for (let index = 0; index < rows; index++) {
+      const width = Math.floor(bytes / rows) + (index < bytes % rows ? 1 : 0);
+      const empty = JSON.stringify({ t: tag, i: index, p: "" });
+      lines.push(`${JSON.stringify({ t: tag, i: index, p: "x".repeat(width - 1 - empty.length) })}\n`);
+    }
+    fs.writeFileSync(file, lines.join(""));
+    clock += 1;
+    fs.utimesSync(file, clock, clock);
+    const stat = fs.statSync(file);
+    expect(stat.size).toBe(bytes);
+    return { file, size: stat.size, mtimeMs: stat.mtimeMs, rows, tag };
+  }
+  const read = (fixture: Fixture, nbytes?: number) => tailRecordsResult(fixture.file, fixture.size, fixture.mtimeMs, nbytes);
+  function expectWhole(result: ReturnType<typeof tailRecordsResult>, fixture: Fixture) {
+    expect(result.complete).toBe(true);
+    expect(result.prefixTruncated).toBe(false);
+    expect(result.failure).toBeUndefined();
+    expect(result.records.map((record) => record.i)).toEqual(Array.from({ length: fixture.rows }, (_, index) => index));
+    expect(result.records.every((record) => record.t === fixture.tag)).toBe(true);
+  }
+  /** The weights the cache holds, checked against its own telemetry row. */
+  function retained() {
+    let bytes = 0;
+    let keyBytes = 0;
+    for (const [key, entry] of cache) {
+      bytes += entry.sourceBytes;
+      keyBytes += key.length * 2;
+    }
+    const row = cacheSizes().caches.find((candidate) => candidate.owner === "scanner/caches" && candidate.name === "tail-v3");
+    expect(row).toMatchObject({ count: cache.size, bytes: bytes + keyBytes, unmeasured: 0 });
+    expect(cache.size).toBeLessThanOrEqual(64);
+    expect(bytes).toBeLessThanOrEqual(TOTAL_CAP);
+    return { count: cache.size, bytes };
+  }
+  /** Counts the disk reads (one open per miss) and the rows parsed by `run`. */
+  function work<T>(run: () => T): { value: T; opens: number; parses: number } {
+    const open = spyOn(fs, "openSync");
+    const parse = spyOn(JSON, "parse");
+    try {
+      const value = run();
+      return { value, opens: open.mock.calls.length, parses: parse.mock.calls.length };
+    } finally {
+      parse.mockRestore();
+      open.mockRestore();
+    }
+  }
+
+  beforeEach(() => cache.clear());
+  afterAll(() => cache.clear());
+
+  test("a wide read leaves 64 default windows of other files in place and is returned whole each time", () => {
+    const normals = Array.from({ length: 64 }, (_, index) => write(`normal-${index}`, NORMAL, index));
+    for (const fixture of normals) expectWhole(read(fixture), fixture);
+    expect(retained()).toEqual({ count: 64, bytes: 64 * 2 * NORMAL });
+    const keys = [...cache.keys()];
+
+    const wide = write("wide", WIDE, 99);
+    const results: Record<string, unknown>[][] = [];
+    for (let pass = 0; pass < 3; pass++) {
+      const { value, opens, parses } = work(() => read(wide, WIDE));
+      expectWhole(value, wide);
+      // Uncached, every repeat costs exactly one read and one parse per row.
+      expect({ opens, parses }).toEqual({ opens: 1, parses: wide.rows });
+      results.push(value.records);
+    }
+    expect(results[1]).toEqual(results[0]);
+    expect(results[1]).not.toBe(results[0]);
+    expect([...cache.keys()]).toEqual(keys);
+    expect(retained()).toEqual({ count: 64, bytes: 64 * 2 * NORMAL });
+
+    const hits = work(() => normals.map((fixture) => read(fixture)));
+    expect({ opens: hits.opens, parses: hits.parses }).toEqual({ opens: 0, parses: 0 });
+    hits.value.forEach((result, index) => expectWhole(result, normals[index]!));
+    // A hit hands out its own array; reversing it leaves the cached order intact.
+    hits.value[0]!.records.reverse();
+    expectWhole(read(normals[0]!), normals[0]!);
+
+    // Default windows still evict each other oldest first, as before.
+    const next = write("normal-64", NORMAL, 64);
+    read(next);
+    expect([...cache.keys()]).toEqual([...keys.slice(1), next.file]);
+    expect(retained()).toEqual({ count: 64, bytes: 64 * 2 * NORMAL });
+  }, 30_000);
+
+  test("the total weight evicts the oldest wide entries first and the per-entry cap is inclusive", () => {
+    const normals = Array.from({ length: 4 }, (_, index) => write(`total-normal-${index}`, NORMAL, index));
+    for (const fixture of normals) read(fixture);
+    const mediums = Array.from({ length: 8 }, (_, index) => write(`total-medium-${index}`, MEDIUM, 10 + index));
+    for (const fixture of mediums) expectWhole(read(fixture, MEDIUM), fixture);
+    // Eight 2 MiB windows still fit beside the default ones and hit.
+    expect(retained()).toEqual({ count: 12, bytes: 4 * 2 * NORMAL + 8 * 2 * MEDIUM });
+    expect(work(() => mediums.forEach((fixture) => read(fixture, MEDIUM))).opens).toBe(0);
+
+    const first = write("total-wide-0", WIDE, 20);
+    expectWhole(read(first, WIDE), first);
+    expect(cache.get(first.file)?.sourceBytes).toBe(ENTRY_CAP);
+    expect([...cache.keys()]).toEqual([...normals, ...mediums.slice(1), first].map((fixture) => fixture.file));
+
+    const second = write("total-wide-1", WIDE, 21);
+    expectWhole(read(second, WIDE), second);
+    expect([...cache.keys()]).toEqual([...normals, ...mediums.slice(5), first, second].map((fixture) => fixture.file));
+    expect(retained()).toEqual({ count: 9, bytes: 4 * 2 * NORMAL + 3 * 2 * MEDIUM + 2 * ENTRY_CAP });
+
+    // One code unit over the cap is returned whole and evicts nothing.
+    const over = write("total-over", WIDE + 1, 22);
+    const bypass = work(() => read(over, WIDE + 1));
+    expectWhole(bypass.value, over);
+    expect(bypass.opens).toBe(1);
+    expect(cache.has(over.file)).toBe(false);
+    expect(retained()).toEqual({ count: 9, bytes: 4 * 2 * NORMAL + 3 * 2 * MEDIUM + 2 * ENTRY_CAP });
+    expect(work(() => [...normals, first, second].forEach((fixture) => read(fixture, cache.get(fixture.file)!.nbytes))).opens).toBe(0);
+  }, 30_000);
+
+  test("a default window at the count bound evicts the oldest wide entry before any default window", () => {
+    const head = write("count-normal-head", NORMAL);
+    const older = write("count-medium-0", MEDIUM);
+    const middle = Array.from({ length: 61 }, (_, index) => write(`count-normal-${index}`, NORMAL, index));
+    const newer = write("count-medium-1", MEDIUM);
+    read(head);
+    read(older, MEDIUM);
+    for (const fixture of middle) read(fixture);
+    read(newer, MEDIUM);
+    expect(cache.size).toBe(64);
+
+    const arrivals = Array.from({ length: 3 }, (_, index) => write(`count-arrival-${index}`, NORMAL, 100 + index));
+    read(arrivals[0]!);
+    expect(cache.has(older.file)).toBe(false);
+    expect(cache.has(head.file)).toBe(true);
+    read(arrivals[1]!);
+    expect(cache.has(newer.file)).toBe(false);
+    expect(cache.has(head.file)).toBe(true);
+    read(arrivals[2]!);
+    expect([...cache.keys()]).toEqual([...middle, ...arrivals].map((fixture) => fixture.file));
+    expect(retained()).toEqual({ count: 64, bytes: 64 * 2 * NORMAL });
+  }, 30_000);
+
+  test("an entry kept without a recorded weight counts as the widest and is evicted first", () => {
+    const normal = write("legacy-normal", NORMAL);
+    read(normal);
+    const legacy = { ...cache.get(normal.file)! };
+    Reflect.deleteProperty(legacy, "sourceBytes");
+    const legacyPath = path.join(directory, "legacy-unweighed.jsonl");
+    cache.set(legacyPath, legacy);
+    const first = write("legacy-wide-0", WIDE, 1);
+    const second = write("legacy-wide-1", WIDE, 2);
+    read(first, WIDE);
+    expect(cache.has(legacyPath)).toBe(true);
+    read(second, WIDE);
+    expect([...cache.keys()]).toEqual([normal.file, first.file, second.file]);
+    expect(retained()).toEqual({ count: 3, bytes: 2 * NORMAL + 2 * ENTRY_CAP });
+  }, 30_000);
+
+  test("a replacement is charged once and an uncached read drops only an older revision of the same file", () => {
+    const before = write("replace-before", NORMAL, 1);
+    const after = write("replace-after", NORMAL, 2);
+    let target = write("replace-target", MEDIUM, 3);
+    read(before);
+    read(target, MEDIUM);
+    read(after);
+    const order = [before.file, target.file, after.file];
+    expect(retained()).toEqual({ count: 3, bytes: 4 * NORMAL + 2 * MEDIUM });
+
+    // A grown revision replaces the entry in place and releases the old weight.
+    target = write("replace-target", WIDE, 4);
+    expectWhole(read(target, WIDE), target);
+    expect([...cache.keys()]).toEqual(order);
+    expect(retained()).toEqual({ count: 3, bytes: 4 * NORMAL + ENTRY_CAP });
+
+    // Another window of the same revision replaces it with its own weight.
+    const narrow = read(target);
+    expect(narrow).toMatchObject({ complete: true, prefixTruncated: true });
+    expect(narrow.records.map((record) => record.i)).toEqual([target.rows - 1]);
+    expect(retained()).toEqual({ count: 3, bytes: 4 * NORMAL + cache.get(target.file)!.sourceBytes });
+    expect(cache.get(target.file)?.sourceBytes).toBe(2 * 64 * KiB);
+
+    // An oversized read of this revision keeps that window and returns whole.
+    const wider = write("replace-target", WIDE + 1, 5);
+    read(wider);
+    const narrowWeight = cache.get(target.file)!.sourceBytes;
+    expectWhole(read(wider, WIDE + 1), wider);
+    expect(cache.get(target.file)).toMatchObject({ size: wider.size, mtimeMs: wider.mtimeMs, nbytes: 131_072, sourceBytes: narrowWeight });
+    expect(work(() => read(wider)).opens).toBe(0);
+
+    // An oversized read of a newer revision drops the entry that can no longer hit.
+    const newest = write("replace-target", WIDE + 1, 6);
+    expectWhole(read(newest, WIDE + 1), newest);
+    expect([...cache.keys()]).toEqual([before.file, after.file]);
+    expect(retained()).toEqual({ count: 2, bytes: 4 * NORMAL });
+
+    // A failed read is returned unchanged and leaves the cache alone.
+    read(before);
+    fs.writeFileSync(before.file, "{broken}\n");
+    const broken = fs.statSync(before.file);
+    expect(tailRecordsResult(before.file, broken.size, broken.mtimeMs, WIDE)).toEqual({ records: [], complete: false, prefixTruncated: false, failure: "content" });
+    expect([...cache.keys()]).toEqual([before.file, after.file]);
+    expect(retained()).toEqual({ count: 2, bytes: 4 * NORMAL });
+  }, 30_000);
 });

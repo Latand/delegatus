@@ -6,7 +6,7 @@ export function MemCitationCard({ item }: { item: MemCitationItem }) {
   const visibleEntries = item.entries.slice(0, 8);
   const visibleIds = item.rolloutIds.slice(0, 6);
   return (
-    <details className="group my-2 ml-9 overflow-hidden rounded-surface border border-border bg-card text-[12px]">
+    <details className="group overflow-hidden rounded-surface border border-border bg-card text-[12px]">
       <summary className="flex cursor-pointer list-none items-center gap-2 px-3 py-1.5">
         <span className="flex h-6 w-6 shrink-0 items-center justify-center rounded-lg bg-sunken">
           <GlyphIcon name="citation" className="h-3.5 w-3.5" />

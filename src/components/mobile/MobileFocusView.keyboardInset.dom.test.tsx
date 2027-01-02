@@ -7,7 +7,7 @@ import { setRuntimeBusForTests, type RuntimeBusState } from "@/hooks/runtimeBus"
 
 import { emptyStore } from "@/components/runtime/runtimeModel";
 import type { BranchGroup } from "@/components/projectModel";
-import { MOBILE_COMPOSER_CHROME_PX } from "@/lib/composerScroll";
+import { PHONE_LINE_PX } from "@/lib/composerScroll";
 import { installComposerStorageForTests, type ComposerStorageForTests } from "@/test-helpers/composerStorage";
 import type { FileEntry } from "@/lib/types";
 
@@ -128,8 +128,8 @@ function entry(overrides: Partial<FileEntry> & { path: string }): FileEntry {
   };
 }
 
-function view() {
-  const conversation = entry({ path: "/session", title: "Main session", activity: "live", mtime: 9_000 });
+function view(path = "/session") {
+  const conversation = entry({ path, title: "Main session", activity: "live", mtime: 9_000 });
   const group: BranchGroup = { key: conversation.path, columns: [{ file: conversation, tasks: [] }], returnable: [], finished: [], smt: conversation.mtime };
   return (
     <MobileFocusView
@@ -144,6 +144,14 @@ function shell(): HTMLElement {
   return dom.document.querySelector('[data-testid="mobile-chat-shell"]') as unknown as HTMLElement;
 }
 
+async function waitForComposer() {
+  const deadline = performance.now() + 2_000;
+  while (!document.querySelector('[data-testid="mobile-focused-pane"] [data-composer-box] textarea')) {
+    if (performance.now() >= deadline) throw new Error("Phone composer did not mount");
+    await new Promise(resolve => setTimeout(resolve, 10));
+  }
+}
+
 test("keyboard open: the focus root pads the keyboard's overlap out of its height (#983)", async () => {
   /* Layout viewport 800px, visible area 448px: the keyboard covers 352px of
      the layout the root would otherwise fill. That overlap becomes bottom
@@ -153,7 +161,7 @@ test("keyboard open: the focus root pads the keyboard's overlap out of its heigh
   (dom as unknown as Record<string, unknown>).visualViewport = vv;
   G.visualViewport = vv;
   roots.push(mount(view()));
-  await settle();
+  await waitForComposer();
 
   expect(shell()).not.toBeNull();
   expect(shell().style.paddingBottom).toBe("352px");
@@ -168,7 +176,7 @@ test("keyboard closes: the visualViewport resize returns the full-height root (#
   (dom as unknown as Record<string, unknown>).visualViewport = vv;
   G.visualViewport = vv;
   roots.push(mount(view()));
-  await settle();
+  await waitForComposer();
   expect(shell().style.paddingBottom).toBe("352px");
 
   flushSync(() => vv.resizeTo(800));
@@ -177,7 +185,7 @@ test("keyboard closes: the visualViewport resize returns the full-height root (#
 
 test("no visualViewport: the root keeps today's exact layout (#983 fallback)", async () => {
   roots.push(mount(view()));
-  await settle();
+  await waitForComposer();
 
   expect(shell()).not.toBeNull();
   expect(shell().style.paddingBottom).toBe("");
@@ -192,19 +200,21 @@ test("no visualViewport: the root keeps today's exact layout (#983 fallback)", a
    the arithmetic that decides them: the textarea's ceiling plus the mandatory
    chrome fits the visible height, and the root's height is driven by the
    visual viewport, so the clipped shell has everything inside it. */
+/** The bar, the hairline, the row of tools and the text's own padding. */
+const BESIDE = 52 + 1 + 44 + 14;
 const LONG_DRAFT = "line\n".repeat(60);
 
 function composerTextarea(): HTMLTextAreaElement {
   return dom.document.querySelector("textarea") as unknown as HTMLTextAreaElement;
 }
 
-test("integrated, portrait keyboard: long draft caps at 160px and the chrome fits (#983 round 2)", async () => {
+test("integrated, portrait keyboard: a long draft stops at whole lines and the controls fit (#983 round 2)", async () => {
   dom.sessionStorage.setItem("llvDraft:/session", LONG_DRAFT);
   const vv = makeVisualViewport(400);
   (dom as unknown as Record<string, unknown>).visualViewport = vv;
   G.visualViewport = vv;
   roots.push(mount(view()));
-  await settle();
+  await waitForComposer();
 
   /* The root yields the keyboard's 400px overlap, so its content box IS the
      visible area. */
@@ -214,8 +224,9 @@ test("integrated, portrait keyboard: long draft caps at 160px and the chrome fit
   expect(textarea.value).toBe(LONG_DRAFT);
   /* No storage-failure alert takes room from the field (see composerStorage). */
   expect(dom.document.querySelector('[role="alert"]')).toBeNull();
-  expect(textarea.style.height).toBe("160px");
-  expect(160 + MOBILE_COMPOSER_CHROME_PX).toBeLessThanOrEqual(400);
+  const field = Number.parseInt(textarea.style.height, 10);
+  expect(field % PHONE_LINE_PX).toBe(0);
+  expect(field + BESIDE).toBeLessThanOrEqual(400);
 });
 
 test("integrated, a 280px visible viewport: the whole composer unit still fits it (#983 round 2, #1483)", async () => {
@@ -224,23 +235,16 @@ test("integrated, a 280px visible viewport: the whole composer unit still fits i
   (dom as unknown as Record<string, unknown>).visualViewport = vv;
   G.visualViewport = vv;
   roots.push(mount(view()));
-  await settle();
+  await waitForComposer();
 
   expect(shell().style.paddingBottom).toBe("520px");
   const textarea = composerTextarea();
   expect(textarea).not.toBeNull();
   expect(textarea.value).toBe(LONG_DRAFT);
   expect(dom.document.querySelector('[role="alert"]')).toBeNull();
-  /* #983 reserved 156px of chrome here — a docked focus strip, a separate
-     conversation header and a 44px picker row under the input — and shrank the
-     field to 124px to pay for it. Mobile v2 renders none of the three, so the
-     reserve is the bar plus the composer box's own chrome (#1483) and the
-     shared 160px cap fits inside 280 again. */
-  expect(textarea.style.height).toBe("160px");
-  expect(160 + MOBILE_COMPOSER_CHROME_PX).toBeLessThanOrEqual(280);
-  /* Past the ceiling the field scrolls internally (issue #177 item 3
-     preserved), never the window. */
-  expect(textarea.className).toContain("overflow-y-auto");
+  const field = Number.parseInt(textarea.style.height, 10);
+  expect(field % PHONE_LINE_PX).toBe(0);
+  expect(field + BESIDE).toBeLessThanOrEqual(280);
 });
 
 test("a layout-resizing keyboard (resizes-content honored) needs no inset (#983)", async () => {
@@ -251,7 +255,7 @@ test("a layout-resizing keyboard (resizes-content honored) needs no inset (#983)
   (dom as unknown as Record<string, unknown>).visualViewport = vv;
   G.visualViewport = vv;
   roots.push(mount(view()));
-  await settle();
+  await waitForComposer();
 
   expect(shell().style.paddingBottom).toBe("");
 });
@@ -267,7 +271,7 @@ test("a foreign session frame keeps the focused phone conversation and its field
   let commits = 0;
   const root = mount(<Profiler id="phone focus" onRender={() => { commits++; }}>{view()}</Profiler>);
   try {
-    await settle();
+    await waitForComposer();
     const field = dom.document.querySelector("textarea")!;
     field.focus();
     await settle();
@@ -288,5 +292,63 @@ test("a foreign session frame keeps the focused phone conversation and its field
     flushSync(() => root.unmount());
     exerciseBus = false;
     setRuntimeBusForTests(null);
+  }
+});
+
+test("live phone updates mount the reader and composer once per conversation within 300 ms", async () => {
+  // Observe every commit, including deferred work between synchronous frames.
+  // act() would drain the deferred render before the next update could interrupt it.
+  const snapshot = () => {
+    const pane = document.querySelector('[data-testid="mobile-focused-pane"] [data-link-path]');
+    // The mounted feed can show its own skeleton while fetching the first lines.
+    const skeleton = document.querySelector('[data-skeleton="feed"]');
+    return {
+      time: performance.now(),
+      skeleton: !!skeleton && !pane?.contains(skeleton),
+      path: pane?.getAttribute("data-link-path"),
+      reader: pane?.querySelector("[data-log-feed-scroller]") ?? null,
+      composer: pane?.querySelector("[data-composer-box] textarea"),
+    };
+  };
+  const commits: ReturnType<typeof snapshot>[] = [];
+  const frame = (path: string) => (
+    <Profiler id="phone" onRender={() => commits.push(snapshot())}>{view(path)}</Profiler>
+  );
+  const start = performance.now();
+  const root = mount(frame("/session"));
+  roots.push(root);
+  expect(commits[0]!.skeleton).toBe(true);
+  expect(commits[0]!.reader).toBeNull();
+  expect(commits[0]!.composer).toBeFalsy();
+  expect(document.querySelector("[data-mobile2-title-text]")?.textContent).toContain("Main session");
+
+  for (const path of ["/session", "/next"]) {
+    const first = path === "/session";
+    const since = first ? start : performance.now();
+    const offset = first ? 0 : commits.length;
+    if (!first) flushSync(() => root.render(frame(path)));
+    let renders = 0;
+    for (let tick = since + 16; tick < since + 500; tick += 16) {
+      const delay = tick - performance.now();
+      if (delay < 0) continue;
+      await new Promise(resolve => setTimeout(resolve, delay));
+      flushSync(() => root.render(frame(path)));
+      renders++;
+    }
+    expect(renders).toBeGreaterThan(1);
+
+    const updates = commits.slice(offset);
+    const mounted = updates.findIndex(commit => commit.reader !== null);
+    expect(mounted).toBeGreaterThanOrEqual(0);
+    if (!first) expect(mounted).toBe(0);
+    const ready = updates[mounted]!;
+    expect(ready.time - since).toBeLessThanOrEqual(300);
+    expect(ready.composer).toBeTruthy();
+    for (const commit of updates.slice(mounted)) {
+      expect(commit.skeleton).toBe(false);
+      expect(commit.path).toBe(path);
+      expect(commit.reader).toBe(ready.reader);
+      expect(commit.composer).toBe(ready.composer);
+    }
   }
 });

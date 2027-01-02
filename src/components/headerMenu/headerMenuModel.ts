@@ -12,7 +12,7 @@ import type { MemorySettingView } from "@/lib/memory/viewTypes";
     (docs/design/memory-source-switch.md §3.4), on the overview too. */
 export const HEADER_ITEMS = [
   "activity", "team", "update", "qr", "language", "push", "memory", "memorySource", "key",
-  "mapping", "workers", "dictation", "telegram", "voice", "linked", "relay", "ping", "guide", "walk", "signOut", "sound", "awake", "stop",
+  "mapping", "workers", "dictation", "telegram", "voice", "linked", "relay", "ping", "guide", "walk", "year", "signOut", "sound", "awake", "stop",
 ] as const;
 export type HeaderItem = (typeof HEADER_ITEMS)[number];
 export type HeaderSurface = "desktop" | "phone";
@@ -30,7 +30,7 @@ export interface HeaderLayout {
 }
 
 const CELLS = ["activity", "team", "update"] as const;
-const HELP_ITEMS = ["guide", "walk"] as const;
+const HELP_ITEMS = ["guide", "walk", "year"] as const;
 
 /* The desktop has no board-menu home for the language, the QR and the bell, so
    they stand here; the phone keeps them as the three buttons in its drawer
@@ -88,18 +88,20 @@ export function headerHome(surface: HeaderSurface, item: HeaderItem): { where: "
 /* ---- Shared memory's state, in words ---------------------------------- */
 
 export type MemoryView = Partial<MemorySettingView> & { enabled: boolean; status?: "unavailable" };
-export type MemoryTone = "working" | "off" | "noKey" | "capped" | "notOwner" | "unknown";
+export type MemoryTone = "working" | "off" | "paused" | "noKey" | "capped" | "notOwner" | "unknown";
 
 /** The one state a person needs at a glance, from the reasons the product
-    reports: what blocks it first, the one a person can lift first among
-    them, then the switch. */
+    reports: the installation's own memory first, because while it is on
+    nothing is picked whatever else holds; then what blocks memory, the one a
+    person can lift first among them; then the switch. */
 export function memoryTone(view: MemoryView | null): MemoryTone {
   if (!view || view.status === "unavailable" || !view.reasons) return "unknown";
+  if (view.reasons.includes("memorySource")) return "paused";
   for (const reason of ["noKey", "capped", "notOwner"] as const) if (view.reasons.includes(reason)) return reason;
   return view.reasons.includes("projectOff") || !view.enabled ? "off" : "working";
 }
 
-export const memoryBlocked = (tone: MemoryTone) => tone === "noKey" || tone === "capped" || tone === "notOwner";
+export const memoryBlocked = (tone: MemoryTone) => tone === "paused" || tone === "noKey" || tone === "capped" || tone === "notOwner";
 
 type Lang = "en" | "uk";
 const monthParts = (value: string | undefined) => {

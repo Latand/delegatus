@@ -10,7 +10,7 @@ import { VIEWER_SPAWN_CAPABILITY_HEADER } from "@/lib/agent/capabilityHeader";
 import { readRetirementStatus } from "@/lib/runtime/structuredHostRetirementStatus";
 
 import { isCanonicalBranchRef } from "@/lib/runtime/canonicalRevision";
-import { parseViewerDeploymentListCursor, viewerDeploymentPage } from "@/lib/runtime/contracts";
+import { parseViewerDeploymentListCursor, VIEWER_DEPLOYMENT_CURSOR_RESTART, viewerDeploymentPage } from "@/lib/runtime/contracts";
 import { RuntimeHostUnavailableError, runtimeHostClient, runtimeHostRequestHealth } from "@/lib/runtime/client";
 import { DeploymentRuntimeUnavailableError, requestViewerDeployment } from "@/lib/runtime/deploymentRuntime";
 import { structuredStartupStatus } from "@/lib/runtime/startupStatus";
@@ -86,7 +86,8 @@ export async function GET(request: NextRequest): Promise<NextResponse> {
         error: error instanceof Error ? error.message : "runtime host is unavailable",
         runtimeHostRequests: runtimeHostRequestHealth(),
       },
-      { status: error instanceof Error && error.message === "deployment list cursor is invalid" ? 400 : 503 },
+      // A stale cursor is the caller's to restart; retrying it never succeeds.
+      { status: error instanceof Error && (error.message === "deployment list cursor is invalid" || error.message === VIEWER_DEPLOYMENT_CURSOR_RESTART) ? 400 : 503 },
     );
   }
 }
@@ -211,6 +212,10 @@ async function deploymentPost(request: NextRequest, reconcileOnly: boolean): Pro
     if (error instanceof Error && "code" in error && error.code === "deploy_revision_refused") {
       return NextResponse.json({ error: error.message, code: error.code, outcome: "not-executed",
         evidence: "not-admitted", nextAction: "new-request-permitted", retryable: false }, { status: 422 });
+    }
+    if (error instanceof Error && "code" in error && error.code === "deploy_admission_timeout") {
+      return NextResponse.json({ error: error.message, code: error.code, outcome: "not-executed",
+        evidence: "not-admitted", nextAction: "retry-same-key", retryable: true }, { status: 409 });
     }
     if (error && typeof error === "object" && "code" in error && error.code === "deploy_attempt_superseded") {
       return NextResponse.json({ error: "This admission attempt was refused before execution. Retry with the same request key.",

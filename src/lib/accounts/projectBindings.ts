@@ -2,6 +2,8 @@ import fs from "node:fs";
 
 import { statePath } from "@/lib/configDir";
 import { canonicalProject } from "@/lib/projects/aliases";
+import { projectNamer, projectReference, type ProjectNamer } from "@/lib/projects/projectName";
+import { shortId } from "@/lib/shortIds";
 import { workspaceDefaultsForProject } from "@/lib/team/workspaceDefaultsRead";
 
 import { ACCOUNT_STORE_BUSY_MESSAGE, AccountMutationBusyError, withAccountMutationLock } from "./accountMutation";
@@ -525,7 +527,7 @@ export class MemberAccountRefusedError extends Error {
   readonly reason: MemberAccountRefusalReason;
   constructor(choice: Exclude<MemberAccountChoice, { kind: "allowed" }>, engine: BindingEngine, accountId: string, project: string) {
     super(choice.kind === "no_account_list"
-      ? `${engine} account ${accountId} cannot be chosen on project ${project}: the project has no ${engine} account list, so its work runs on an automatically chosen account`
+      ? `${engine} account ${accountId} cannot be chosen on project ${projectReference(project)}: the project has no ${engine} account list, so its work runs on an automatically chosen account`
       : projectAccountRefusalDetail({ kind: "not_allowed", accountId, allowedAccountIds: choice.allowedAccountIds }, engine, project));
     this.name = "MemberAccountRefusedError";
     this.reason = choice.kind;
@@ -547,7 +549,7 @@ export function accountsHiddenFromMember(project: string | null | undefined, eng
  * label, count, catalog or limit window, and none that tells the two apart.
  */
 export function hiddenAccountsSelectionRefusal(engine: BindingEngine | "antigravity", project: string): string {
-  return `no ${engine} account can take work for project ${project} right now`;
+  return `no ${engine} account can take work for project ${projectReference(project)} right now`;
 }
 
 /** Throws {@link MemberAccountRefusedError} unless the project's pool holds the account. */
@@ -589,15 +591,51 @@ export function projectAccountRefusalDetail(
   engine: BindingEngine | "antigravity",
   project: string,
 ): string {
+  /* Status first, then its reason: the parked stage's line reads as the state
+     it is in, and what ends it. */
+  if (resolution.kind === "inactive") {
+    return `account hidden: ${engine} account ${resolution.accountId} is hidden by the operator; reassign the stage or show the account again`;
+  }
+  const named = projectReference(project);
   const allowed = resolution.allowedAccountIds.length
     ? `allowed ${engine} accounts: ${resolution.allowedAccountIds.join(", ")}`
-    : `project ${project} allows no ${engine} account`;
+    : `project ${named} allows no ${engine} account`;
   if (resolution.kind === "not_allowed") {
-    return `${engine} account ${resolution.accountId} is not allowed on project ${project} (${allowed})`;
+    return `${engine} account ${resolution.accountId} is not allowed on project ${named} (${allowed})`;
   }
   if (resolution.kind === "exhausted") {
     const reset = resolution.resetsAt === null ? "unknown" : new Date(resolution.resetsAt * 1_000).toISOString();
-    return `no allowed ${engine} account has capacity for project ${project} (${allowed}); resetsAt=${reset}`;
+    return `no allowed ${engine} account has capacity for project ${named} (${allowed}); resetsAt=${reset}`;
   }
-  return `no allowed ${engine} account is available for project ${project} (${allowed})`;
+  return `no allowed ${engine} account is available for project ${named} (${allowed})`;
+}
+
+/** Whether a stored capacity refusal is about this project, whatever it was
+    called then: an older one holds the whole key, a newer one the name and the
+    short key after it. */
+export function capacityRefusalOf(text: string, kind: "exhausted" | "unavailable", engine: BindingEngine | "antigravity", project: string): boolean {
+  const lead = `no allowed ${engine} account ${kind === "exhausted" ? "has capacity" : "is available"} for project `;
+  if (!text.startsWith(lead)) return false;
+  const named = text.slice(lead.length);
+  return named.startsWith(`${project} (`) || named.includes(`(${shortId(project)}) (`) || named.startsWith(`${projectReference(project)} (`);
+}
+
+/** A refusal an earlier version stored names its project by key alone. */
+const KEYED_REFUSAL = /((?:\b(?:for|on) |\()project )((?:repo|dir)-[0-9a-f]{16,}|legatus:[^\s():;]+)(?=[ :])/g;
+
+/** One set of names for every refusal a synchronous read renames. */
+let turnNamer: ProjectNamer | null = null;
+function namerOfThisTurn(): ProjectNamer {
+  if (!turnNamer) {
+    turnNamer = projectNamer();
+    queueMicrotask(() => { turnNamer = null; });
+  }
+  return turnNamer;
+}
+
+/** The same refusal as a person reads it. Any other text is returned as it is;
+    the stored record is never rewritten. */
+export function readableAccountRefusal(text: string): string {
+  if (!/\baccount\b/.test(text)) return text;
+  return text.replace(KEYED_REFUSAL, (_all, lead: string, project: string) => lead + projectReference(project, namerOfThisTurn()));
 }

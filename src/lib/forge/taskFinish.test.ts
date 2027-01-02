@@ -16,7 +16,8 @@ const sandbox = fs.mkdtempSync(path.join(os.tmpdir(), "llv-task-finish-"));
 const previousStateDir = process.env.LLV_STATE_DIR;
 process.env.LLV_STATE_DIR = sandbox;
 
-const { finishBoardTask, laneFinishedForTasks, sweepTaskFinishes } = await import("./autoMerge");
+const { finishBoardTask, laneFinishedForTasks, lanePullRequest, sweepTaskFinishes } = await import("./autoMerge");
+const { laneState } = await import("@/components/kanban/cardState");
 const { createTask } = await import("@/lib/tasks/commands");
 const { loadTasks, mutateTasks } = await import("@/lib/tasks/store");
 const { projectPipelineEvents } = await import("@/lib/lifecycle/projector");
@@ -30,6 +31,13 @@ afterAll(() => {
 const T0 = Date.parse("2026-09-25T10:00:00Z");
 const iso = (ms: number) => new Date(ms).toISOString();
 const TASK = "task-big";
+const builder = { engine: "codex", model: null, effort: null, roleId: "builder", access: "read-write", promptScaffold: null } as const;
+const visual = { ...builder, roleId: "visual-critic", access: "read-only" } as const;
+const passed = (stageId: string, effectiveRole: typeof builder | typeof visual): Pipeline["runs"][number] => ({
+  stageId, attempts: [{ n: 1, state: "passed", effectiveRole, startedAt: iso(T0 - 2_000), completedAt: iso(T0 - 1_000),
+    launchId: null, conversationId: null, sessionId: null, agentPath: null, paneId: null, flowId: null,
+    input: null, activatedBy: null, output: null, verdict: null, error: null }],
+});
 
 function lane(id: string, state: PipelineState, extra: Partial<Pipeline> = {}): Pipeline {
   return {
@@ -93,8 +101,30 @@ function harness(options: { lanes: Pipeline[]; setting?: boolean; pr?: boolean; 
 }
 
 describe("§5.2: when a marked lane finishes its task", () => {
-  test("setting off: the lane completing moves the task once, attributed to the pipeline, and its PR stays open", async () => {
+  test("setting off finishes a PR-free local target once while its commits remain unpublished", async () => {
+    const marked = lane("local", "completed", { finishesTaskIds: [TASK], baseRef: "b".repeat(40),
+      stages: [{ id: "build", kind: "run", prompt: "", next: null, effectiveRole: builder }],
+      runs: [passed("build", builder)],
+      delivery: { target: { repository: "repo-fixture", remote: "", branch: "refs/heads/topic" },
+        disposition: "owner", publish: "disabled", active: false, ownerId: "local", epoch: 1, journal: [] } });
+    const h = harness({ lanes: [marked] });
+    await h.sweep();
+    await h.sweep();
+    expect(h.moves).toEqual([{ taskId: TASK, pipelineId: "local" }]);
+    expect(h.pipeline("local").taskFinishes).toEqual([{ taskId: TASK, at: iso(T0), outcome: "moved" }]);
+    expect(laneState(h.pipeline("local")).owner).toBe("waiting");
+    expect(laneFinishedForTasks({ ...marked, publication: "remote-branch" }, h.ports)).toBe(false);
+    h.turnOn();
+    expect(laneFinishedForTasks(marked, h.ports)).toBe(false);
+  });
+
+  test("setting off: a linked PR still has to land before the task moves once", async () => {
     const h = harness({ lanes: [lane("marked", "completed", { finishesTaskIds: [TASK] })], setting: false, pr: true, cached: "open" });
+    await h.sweep();
+    expect(h.status()).toBe("assigned");
+    expect(h.moves).toEqual([]);
+    expect(h.pipeline("marked").taskFinishes).toBeUndefined();
+    h.ports.cachedState = () => "merged";
     await h.sweep();
     expect(h.status()).toBe("done");
     expect(h.moves).toEqual([{ taskId: TASK, pipelineId: "marked" }]);
@@ -103,6 +133,77 @@ describe("§5.2: when a marked lane finishes its task", () => {
     expect(events).toEqual([expect.objectContaining({ key: `pipeline:marked:finished-task:${TASK}`, pipelineId: "marked", summary: `task ${TASK} moved to Done by pipeline:marked` })]);
     await h.sweep();
     expect(h.moves).toHaveLength(1);
+  });
+
+  test.each([false, true])("all manual PR links require landing with automatic merging %s", async setting => {
+    const marked = lane("marked", "completed", { finishesTaskIds: [TASK], baseRef: "a".repeat(40),
+      workLinks: [11, 12].map(number => ({ repository: "acme/widgets", number, kind: "pr", addedAt: iso(T0), addedBy: "operator" })) });
+    expect(lanePullRequest(marked)).toBeNull();
+    const h = harness({ lanes: [marked], setting, cached: "open" });
+    await h.sweep();
+    expect(h.status()).toBe("assigned");
+    h.set("marked", row => { row.merge = { ...merged(), prNumber: 11 }; });
+    await h.sweep();
+    expect(h.status()).toBe("assigned");
+    expect(h.moves).toEqual([]);
+    h.ports.cachedState = () => "merged";
+    await h.sweep();
+    expect(h.status()).toBe("done");
+    expect(h.moves).toHaveLength(1);
+  });
+
+  test.each(["git@work-alias:acme/widgets.git", ""])("setting off waits for a delivery PR with unresolved remote '%s'", async remote => {
+    const marked = lane("marked", "completed", { finishesTaskIds: [TASK], baseRef: "b".repeat(40),
+      delivery: { target: { repository: "repo-fixture", remote, branch: "refs/heads/topic", pr: 11 },
+        disposition: "owner", publish: "disabled", active: false, ownerId: "marked", epoch: 1, journal: [] } });
+    const h = harness({ lanes: [marked], setting: false, cached: "open" });
+    Object.assign(h.ports, { pullRequestOf: lanePullRequest });
+    expect(lanePullRequest(marked)).toBeNull();
+    await h.sweep();
+    expect(h.status()).toBe("assigned");
+    h.set("marked", row => { row.merge = merged(); });
+    await h.sweep();
+    expect(h.status()).toBe("assigned");
+    h.set("marked", row => { row.delivery!.target.prRepository = "acme/widgets"; });
+    await h.sweep();
+    expect(h.moves).toEqual([]);
+    h.ports.cachedState = () => "merged";
+    await h.sweep();
+    expect(h.moves).toEqual([{ taskId: TASK, pipelineId: "marked" }]);
+  });
+
+  test.each(["internal", "remote-branch", undefined] as const)("unpublished changes stay open with publication %s", async publication => {
+    const marked = lane("local", "completed", { finishesTaskIds: [TASK], baseRef: "b".repeat(40), publication, publishedCommit: null });
+    const h = harness({ lanes: [marked] });
+    await h.sweep();
+    expect(h.status()).toBe("assigned");
+    h.set("local", row => { row.publishedCommit = row.baseRef; });
+    await h.sweep();
+    expect(h.status()).toBe("assigned");
+    h.turnOn();
+    await h.sweep();
+    expect(h.moves).toHaveLength(0);
+    expect(h.pipeline("local").taskFinishes).toBeUndefined();
+  });
+
+  test("a settled publication covers the accepted commit only in its delivery epoch", async () => {
+    const sha = "a".repeat(40);
+    const marked = lane("owner", "completed", { finishesTaskIds: [TASK], baseRef: "b".repeat(40), publishedCommit: null,
+      delivery: { target: { repository: "repo-fixture", remote: "origin", branch: "refs/heads/topic" },
+        disposition: "owner", publish: "disabled", active: false, ownerId: "owner", epoch: 2, journal: [],
+        operation: { id: "publish", epoch: 1, sha, state: "settled", result: { ok: true, remote: "published", sha } } } });
+    const h = harness({ lanes: [marked] });
+    await h.sweep();
+    expect(h.status()).toBe("assigned");
+    h.set("owner", row => { row.delivery!.operation!.epoch = 2; });
+    await h.sweep();
+    expect(h.status()).toBe("done");
+  });
+
+  test("setting off lets a PR-free lane with published changes finish", async () => {
+    const h = harness({ lanes: [lane("free", "completed", { finishesTaskIds: [TASK], baseRef: "b".repeat(40), publishedCommit: "a".repeat(40) })] });
+    await h.sweep();
+    expect(h.status()).toBe("done");
   });
 
   test("setting on, no PR: a completed lane with commits keeps the task open", async () => {
@@ -133,10 +234,10 @@ describe("§5.2: when a marked lane finishes its task", () => {
     expect(h.status()).toBe("done");
   });
 
-  test("a recorded PR keeps the task open when its lookup disappears, until the cache observes its merge", async () => {
+  test.each([true, false])("a recorded PR keeps the task open after lookup disappears with automatic merging %s", async setting => {
     const h = harness({ lanes: [lane("awaiting-merge", "completed", {
       finishesTaskIds: [TASK], baseRef: "a".repeat(40), merge: { ...merged(), state: "blocked", by: null },
-    })], setting: true, pr: false });
+    })], setting, pr: false });
     await h.sweep();
     expect(h.status()).toBe("assigned");
     expect(h.moves).toHaveLength(0);
@@ -207,6 +308,34 @@ describe("§5.2: when a marked lane finishes its task", () => {
 });
 
 describe("§5.3: two lanes on one task, the marked one completing while the other runs", () => {
+  test.each([false, true])("a second finisher still holds the task after passing visual review with a draft (reverse %s)", async reverse => {
+    const first = lane("first", "completed", { finishesTaskIds: [TASK], merge: merged() });
+    const second = lane("second", "running", { finishesTaskIds: [TASK],
+      stages: [{ id: "visual", kind: "run", prompt: "", next: null, effectiveRole: visual }],
+      workLinks: [{ kind: "pr", repository: "acme/widgets", number: 8, addedAt: iso(T0), addedBy: "operator" }] });
+    const plain = lane("plain", "completed", { merge: { ...merged(), state: "blocked", prNumber: 9 } });
+    const h = harness({ setting: true, lanes: reverse ? [second, first, plain] : [first, second, plain] });
+    let draft = true;
+    const sweep = () => sweepTaskFinishes({ ...h.ports, pullRequestOf: lanePullRequest,
+      loadTaskPeers: h.ports.loadPipelines, cachedState: (_, number) => number === 8 && !draft ? "merged" : "draft" });
+    await sweep();
+    expect(h.pipeline("first").taskFinishWaits?.[0]?.open).toEqual(["second"]);
+    h.set("second", row => {
+      row.state = "completed";
+      row.runs = [passed("visual", visual)];
+    });
+    await sweep();
+    expect(h.status()).toBe("assigned");
+    expect(h.pipeline("first").taskFinishWaits?.[0]?.open).toEqual(["second"]);
+    draft = false;
+    await sweep();
+    await sweep();
+    expect(h.moves).toHaveLength(1);
+    expect(h.status()).toBe("done");
+    expect(h.pipeline("first").taskFinishWaits).toBeUndefined();
+    expect([first, second].map(row => h.pipeline(row.id).taskFinishes?.[0]?.outcome).sort()).toEqual(["already-done", "moved"]);
+  });
+
   const twoLanes = (): Pipeline[] => [
     lane("marked", "completed", { finishesTaskIds: [TASK] }),
     lane("other", "running"),

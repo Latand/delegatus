@@ -8,7 +8,7 @@ import path from "node:path";
 import { stateDir, statePath } from "@/lib/configDir";
 import { hotStateSqliteWriterReady } from "@/lib/state/hotStateAuthority";
 
-import { CODEX_ACCOUNTS_SOURCE, readAccountSource, writeAccountSource } from "./accountsStore";
+import { CODEX_ACCOUNTS_SOURCE, inactiveIdsOf, readAccountSource, writeAccountSource } from "./accountsStore";
 import { accountProbeIdentity, withAccountMutationLockAsync, AccountMutationBusyError, withAccountMutationLock } from "./accountMutation";
 import { AccountHistoryInventoryBlockedError, AccountRemovalBlockedError, accountHistoryInventory, accountRemovalBlockers, accountRemovalInFlight, normalizeAccountRemovalJournal, recoverManagedAccountRemoval, removeHistoryFreeAccountHome, removeManagedAccountIntoArchive, AccountArchiveUnavailableError, retireAccountInPlace, retiredAccountArchive, withAccountRemovalJournal, type AccountArchiveRemovalReport, type AccountHistoryInventoryReport, type AccountOrphanCleanupReport, type AccountRemovalJournalEntry, type AccountRemovalJournalPhase } from "./removal";
 import type { AccountPathRewrite, AccountRetirementReport } from "@/lib/agent/registry";
@@ -70,6 +70,10 @@ interface Registry {
   /** The operator removed Main: it is neither listed nor picked, and its
       home stays untouched on disk. */
   legacyHidden?: true;
+  /** Accounts the operator hid from work. They stay listed in the accounts
+      panel's «Неактивні» group with their home, sign-in and project bindings
+      intact; no launch picks or names them. */
+  inactive?: string[];
 }
 
 interface LoadedRegistry {
@@ -240,7 +244,10 @@ function normalizeRegistry(value: unknown, sourceKey: string): LoadedRegistry {
   const spendCredits = Array.isArray(raw.spendCredits) && raw.spendCredits.every(id => typeof id === "string")
     ? [...new Set(raw.spendCredits)].filter(id => id === DEFAULT_ID ? raw.legacyHidden !== true
       : accounts.some(account => account.id === id) && !removals.some(removal => removal.id === id)) : undefined;
-  return { registry: { version: REGISTRY_VERSION, active: raw.active, accounts, retired, removals, ...(spendCredits ? { spendCredits } : {}), ...(raw.legacyHidden === true ? { legacyHidden: true as const } : {}) }, corrupt: rejected };
+  /* Only an account still listed can be hidden; a removed one leaves the list with its row. */
+  const inactive = inactiveIdsOf(raw).filter(id => id === DEFAULT_ID ? raw.legacyHidden !== true
+    : accounts.some(account => account.id === id) && !removals.some(removal => removal.id === id));
+  return { registry: { version: REGISTRY_VERSION, active: raw.active, accounts, retired, removals, ...(spendCredits ? { spendCredits } : {}), ...(raw.legacyHidden === true ? { legacyHidden: true as const } : {}), ...(inactive.length ? { inactive } : {}) }, corrupt: rejected };
 }
 
 /* The registry is the `accounts` collection of state.sqlite (#1870, slice 7).
@@ -423,6 +430,14 @@ export function codexAccountListed(id: string): boolean {
   return accounts.some((account) => account.id === id) && !removals.some((item) => item.id === id);
 }
 
+/** Where an account that is no longer listed still has its home: Main's is never
+    touched, and a managed one may have been retired in place. Null once it is gone. */
+export function codexHomeLeftBy(id: string): Pick<CodexAccount, "kind" | "home"> & { transcriptRoot: string } | null {
+  const main = id === DEFAULT_ID, home = main ? legacyHome() : managedHome(id);
+  if (main ? !fs.existsSync(home) : !managedHomeIsSafe(id, true)) return null;
+  return { kind: main ? "legacy" : "managed", home, transcriptRoot: path.join(home, "sessions") };
+}
+
 /** The account routing falls back to when `leaving` is no longer usable:
     Main while it is listed, else the first other managed account. */
 function fallbackAccountId(registry: Registry, leaving: string): string | null {
@@ -520,6 +535,22 @@ export function accountForSpawn(requested?: string | null): Pick<CodexAccount, "
 
 export function isManagedCodexHome(home: string): boolean {
   return listCodexAccounts().some((account) => account.kind === "managed" && account.home === home);
+}
+
+/** Accounts the operator hid from work, from persisted membership only. */
+export function codexInactiveAccountIds(): Set<string> { return new Set(readRegistry().registry.inactive ?? []); }
+/** Hides a listed account from work, or shows it again. Bindings, home and
+    sign-in are untouched. The caller decides whether the engine default may be
+    hidden; this only refuses an id the registry does not list. */
+export function setCodexAccountInactive(id: string, inactive: boolean): void {
+  withAccountMutationLock(() => {
+    const registry = mutableRegistry();
+    if (id === DEFAULT_ID ? registry.legacyHidden : !registry.accounts.some((account) => account.id === id)) throw new UnknownAccountError(id);
+    if (registry.removals.some((item) => item.id === id)) throw new UnknownAccountError(id);
+    const current = registry.inactive ?? [];
+    if (current.includes(id) === inactive) return;
+    writeRegistry({ ...registry, inactive: inactive ? [...current, id] : current.filter((item) => item !== id) });
+  });
 }
 
 export function setActiveCodexAccount(id: string): void {

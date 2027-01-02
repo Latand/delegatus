@@ -43,7 +43,6 @@ function detail(value: Record<string, unknown>): Record<string, unknown> {
 export function voiceRefusal(backend: TtsBackend, status: number, payload: string | null): boolean {
   const value = json(payload);
   if (backend === "elevenlabs") return [400, 404].includes(status) && [detail(value).status, detail(value).code].includes("voice_not_found");
-  if (backend === "fishaudio") return [400, 404].includes(status) && typeof value.message === "string" && /reference|voice/i.test(value.message);
   return backend === "soniox" && status === 400 && typeof value.error_message === "string" && /invalid voice/i.test(value.error_message);
 }
 export function providerErrorMessage(payload: string | null, key: string): string | null {
@@ -65,7 +64,7 @@ export async function fetchTtsVoices(backend: TtsBackend, option: TtsBackendOpti
     const payload = await readBounded(response.body, 4 * 1024 * 1024, signal);
     if (payload === null) throw new VoiceListError("unreachable", "Voice list response exceeded its limit or timed out");
     if (!response.ok) {
-      if (lookup && (voiceRefusal(backend, response.status, payload) || (backend === "fishaudio" && response.status === 404))) return null;
+      if (lookup && voiceRefusal(backend, response.status, payload)) return null;
       throw new VoiceListError("provider-refused", providerErrorMessage(payload, key) ?? `Voice list refused (HTTP ${response.status})`);
     }
     try { const data = JSON.parse(payload); if (data && typeof data === "object") return data; } catch { /* reported below */ }
@@ -91,16 +90,6 @@ export async function fetchTtsVoices(backend: TtsBackend, option: TtsBackendOpti
       token = data.next_page_token;
       truncated = page === 4;
     }
-  } else if (backend === "fishaudio") {
-    add("default", "Fish default", false);
-    for (let page = 1; page <= 5; page++) {
-      const data = (await get(`https://api.fish.audio/model?self=true&page_size=100&page_number=${page}`))!;
-      const items = array(data.items);
-      for (const voice of items) add(voice._id, voice.title, true);
-      if (typeof data.total !== "number") throw new VoiceListError("unreachable", "Missing voice list count");
-      if (page * 100 >= data.total) break;
-      truncated = page === 5;
-    }
   } else if (backend === "soniox") {
     const data = (await get("https://api.soniox.com/v1/tts-models"))!;
     const models = array(data.models);
@@ -120,11 +109,11 @@ export async function fetchTtsVoices(backend: TtsBackend, option: TtsBackendOpti
   }
   let selected = voices.get(option.voice);
   let lookupMissing = false;
-  if (!selected && (backend === "elevenlabs" || backend === "fishaudio")) {
-    const data = await get(backend === "elevenlabs" ? `https://api.elevenlabs.io/v1/voices/${encodeURIComponent(option.voice)}` : `https://api.fish.audio/model/${encodeURIComponent(option.voice)}`, true);
+  if (!selected && backend === "elevenlabs") {
+    const data = await get(`https://api.elevenlabs.io/v1/voices/${encodeURIComponent(option.voice)}`, true);
     lookupMissing = data === null;
     if (data) {
-      add(option.voice, backend === "elevenlabs" ? data.name : data.title, data.is_owner === true);
+      add(option.voice, data.name, data.is_owner === true);
       selected = voices.get(option.voice);
     }
   }

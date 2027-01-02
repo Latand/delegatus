@@ -2,6 +2,8 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import type { GithubRunner } from "@/lib/monitor/githubEvidence";
+import { githubReadDiagnostic } from "./githubReadFailure";
+import { batchLandingRecord, type BatchMemberLanding } from "./batchLandingRecord";
 import { realExec } from "@/lib/workflows/provision";
 
 /** Replay the reviewed change onto the landing parent and compare trees,
@@ -60,39 +62,54 @@ async function patchPresent(repoDir: string, head: string, landing: string, base
   }
 }
 
-/** The batch merger verifies each rebased patch before closing its original
- * PR with this receipt. Only a repository collaborator's receipt is accepted;
- * the watcher independently verifies the reviewed patch and its presence on
- * the base, as well as the named batch and both ancestry links. */
-export async function readBatchLanding(repository: string, number: number, base: string, reviewed: { head: string; repoDir: string }, run: GithubRunner): Promise<{ commit: string; mergedAt: string | null } | null> {
-  const raw = await run(["api", `repos/${repository}/issues/${number}/comments?per_page=100`, "--paginate", "--jq", ".[] | {body, author_association} | @json"]);
-  const receipts = raw.split("\n").filter((line) => line.trim()).map((line) => JSON.parse(line) as { body?: unknown; author_association?: unknown });
-  for (const receipt of receipts.reverse()) {
-    if (!["OWNER", "MEMBER", "COLLABORATOR"].includes(String(receipt.author_association)) || typeof receipt.body !== "string") continue;
-    const match = /^Landed on (\S+) as ([0-9a-f]{40}) through #([1-9]\d*)\.(?:\s|$)/i.exec(receipt.body);
-    if (!match || match[1] !== base || Number(match[3]) === number) continue;
-    const commit = match[2]!.toLowerCase();
-    const batch = JSON.parse(await run(["pr", "view", match[3]!, "--repo", repository, "--json", "state,baseRefName,mergeCommit,mergedAt"])) as {
+async function projectLandingComment(repository: string, number: number, base: string, run: GithubRunner): Promise<BatchMemberLanding | null> {
+  const owner = repository.split("/")[0]!.toLowerCase();
+  const raw = await run(["api", `repos/${repository}/issues/${number}/comments?per_page=100`, "--paginate", "--jq",
+    '.[] | select(.body | startswith("Landed on ")) | {body, author: .user.login} | @json']);
+  for (const line of raw.split("\n").reverse()) {
+    if (!line.trim()) continue;
+    const receipt = JSON.parse(line);
+    if (typeof receipt?.author !== "string" || receipt.author.toLowerCase() !== owner || typeof receipt.body !== "string") continue;
+    const match = /^Landed on (\S+) as ([0-9a-f]{40}) through #([1-9]\d*)\.?(?: (https:\/\/\S+))?$/i.exec(receipt.body.trim());
+    if (!match || match[1] !== base || match[4] && match[4].toLowerCase() !== `https://github.com/${repository}/pull/${match[3]}`.toLowerCase()) continue;
+    const batch = Number(match[3]);
+    if (Number.isSafeInteger(batch) && batch !== number) return { commit: match[2]!.toLowerCase(), batch };
+  }
+  return null;
+}
+
+/** The run record identifies the individual rebased commit. Once retention
+ * removes it, only the repository owner's original landing comment can
+ * substitute. Both sources still require live forge ancestry evidence. */
+export async function readBatchLanding(repository: string, number: number, base: string,
+  reviewed: { head: string; repoDir: string; requireReviewedPatch?: boolean }, run: GithubRunner): Promise<{ commit: string; mergedAt: string | null } | null> {
+  const record = await batchLandingRecord(reviewed.repoDir, repository, number, reviewed.head, base);
+  const receipt = record ?? await projectLandingComment(repository, number, base, run);
+  if (!receipt) return null;
+  const { commit } = receipt;
+  try {
+    const batch = JSON.parse(await run(["pr", "view", String(receipt.batch), "--repo", repository, "--json", "state,baseRefName,mergeCommit,mergedAt"])) as {
       state?: string; baseRefName?: string; mergeCommit?: { oid?: string }; mergedAt?: string;
     };
     const tip = batch.mergeCommit?.oid;
-    if (batch.state !== "MERGED" || batch.baseRefName !== base || !tip || !/^[0-9a-f]{40}$/i.test(tip)) continue;
+    if (batch.state !== "MERGED" || batch.baseRefName !== base || !tip || !/^[0-9a-f]{40}$/i.test(tip)) return null;
     const ancestor = async (sha: string, target: string): Promise<boolean> => {
       if (sha === target) return true;
       const comparison = JSON.parse(await run(["api", `repos/${repository}/compare/${sha}...${encodeURIComponent(target)}`, "--jq", "{status, merge_base_commit: {sha: .merge_base_commit.sha}}"]));
       return (comparison.status === "ahead" || comparison.status === "identical") && comparison.merge_base_commit?.sha === sha;
     };
-    const baseTip = (await run(["api", `repos/${repository}/branches/${encodeURIComponent(base)}`, "--jq", ".commit.sha"])).trim();
+    const baseRead = ["api", `repos/${repository}/branches/${encodeURIComponent(base)}`, "--jq", ".commit.sha"];
+    const baseTip = (await run(baseRead)).trim();
     if (!/^[0-9a-f]{40}$/i.test(baseTip)) throw new Error("batch landing base tip is unavailable");
-    // A rebased batch contains one commit per lane. Ancestry alone also
-    // admits a reverted patch or a receipt for an older PR head.
-    if (await ancestor(commit, tip) && await ancestor(tip, baseTip)
-      && await patchPresent(reviewed.repoDir, reviewed.head, commit, [baseTip])) {
-      const current = (await run(["api", `repos/${repository}/branches/${encodeURIComponent(base)}`, "--jq", ".commit.sha"])).trim();
-      if (current === baseTip) return { commit, mergedAt: batch.mergedAt ?? null };
-    }
+    if (!await ancestor(commit, tip) || !await ancestor(tip, baseTip)) return null;
+    // A member row already binds the head. For a reviewed lane using a
+    // comment, verify the patch at the historical landing commit.
+    if (!record && reviewed.requireReviewedPatch !== false && !await patchPresent(reviewed.repoDir, reviewed.head, commit, [commit])) return null;
+    return (await run(baseRead)).trim() === baseTip ? { commit, mergedAt: batch.mergedAt ?? null } : null;
+  } catch (error) {
+    if (githubReadDiagnostic(error).cause === "not-found") return null;
+    throw error;
   }
-  return null;
 }
 
 export type CarriedBranchLanding = { state: "waiting"; batch?: number; commit?: string; after?: string; unproven?: true }

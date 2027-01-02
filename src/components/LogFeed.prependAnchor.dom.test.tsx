@@ -20,7 +20,7 @@ const { LogFeed } = await import("./LogFeed");
 const { setLogFeedDependenciesForTests } = await import("./logFeedDependencies");
 
 // Native Codex envelopes, with synthetic content/identities. Actual parser and
-// FeedItem stay mounted. Geometry comes from committed DOM attributes, so the
+// feed rows stay mounted. Geometry comes from committed DOM attributes, so the
 // before-mutation snapshot sees old layout and the layout phase sees insertion.
 const message = (id: string, role = "assistant") => JSON.stringify({ type: "response_item", payload: {
   type: "message", id, role, content: [{ type: role === "user" ? "input_text" : "output_text", text: id }],
@@ -82,7 +82,7 @@ for (const movement of [0, 60, -60]) {
   test(`pending prepend preserves current group offset with movement ${movement}`, async () => {
     const scroller = await mount(); request();
     scroller.scrollTop = 80 + movement;
-    const key = "group:3:0";
+    const key = "row:3:0";
     const offset = () => host.querySelector<HTMLElement>(`[data-feed-key="${key}"]`)!.getBoundingClientRect().top;
     const before = offset();
     tail = { ...tail, lines, linesStart: 0, prependGen: 1, hasMore: false };
@@ -90,7 +90,7 @@ for (const movement of [0, 60, -60]) {
     expect(offset()).toBe(before);
     expect(scroller.scrollTop).toBe(480 + movement);
     expect([...host.querySelectorAll("[data-feed-key]")].map((row) => row.getAttribute("data-feed-key")))
-      .toEqual(["row:0:0", "row:1:0", "row:2:0", "group:3:0", "row:5:0", "row:6:0", "row:7:0"]);
+      .toEqual(["row:0:0", "row:1:0", "row:2:0", "row:3:0", "row:5:0", "row:6:0", "row:7:0"]);
   });
 }
 
@@ -98,11 +98,11 @@ test("an older page keeps the DOM node of every row that was already on screen",
   const scroller = await mount(); request(); scroller.scrollTop = 140;
   const nodes = () => new Map([...host.querySelectorAll<HTMLElement>("[data-feed-key]")].map((row) => [row.dataset.feedKey!, row]));
   const before = nodes();
-  expect([...before.keys()]).toEqual(["group:3:0", "row:5:0", "row:6:0", "row:7:0"]);
+  expect([...before.keys()]).toEqual(["row:3:0", "row:5:0", "row:6:0", "row:7:0"]);
   tail = { ...tail, lines, linesStart: 0, prependGen: 1, hasMore: false };
   render(); finish(3); await wait(); render();
   const after = nodes();
-  expect([...after.keys()]).toEqual(["row:0:0", "row:1:0", "row:2:0", "group:3:0", "row:5:0", "row:6:0", "row:7:0"]);
+  expect([...after.keys()]).toEqual(["row:0:0", "row:1:0", "row:2:0", "row:3:0", "row:5:0", "row:6:0", "row:7:0"]);
   /* A re-parse of the window must not hand the rows new React keys: a new key
      unmounts the row and mounts another, for every row, on every page. */
   for (const key of before.keys()) expect(after.get(key)).toBe(before.get(key)!);
@@ -141,11 +141,11 @@ test("interleaved tail growth and media below the reader do not enter prepend co
   const scroller = await mount(); request(); scroller.scrollTop = 140;
   tail = { ...tail, lines: [...tail.lines, message("tail-arrival")] }; render();
   Object.defineProperty(scroller, "scrollHeight", { configurable: true, get: () => tail.prependGen ? 3300 : 2900 });
-  const before = host.querySelector<HTMLElement>('[data-feed-key="group:3:0"]')!.getBoundingClientRect().top;
+  const before = host.querySelector<HTMLElement>('[data-feed-key="row:3:0"]')!.getBoundingClientRect().top;
   tail = { ...tail, lines: [...lines, message("tail-arrival")], linesStart: 0, prependGen: 1 }; render();
   finish(3); await wait();
   expect(scroller.scrollTop).toBe(540);
-  expect(host.querySelector<HTMLElement>('[data-feed-key="group:3:0"]')!.getBoundingClientRect().top).toBe(before);
+  expect(host.querySelector<HTMLElement>('[data-feed-key="row:3:0"]')!.getBoundingClientRect().top).toBe(before);
   // A late size change below the anchor has no continuing restoration authority.
   scroller.scrollTop += 25; render(); expect(scroller.scrollTop).toBe(565);
 });
@@ -237,7 +237,7 @@ test("a tool group coalescing across the page boundary preserves the current gro
   const scroller = await mount(); request(); scroller.scrollTop = 140;
   const original = dom.HTMLElement.prototype.getBoundingClientRect;
   dom.HTMLElement.prototype.getBoundingClientRect = function () {
-    if (this.getAttribute("data-feed-kind") === "cmd-group") {
+    if (this.getAttribute("data-feed-kind") === "block") {
       return new dom.DOMRect(0, (scroller.dataset.tailLinesStart === "0" ? 800 : 400) - scroller.scrollTop, 390, 100);
     }
     return original.call(this);
@@ -245,15 +245,15 @@ test("a tool group coalescing across the page boundary preserves the current gro
   tail = { ...tail, lines: [message("older", "user"), message("commentary"), tool("older-tool"), ...lines.slice(3)],
     linesStart: 0, prependGen: 1 };
   render(); finish(3); await wait();
-  expect(host.querySelector('[data-feed-key="group:3:0"]')).toBeNull();
-  expect(host.querySelector<HTMLElement>('[data-feed-key="group:2:0"]')!.getBoundingClientRect().top).toBe(260);
+  expect(host.querySelector('[data-feed-key="row:3:0"]')).toBeNull();
+  expect(host.querySelector<HTMLElement>('[data-feed-key="row:2:0"]')!.getBoundingClientRect().top).toBe(260);
 });
 
 test("successive pages each preserve movement made after their own request", async () => {
   const scroller = await mount();
   const original = dom.HTMLElement.prototype.getBoundingClientRect;
   dom.HTMLElement.prototype.getBoundingClientRect = function () {
-    if (this.getAttribute("data-feed-key") === "group:3:0") {
+    if (this.getAttribute("data-feed-key") === "row:3:0") {
       const start = Number(scroller.dataset.tailLinesStart);
       return new dom.DOMRect(0, (start === 3 ? 400 : start === 0 ? 800 : 1100) - scroller.scrollTop, 390, 100);
     }
@@ -288,10 +288,10 @@ for (const movement of [0, 60, -60]) {
 test.skipIf(!process.env.LLV_PREPEND_RECORDS)(`sanitized API page preserves current group with movement ${movement}`, async () => {
   const records = (await Bun.file(process.env.LLV_PREPEND_RECORDS!).json() as unknown[]).map((record) => JSON.stringify(record));
   const scroller = await mount(records); request(); scroller.scrollTop = 80 + movement;
-  expect(host.querySelector('[data-feed-key="group:3:0"]')).not.toBeNull();
+  expect(host.querySelector('[data-feed-key="row:3:0"]')).not.toBeNull();
   tail = { ...tail, lines: records, linesStart: 0, prependGen: 1 }; render(); finish(3); await wait();
   expect(scroller.scrollTop).toBe(480 + movement);
-  expect(host.querySelector<HTMLElement>('[data-feed-key="group:3:0"]')!.getBoundingClientRect().top).toBe(320 - movement);
+  expect(host.querySelector<HTMLElement>('[data-feed-key="row:3:0"]')!.getBoundingClientRect().top).toBe(320 - movement);
 });
 }
 
@@ -358,12 +358,12 @@ test.skipIf(!process.env.LLV_PREPEND_BROWSER)("mobile Chromium measures prepend 
           scroller.scrollTop = 80;
           [...document.querySelectorAll("button")].find(b => /earlier/i.test(b.textContent ?? ""))!.click();
           scroller.scrollTop += movement;
-          const row = document.querySelector<HTMLElement>('[data-feed-key="group:3:0"]')!;
+          const row = document.querySelector<HTMLElement>('[data-feed-key="row:3:0"]')!;
           return row.getBoundingClientRect().top - scroller.getBoundingClientRect().top;
         }, { anchoring, movement });
         await page.evaluate(() => (window as unknown as {prepend():void}).prepend());
         await page.waitForTimeout(100);
-        const after = await page.evaluate(() => document.querySelector('[data-feed-key="group:3:0"]')!.getBoundingClientRect().top
+        const after = await page.evaluate(() => document.querySelector('[data-feed-key="row:3:0"]')!.getBoundingClientRect().top
           - document.querySelector('[data-log-feed-scroller]')!.getBoundingClientRect().top);
         expect(Math.abs(after - before)).toBeLessThan(1);
         console.log(`browser anchor=${anchoring} movement=${movement} offset=${before} -> ${after}`);
@@ -378,7 +378,7 @@ test.skipIf(!process.env.LLV_PREPEND_BROWSER)("mobile Chromium measures prepend 
           await img.decode();
         });
         await page.waitForTimeout(50);
-        const afterImage = await page.evaluate(() => document.querySelector('[data-feed-key="group:3:0"]')!.getBoundingClientRect().top
+        const afterImage = await page.evaluate(() => document.querySelector('[data-feed-key="row:3:0"]')!.getBoundingClientRect().top
           - document.querySelector('[data-log-feed-scroller]')!.getBoundingClientRect().top);
         expect(Math.abs(afterImage - before)).toBeLessThan(1);
         await page.close();

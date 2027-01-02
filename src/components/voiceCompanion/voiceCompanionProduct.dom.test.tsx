@@ -126,7 +126,7 @@ test("off by default the shell mounts nothing on either surface; on the phone, t
   expect(head?.dataset.mode).toBe("official-realtime");
   expect(head?.querySelector("[data-phone-voice-head]")?.getAttribute("aria-label")).toBe(`Delegatus · ${translate("en", "voiceCompanion.phase.offline")}`);
   expect(document.querySelector("[data-voice-companion]")).toBeNull();
-  expect(readPhoneVoice()).toEqual({ hidden: false, side: "right", available: true });
+  expect(readPhoneVoice()).toMatchObject({ hidden: false, side: "right", available: true });
   expect(sessionCalls()).toEqual([]);
   await unmountNow();
   expect(readPhoneVoice().available).toBe(false);
@@ -1434,7 +1434,7 @@ test("phone: a hidden head stays hidden across a reload, mounts nothing and asks
   expect(phoneHead()).toBeNull();
   /* A voice timer's toast belongs to its owner, not to the head, so its read stays; the head mounts and asks for nothing. */
   expect(harness.calls.map((call) => call.url).filter((url) => url !== "/api/voice-companion/timers")).toEqual(["/api/voice-companion/settings"]);
-  expect(readPhoneVoice()).toEqual({ hidden: true, side: "left", available: true });
+  expect(readPhoneVoice()).toMatchObject({ hidden: true, side: "left", available: true });
   /* A reload: the page forgets what it held, and the storage says hidden still. */
   await unmountNow();
   resetPhoneVoiceForTests();

@@ -2,7 +2,8 @@ import { publicProvisioningPipeline } from "@/lib/pipelines/provisioningRecord";
 import { finishedWorkIndex } from "@/lib/attention/finishedWork";
 import { withFinishedAttention } from "@/lib/attention/finishedAttention";
 import { stateWriteHealth } from "@/lib/state/diskFull";
-import { filesReadSummary } from "@/lib/filesReadSummary";
+import { boardSummary } from "@/lib/boardSummary";
+import { boardSeatRefs, storedLaneRevision } from "@/lib/boardSummaryInputs";
 import { withPrototypeReviewSummaries, withoutPrototypeReviews, prototypeReviewNotices, seatDecisionNotices, withNoticeTimers } from "@/lib/prototypeReview/read";
 import { runsElsewhere } from "@/lib/links/linked";
 import { VIEWER_SPAWN_CAPABILITY_HEADER } from "@/lib/agent/spawnPolicy";
@@ -38,14 +39,16 @@ import { conversationCatalogSnapshot } from "@/lib/scanner/conversationCatalog";
 import { pidAlive, readPpid } from "@/lib/scanner/process";
 import { repositoryForProjectRoot } from "@/lib/projects/git";
 import { reviewOutcomeFor } from "@/lib/review/reviewOutcome";
-import { overlayPromptDisplayTitles, projectDisplayName } from "@/lib/displayNames";
+import { overlayPromptDisplayTitles, projectDisplayName, projectTitle, readableProjectName } from "@/lib/displayNames";
+import { projectNamer, type ProjectNamer } from "@/lib/projects/projectName";
 import { presentationName, projectPresentationSnapshot } from "@/lib/projects/presentation";
 import { projectAliasSnapshot } from "@/lib/projects/aliases";
 import { projectCurationSnapshot } from "@/lib/projects/curation";
 import { isCanonicalProjectId, isRepositoryProjectId, projectIdentityFromRepositoryRoot, UNRESOLVED_PROJECT, UNRESOLVED_PROJECT_NAME } from "@/lib/projects/identity";
 import { projectRestoredFlows } from "@/lib/reviewHistory/visibility";
 import type { Pipeline } from "@/lib/pipelines/types";
-import { workLinksForBoard } from "@/lib/forge/resolve";
+import { forgeCacheView } from "@/lib/forge/cache";
+import { withBoardPublication, workLinksForBoard } from "@/lib/forge/resolve";
 import { pathForPanePid, reconcileTasks } from "@/lib/tasks/reconcile";
 import { projectSupersededTaskHandoffs } from "@/lib/tasks/supersedence";
 import { reportRunIdFromAttemptId, TELEGRAM_REPORT_PROJECT } from "@/lib/telegram/reportLineage";
@@ -69,6 +72,8 @@ interface FilesRouteDependencies {
   secretRequestNotices?: FilesResponse["secretRequestNotices"];
   /** Transport encoding runs on the owned projected values, before JSON. */
   encode?: (data: FilesResponse) => { body: string; etag: string };
+  /** Filled with the transcripts and processes the rows' activity was read from. */
+  liveness?: import("@/lib/runtime/livenessWitness").LivenessWitness;
   listFilesWithProjectCatalog: (
     selectedProject: string | undefined,
     pinnedPath: string | undefined,
@@ -686,7 +691,7 @@ export async function buildFilesResponse(request: Request, dependencies: FilesRo
       };
     }
   }
-  await projectStructuredFileLiveness(files, registry, registrySnapshot);
+  await projectStructuredFileLiveness(files, registry, registrySnapshot, undefined, dependencies.liveness);
   traceStep("file-turn-liveness");
   traceStep("file-registry-overlay");
   markTiming("files-registry");
@@ -820,13 +825,16 @@ export async function buildFilesResponse(request: Request, dependencies: FilesRo
      (both viewer instances share one config dir, so skew is a normal
      condition) — that must degrade to "pipelines unavailable", never take
      the whole files poll down with it. */
+  const summaryRead = new URL(request.url).searchParams.get("view") === "summary";
+  const laneRevisions = new Map<string, string>();
   let pipelines: Pipeline[] = [];
   let terminalPipelines: Pipeline[] = [];
   let terminalOwnershipComplete = true;
   let pipelinesError: string | undefined;
   try {
     /* A GET never takes the pipeline lock and never persists (issue #798). */
-    const loaded = routeDependencies.loadPipelinesForProjection();
+    const loaded = routeDependencies.loadPipelinesForProjection(summaryRead
+      ? source => laneRevisions.set(source.id, storedLaneRevision(source)) : undefined);
     pipelines = routeDependencies.filterPipelinesForFileScan(loaded, files, {
       pinnedPaths: visibilityPinnedPaths,
       memberships: registrySnapshot.memberships,
@@ -927,6 +935,19 @@ export async function buildFilesResponse(request: Request, dependencies: FilesRo
   pipelines = pipelines.map((pipeline) => ({ ...pipeline, project: remapProject(pipeline.project) }));
   workflows = workflows.map((workflow) => ({ ...workflow, project: remapProject(workflow.project) }));
   let boardTasks = tasks.tasks.map((task) => ({ ...task, project: remapProject(task.project) }));
+  // A task without a transcript still needs a board. Account for tasks
+  // before the board summary leaves out older completed rows.
+  const byProject = new Map(effectiveProjectCatalog.map(entry => [entry.project, entry]));
+  for (const task of boardTasks) {
+    if (!task.project) continue;
+    const entry = byProject.get(task.project);
+    if (entry) entry.hasTasks = true;
+    else {
+      const row: ProjectCatalogEntry = { project: task.project, smt: Date.parse(task.createdAt) / 1000 || 0, conversations: 0, hasTasks: true };
+      byProject.set(task.project, row);
+      effectiveProjectCatalog.push(row);
+    }
+  }
   const projectNames = new Map(effectiveProjectCatalog.map((entry) => [entry.project, entry.displayName] as const));
   for (const file of projected.files) {
     file.projectName = projectNames.get(file.project) ?? file.projectName;
@@ -1027,7 +1048,13 @@ export async function buildFilesResponse(request: Request, dependencies: FilesRo
   /* The operator's chosen name outlives every derived label, including the
      repository-derived one once sessions exist in the created project. */
   for (const manual of curation.manualProjects) {
-    projectDisplayNames[remapProject(resolveCatalogAlias(manual.project, projectAliases.aliases))] = manual.displayName;
+    const project = remapProject(resolveCatalogAlias(manual.project, projectAliases.aliases));
+    projectDisplayNames[project] = manual.displayName;
+    const entry = byProject.get(project);
+    if (entry) {
+      entry.registered = true;
+      entry.displayName = manual.displayName;
+    }
   }
   const presentation = projectPresentationSnapshot();
   const presentedCatalogProjects = new Set<string>();
@@ -1044,14 +1071,47 @@ export async function buildFilesResponse(request: Request, dependencies: FilesRo
   for (const file of projected.files) {
     if (presentation[file.project]?.name) file.projectName = projectDisplayNames[file.project] ?? file.projectName;
   }
+  /* What the board's own sources left unnamed takes the one server rule: the
+     recorded remote, then the folder. A project nothing names keeps no entry,
+     so the client says "Unnamed project" in its reader's language. */
+  let namer: ProjectNamer | null = null;
+  const named = new Map<string, string>();
+  for (const project of new Set([...visibleProjects, ...Object.keys(projectDisplayNames)])) {
+    if (!project || projectTitle(project, projectDisplayNames[project])) continue;
+    const folder = projectCwds[project];
+    const name = (namer ??= projectNamer()).name(project) ?? readableProjectName(folder && path.basename(folder));
+    if (name) named.set(project, projectDisplayNames[project] = name);
+    else delete projectDisplayNames[project];
+  }
+  for (const entry of effectiveProjectCatalog) entry.displayName = named.get(entry.project) ?? entry.displayName;
+  for (const file of projected.files) if (named.has(file.project)) file.projectName = named.get(file.project);
   const archivedProjects = Object.keys(presentation).filter(project => presentation[project]?.archived?.value);
   const crownedProjects = [...new Set(
     curation.crowned.map((project) => remapProject(resolveCatalogAlias(project, projectAliases.aliases))),
   )];
-  const publicPipelines = pipelines.map(publicProvisioningPipeline);
-  const summary = new URL(request.url).searchParams.get("view") === "summary"
-    ? filesReadSummary(projected.flows, publicPipelines) : null;
+  const forge = forgeCacheView();
+  const fullWorkLinks = workLinksForBoard(pipelines, boardTasks, forge);
+  const publicPipelines = pipelines.map(pipeline => {
+    const links = fullWorkLinks.pipelines[pipeline.id];
+    return publicProvisioningPipeline(links ? withBoardPublication(pipeline, forge, links) : pipeline);
+  });
   const agentRead = request.headers.has(VIEWER_SPAWN_CAPABILITY_HEADER);
+  const responseTasks = agentRead ? withoutPrototypeReviews(boardTasks) : summarizedTasks;
+  const noticeRows = agentRead ? [] : withNoticeTimers(
+    prototypeReviewNotices(boardTasks.filter(task => !runsElsewhere(task)), seatDecisions), boardTasks,
+  );
+  /* The board summary (docs/design/board-cold-load-summary.md): the tasks the
+     board can draw, the lanes they name, card fields only. The full catalog
+     (no `view`) is unchanged. */
+  const summary = summaryRead
+    ? boardSummary({
+      now: Date.now(), files: projected.files, tasks: responseTasks, flows: projected.flows, pipelines: publicPipelines,
+      revisionOf: id => laneRevisions.get(id),
+      launchRoutes: launchProjection.routes, conversationAliases: registrySnapshot.conversationAliases,
+      seat: boardSeatRefs(), notices: [...noticeRows, ...seatDecisions], workLinks: fullWorkLinks,
+    }) : null;
+  if (summary) markTiming("files-board-summary");
+  const launchRoutes = summary?.launchRoutes ?? launchProjection.routes;
   const data = {
     files: projected.files,
     ...(responsePinOverlayPaths.size ? { pinOverlayPaths: [...responsePinOverlayPaths] } : {}),
@@ -1063,25 +1123,25 @@ export async function buildFilesResponse(request: Request, dependencies: FilesRo
     ...(Object.keys(projectCwds).length ? { projectCwds } : {}),
     flows: summary?.flows ?? projected.flows,
     pipelines: summary?.pipelines ?? publicPipelines,
-    ...(summary ? { readProjection: "board-summary" as const } : {}),
+    ...(summary ? { readProjection: "board-summary" as const, boardWindow: summary.boardWindow } : {}),
     workflows,
     /* A review's choice and comment belong to its project. This read has no
        project fence, so a caller that presents a capability gets the tasks
        without them; the route keeps that answer in a scope of its own. */
+    tasks: summary?.tasks ?? responseTasks,
     ...(agentRead
-      ? { tasks: withoutPrototypeReviews(boardTasks) }
-      /* The notices hold the forms this installation answers, as the decisions read does. */
-      : { tasks: summarizedTasks, prototypeReviewNotices: withNoticeTimers(prototypeReviewNotices(boardTasks.filter(task => !runsElsewhere(task)), seatDecisions), boardTasks), ...(seatDecisions.length ? { seatDecisions: withNoticeTimers(seatDecisions) } : {}) }),
+      ? {}
+      : { prototypeReviewNotices: noticeRows, ...(seatDecisions.length ? { seatDecisions: withNoticeTimers(seatDecisions) } : {}) }),
     ...(dependencies.secretRequestNotices?.length ? { secretRequestNotices: dependencies.secretRequestNotices } : {}),
     /* #2059: map lookups against the forge cache only; the sweep, not this
        request, talks to GitHub. */
-    workLinks: workLinksForBoard(pipelines, boardTasks),
+    workLinks: summary?.workLinks ?? fullWorkLinks,
     systemHealth: {
       registry: registryHealth,
       storage: { incidents: storageIncidents, writes: stateWriteHealth(stateDir()) },
     },
     conversationAliases: registrySnapshot.conversationAliases,
-    ...(Object.keys(launchProjection.routes).length ? { launchRoutes: launchProjection.routes } : {}),
+    ...(Object.keys(launchRoutes).length ? { launchRoutes } : {}),
     ...(pipelinesError ? { pipelinesError } : {}),
   } satisfies FilesResponse;
   const encoded = dependencies.encode?.(data);

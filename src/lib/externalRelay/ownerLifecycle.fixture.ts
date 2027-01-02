@@ -11,8 +11,11 @@ import { updateOperatorSettings } from "@/lib/operator/settings";
 const { relay, request, phase, epoch, clockFile, observedAt, changeLocaleAtTimeout, finalText = relayReply("Restart answer"), controlFile, leaseWorker = false } =
   JSON.parse(fs.readFileSync(process.argv[2]!, "utf8"));
 let now = epoch;
-Date.now = () => clockFile ? Number(fs.readFileSync(clockFile, "utf8")) : now;
 const cap = phase.startsWith("cap-");
+// A hard cap fires on a real timer, so cap phases run on a moving clock: the
+// owner execution deadline has passed when the cap fires, as in production.
+const started = performance.now();
+Date.now = () => clockFile ? Number(fs.readFileSync(clockFile, "utf8")) : cap ? now + Math.floor(performance.now() - started) : now;
 let observations = 0;
 accountManager.resolveHeadlessSpawn = () => ({ kind: "available", account: {
   engine: "codex", accountId: "fixture", kind: "managed", home: process.env.HOME!,

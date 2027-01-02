@@ -8,7 +8,9 @@ import { listClaudeAccounts } from "@/lib/accounts/claude";
 import { listCodexAccounts } from "@/lib/accounts/codex";
 import {
   agentRegistry,
+  conversationRegistryEntries,
   registryReceiptsForConversation,
+  isRegistryWriterBusyError,
   RegistryWriterBusyError,
   type AgentRegistry,
   type ConversationObservation,
@@ -17,6 +19,7 @@ import {
   type RegistryFile,
   resolveConversationAlias,
 } from "@/lib/agent/registry";
+import { registryHasLookupIndex, registryRowKeys, registryRowsMatching } from "@/lib/agent/sqliteRegistryStore";
 import { sessionKeyId } from "@/lib/agent/sessionKey";
 import { headCwd, headSessionStartedAt } from "@/lib/agent/transcript";
 import {
@@ -37,7 +40,8 @@ import type { FileEntry } from "@/lib/types";
 import { durableSemanticTitle } from "@/lib/title";
 import type { BoardProjectStateV1 } from "@/lib/view/types";
 import { isStructuredDeliveryControllerUnavailable } from "@/lib/runtime/structuredDeliveryController";
-import { SEND_SETTLEMENT_WINDOW_MS } from "@/lib/runtime/sendSettlement";
+import { ownedDeliveryProgressStore } from "@/lib/runtime/deliveryProgress";
+import { operatorResumeDeadline, protectedOrphanWorking, resumingHere, SEND_LOST_REASON, SEND_SETTLEMENT_WINDOW_MS } from "@/lib/runtime/sendSettlement";
 
 export { INVENTORY_PAGE_SIZE } from "@/lib/scanner/inventoryCatalog";
 // SQLite delivery writers probe every 5 ms. An immediate yield alone can
@@ -80,6 +84,10 @@ export interface MigrationPreview {
 export interface HeldDeliveryDeferral {
   outcome: "held";
   cause: string;
+  /** Waiting for an orphaned host's stop, whose grace and refused-stop hold
+      bound it: the attempt claimed for this pass is given back. */
+  orphanStop?: true;
+  waitReason?: DeliveryWaitReason;
 }
 
 /** A payload the host cannot take, refused before any command (Note 2). */
@@ -93,8 +101,8 @@ export type HeldDeliveryAttemptOutcome = "delivered" | "failed" | "delivery-unce
 export interface HeldDeliveryPort {
   /* `lease` is the drain's hold on the conversation's actuation section: a delivery that must claim again inside it
      passes the lease on rather than waiting for a section it already holds. */
-  deliver(input: { delivery: HeldDelivery; path: string; clientMessageId: string; lease?: ActuationLease }): Promise<HeldDeliveryAttemptOutcome>;
-  reconcileUncertain?(input: { delivery: HeldDelivery; path: string; clientMessageId: string }): Promise<HeldDeliveryAttemptOutcome>;
+  deliver(input: { delivery: HeldDelivery; path: string; clientMessageId: string; lease?: ActuationLease; onJournalAdmission?: () => void }): Promise<HeldDeliveryAttemptOutcome>;
+  reconcileUncertain?(input: { delivery: HeldDelivery; path: string; clientMessageId: string; onJournalAdmission?: () => void }): Promise<HeldDeliveryAttemptOutcome>;
   /** Records a wait the drain decided itself on the send's progress record. An
       observer's note leaves the acting operation's record alone. */
   wait?(input: { delivery: HeldDelivery; registry: AgentRegistry; reason: DeliveryWaitReason; detail?: string | null; observer?: boolean }): void;
@@ -137,10 +145,11 @@ function offLoopOrBusy<T>(registry: AgentRegistry, label: string, operationId: s
  * nothing ever dispatched it, and the reservation this writes is the fence the
  * delivery queue reads, so it cannot arrive afterwards and may be sent again.
  */
-function unactuatedFailure(delivery: HeldDelivery, cause: string, now: number): string | null {
+function unactuatedFailure(delivery: HeldDelivery, cause: string, now: number, resumeDeadline: number | null): string | null {
   const acceptedAt = Date.parse(delivery.createdAt);
-  if (Number.isFinite(acceptedAt) && now - acceptedAt < SEND_SETTLEMENT_WINDOW_MS) return null;
-  return `not delivered in ${Math.round(SEND_SETTLEMENT_WINDOW_MS / 60_000)} min: ${cause}`;
+  const windowMs = resumeDeadline === null ? SEND_SETTLEMENT_WINDOW_MS : resumeDeadline - acceptedAt;
+  if (Number.isFinite(acceptedAt) && now - acceptedAt < windowMs) return null;
+  return `not delivered in ${Math.round(windowMs / 60_000)} min: ${cause}`;
 }
 
 function engineOf(entry: FileEntry): MigrationEngine | null {
@@ -240,9 +249,12 @@ function structuredHostTurnReleased(
   engine: AgentEngine,
   generation: { id: string; path: string },
 ): boolean {
-  const entry = registry.readOnlySnapshot().entries[sessionKeyId({ engine, sessionId: generation.id })];
+  return structuredEntryTurnReleased(registry.hostEntry({ engine, sessionId: generation.id }), generation.path);
+}
+
+function structuredEntryTurnReleased(entry: RegistryFile["entries"][string] | null, pathname: string): boolean {
   const host = entry?.structuredHost;
-  if (!host || entry!.artifactPath !== generation.path) return false;
+  if (!host || entry!.artifactPath !== pathname) return false;
   if (entry!.status !== "live" && entry!.status !== "idle") return false;
   /* Only a row a live engine process still backs is evidence. A released or
      restart-orphaned row keeps `activeTurnRef: null` because nothing recorded
@@ -319,15 +331,16 @@ function projectedInventoryTurn(
     delivery settled at or after `turn.observedAt` as a turn nobody has looked
     at since (see `deliveryFencesTurn`), so a re-read after that delivery is
     new evidence even when the transcript did not move. */
-function latestDeliveredAt(snapshot: RegistryFile): Map<ViewerConversationId, number> {
+async function latestDeliveredAt(snapshot: RegistryFile): Promise<Map<ViewerConversationId, number>> {
   const latest = new Map<ViewerConversationId, number>();
-  for (const delivery of Object.values(snapshot.heldDeliveries)) {
-    if (delivery.state !== "delivered" || !delivery.deliveredAt) continue;
+  await forEachCooperatively(registryRowKeys(snapshot.heldDeliveries), key => {
+    const delivery = snapshot.heldDeliveries[key]!;
+    if (delivery.state !== "delivered" || !delivery.deliveredAt) return;
     const deliveredAt = Date.parse(delivery.deliveredAt);
-    if (!Number.isFinite(deliveredAt)) continue;
+    if (!Number.isFinite(deliveredAt)) return;
     const conversationId = resolveConversationAlias(snapshot, delivery.conversationId);
     latest.set(conversationId, Math.max(latest.get(conversationId) ?? deliveredAt, deliveredAt));
-  }
+  });
   return latest;
 }
 
@@ -366,7 +379,7 @@ async function inventory(
   const conversationByPath = new Map<string, RegistryConversation>();
   const launchProfileByPath = new Map<string, RegistryConversation["generations"][number]["launchProfile"]>();
   const hostedPaths = snapshot && activeRegisteredHostPaths(snapshot);
-  const deliveredAt = snapshot && latestDeliveredAt(snapshot);
+  const deliveredAt = snapshot && await latestDeliveredAt(snapshot);
   await forEachCooperatively(snapshot ? Object.values(snapshot.conversations) : [], (conversation) => {
     for (const generation of conversation.generations) {
       if (!conversationByPath.has(generation.path)) conversationByPath.set(generation.path, conversation);
@@ -378,7 +391,14 @@ async function inventory(
       if (current && !launchProfileByPath.has(pathname)) launchProfileByPath.set(pathname, current.launchProfile);
     }
   });
-  await forEachCooperatively(snapshot ? Object.values(snapshot.receipts) : [], (receipt) => {
+  if (snapshot && registryHasLookupIndex(snapshot)) {
+    await forEachCooperatively(files, ({ path }) => {
+      if (launchProfileByPath.has(path)) return;
+      const receipt = registryRowsMatching(snapshot, "receipts", "artifactPath", path)[0];
+      if (receipt?.artifactPath) launchProfileByPath.set(path, receipt.launchProfile);
+    });
+  } else if (snapshot) await forEachCooperatively(registryRowKeys(snapshot.receipts), key => {
+    const receipt = snapshot.receipts[key]!;
     if (receipt.artifactPath && !launchProfileByPath.has(receipt.artifactPath)) {
       launchProfileByPath.set(receipt.artifactPath, receipt.launchProfile);
     }
@@ -807,7 +827,7 @@ function sourceNeverStarted(
     && receipt.artifactLifecycle === "pending"
     && (receipt.artifactPath === null || receipt.artifactPath === source.path));
   if (!unmaterializedLaunch) return false;
-  const reachedEngine = Object.values(snapshot.heldDeliveries).some((delivery) =>
+  const reachedEngine = conversationRegistryEntries(snapshot, "heldDeliveries", conversation.id).some(([, delivery]) =>
     resolveConversationAlias(snapshot, delivery.conversationId) === conversation.id
     && (delivery.state === "delivered" || delivery.state === "delivery-uncertain" || delivery.attempts > 0));
   if (reachedEngine) return false;
@@ -1125,7 +1145,7 @@ export async function advanceConversationMigration(
       conversation = await advance("migration.transition",
         () => registry.transitionConversationMigration(waiting.id, migration.revision, ["waiting-turn"], { phase: "requested" }));
     } catch (error) {
-      if (error instanceof RegistryWriterBusyError) return waiting;
+      if (isRegistryWriterBusyError(error)) return waiting;
       throw error;
     }
     migration = conversation.migration!;
@@ -1370,7 +1390,7 @@ export async function advanceConversationMigration(
       return registry.conversation(latest.id) ?? latest;
     }
     if (error instanceof SuccessorPendingError) return latest ?? conversation;
-    if (error instanceof RegistryWriterBusyError) return latest ?? conversation;
+    if (isRegistryWriterBusyError(error)) return latest ?? conversation;
     if (isStructuredDeliveryControllerUnavailable(error)) return latest ?? conversation;
     const durableReceipt = latest?.migration?.providerReceipt;
     const fencedByDurableReceipt = receipt !== null && durableReceipt !== null && durableReceipt !== undefined
@@ -1412,7 +1432,7 @@ export async function advanceConversationMigration(
     } catch (transitionError) {
       /* The lock refused the failure: a pass with no change, and the next one
          meets the provider failure again. */
-      if (transitionError instanceof RegistryWriterBusyError) return latest ?? conversation;
+      if (isRegistryWriterBusyError(transitionError)) return latest ?? conversation;
       throw transitionError;
     }
     await cleanupDiscardedSuccessor(successorProvider, receipt, failed, registry);
@@ -1428,7 +1448,7 @@ export async function drainHeldDeliveries(
 ): Promise<void> {
   const conversation = registry.conversation(conversationId);
   const current = conversation?.generations.at(-1);
-  if (!current) return;
+  if (!conversation || !current) return;
   const candidates = registry.openDeliveries(conversationId, ["assigned", "delivery-uncertain"], { advance: true });
   if (options.orphanedDeliveryReason) {
     // Preflight exactly the page that can act, before even reconciling an
@@ -1439,11 +1459,20 @@ export async function drainHeldDeliveries(
         () => registry.terminalizeOrphanedHeldDelivery(item, options.orphanedDeliveryReason!(item)))) return;
     }
   }
+  // Only a matching runtime receipt frees a still-uncertain predecessor.
+  // This page's proof is discarded on exit and re-read after a restart.
+  const admitted = conversation.migration?.phase === "rolled-back" || candidates.some(item => item.recoveryIntent === "reclaimed-host")
+    ? new Set<string>() : undefined;
+  let seatWait = false;
   await forEachCooperatively(candidates, async (item) => {
     const reconciling = item.state === "delivery-uncertain";
     if (reconciling && !delivery.reconcileUncertain) return;
     if (!reconciling && (item.state !== "assigned" || item.generationId !== current.id)) return;
     const operationId = item.command.operationId;
+    if (seatWait && !reconciling) {
+      delivery.wait?.({ delivery: item, registry, reason: "awaiting-orchestrator" });
+      return;
+    }
     if (item.payloadKind !== "text" && item.payloadKind !== "runtime-images") {
       /* Refused for the lock: it stays, and the next pass fails it. */
       await offLoop(registry, "delivery.settle", operationId,
@@ -1453,6 +1482,16 @@ export async function drainHeldDeliveries(
     /* Nothing claimed and nothing read: the Viewer's pass, woken by the
        send's record, delivers or reconciles it. */
     if (delivery.actuates && !delivery.actuates()) return;
+    // Do not spend the attempt budget polling a resume already in progress.
+    // The original request or the next drain will claim it after publication.
+    const operator = !reconciling && item.command.origin?.kind === "operator" && item.command.kind === "send";
+    const note = ownedDeliveryProgressStore()?.getKeyed(operationId);
+    let deadline = operator ? operatorResumeDeadline(note, item.createdAt) : null;
+    const now = (options.now ?? Date.now)();
+    if (deadline !== null && now >= deadline && await protectedOrphanWorking(operationId, registry))
+      deadline = now + SEND_SETTLEMENT_WINDOW_MS;
+    const expired = () => deadline !== null && (options.now ?? Date.now)() >= deadline;
+    if (operator && !expired() && resumingHere(conversationId)) return;
     /* #1709: a claim and its delivery run in the conversation's actuation section, like every other actuator's.
        A send holding the section is not waited for here, so one slow send never delays this pass for other
        conversations: this delivery is left for the tick requested when the section frees. A later delivery of the
@@ -1463,8 +1502,21 @@ export async function drainHeldDeliveries(
       if (!reconciling) {
         /* Waited for off the loop (rule c). A claim the lock refused claimed
            nothing: the reservation stays assigned for the next pass. */
-        const claim = await offLoop(registry, "delivery.claim", operationId, () => registry.beginDeliveryAttempt(item.id, current.id,
-          options.orphanedDeliveryReason ? { expected: item, reason: options.orphanedDeliveryReason(item) } : undefined));
+        const claim = await offLoop(registry, "delivery.claim", operationId, () => {
+          // Expire under the same writer as the claim. Preserve zero attempts
+          // so the chat can verify non-delivery against the original row.
+          // A previous claim requires the journal's evidence instead.
+          if (expired()) {
+            if (item.attempts !== 0) return null;
+            const row = registry.heldDeliveryById(item.id);
+            if (row?.state === "assigned" && row.generationId === current.id && row.command.operationId === operationId
+              && row.createdAt === item.createdAt && row.attempts === 0)
+              registry.recordDeliveryOutcome(item.id, "failed", SEND_LOST_REASON, "lost");
+            return null;
+          }
+          return registry.beginDeliveryAttempt(item.id, current.id,
+            options.orphanedDeliveryReason ? { expected: item, reason: options.orphanedDeliveryReason(item) } : undefined, admitted);
+        });
         if (!claim) {
           delivery.wait?.({ delivery: item, registry, reason: "checking", detail: "the writer claim waited past its lock deadline" });
           return;
@@ -1475,7 +1527,8 @@ export async function drainHeldDeliveries(
       const settled = claimed;
       const clientMessageId = settled.clientMessageId ?? `migration:${settled.id}`;
       try {
-        const input = { delivery: settled, path: current.path, clientMessageId, lease };
+        const input = { delivery: settled, path: current.path, clientMessageId, lease,
+          ...(admitted ? { onJournalAdmission: () => admitted.add(operationId) } : {}) };
         const outcome = reconciling
           ? await delivery.reconcileUncertain!(input)
           : await delivery.deliver(input);
@@ -1498,12 +1551,25 @@ export async function drainHeldDeliveries(
             const priorDeferralCause = settled.error === "delivery started; recovery requires an explicit outcome"
               ? null
               : settled.error;
-            const cause = priorDeferralCause ?? (typeof outcome === "object" ? outcome.cause : null);
-            const failure = cause ? unactuatedFailure(settled, cause, (options.now ?? Date.now)()) : null;
+            seatWait = typeof outcome === "object" && outcome.orphanStop === true && outcome.waitReason === "awaiting-orchestrator";
+            // The orphan wait belongs to progress. Leaving it as a failure
+            // on the reservation would fail the successful resume's bare hold.
+            const cause = seatWait ? null : priorDeferralCause ?? (typeof outcome === "object" ? outcome.cause : null);
+            const lastProof = Date.parse(note?.orchestratorWaitAt ?? "");
+            const failureDeadline = deadline ?? (Number.isFinite(lastProof) ? lastProof + SEND_SETTLEMENT_WINDOW_MS : null);
+            const failure = cause ? unactuatedFailure(settled, cause, (options.now ?? Date.now)(), failureDeadline) : null;
             /* Either write refused for the lock leaves the send claimed and
                `delivery-uncertain`, reconciled under its original key (Note 1). */
             if (failure) await offLoop(registry, "delivery.settle", operationId, () => registry.recordDeliveryOutcome(settled.id, "failed", failure, "lost"));
-            else await offLoop(registry, "delivery.requeue", operationId, () => registry.requeueUnactuatedDelivery(settled.id, cause ?? undefined));
+            else {
+              /* The orphan's grace (three minutes) outlasts twelve back-to-back
+                 passes: counting each against the attempt limit failed sends
+                 before the orphan could be stopped. A protected seat retries
+                 under the stop guard until its turn ends. */
+              const refund = typeof outcome === "object" && outcome.orphanStop === true;
+              await offLoop(registry, "delivery.requeue", operationId,
+                () => registry.requeueUnactuatedDelivery(settled.id, cause ?? undefined, refund, seatWait));
+            }
           }
         }
         else await offLoop(registry, "delivery.settle", operationId,
@@ -1532,7 +1598,8 @@ export interface ReconcileMigrationsOptions extends MigrationCoordinatorOptions 
   servingStartedAt?: number;
   /** Drain only what senders already admitted: claim and deliver assigned
       reservations in admission order, reconcile uncertain ones and cancel
-      orphans. Never advance, create, roll back, clean up or complete a switch.
+      orphans. Release unstarted automatic switches holding mail on the source.
+      Never create a successor or advance a switch.
       This is what a Viewer runs while automatic account migration is switched
       off, so an accepted send no sender went on to claim is still delivered. */
   deliveryOnly?: boolean;
@@ -1678,10 +1745,18 @@ export async function reconcileMigrations(
       if (!drained) await drainParkedSwitch(conversation);
       return;
     }
-    /* A switch in progress holds its sends; with advancement off nothing here
-       moves it, and its sends stay held for the switch's own owner. */
-    if (deliveryOnly) return;
     const migration = conversation.migration;
+    if (deliveryOnly) {
+      // No controller will advance a lazy routing switch. A manual switch
+      // or a successor already in progress retains its own authority.
+      if (migration.phase !== "waiting-turn" && migration.phase !== "requested") return;
+      const id = conversation.id;
+      if (!registry.openDeliveries(id, ["held"]).some(row => row.fencedBy === migration.operationId)) return;
+      const released = await offLoop(registry, "migration.release-held", migration.operationId, () =>
+        registry.releaseUnadvancedSwitch(id, migration, SEND_LOST_REASON, structuredEntryTurnReleased));
+      if (released?.value) await drainHeldDeliveries(id, delivery, registry);
+      return;
+    }
     const source = conversation.generations.find((generation) => generation.id === migration.sourceGenerationId)
       ?? conversation.generations.at(-1);
     if (source?.accountId === null && !migration.providerReceipt) {
@@ -1731,7 +1806,7 @@ export async function reconcileMigrations(
       try {
         await run();
       } catch (error) {
-        if (!(error instanceof RegistryWriterBusyError)) {
+        if (!isRegistryWriterBusyError(error)) {
           console.error("[account-migration] conversation lane failed", { conversationId, error: safeProviderDiagnostic(error) });
         }
       }
@@ -1826,7 +1901,7 @@ export async function reconcileMigrations(
     const ending = offLoop(registry, "migration.intent", null,
       () => registry.completeSettledMigrationIntent(intent.id, new Date(Date.now() + AUTO_BALANCE_COOLDOWN_MS).toISOString()))
       .then(() => undefined).catch(error => {
-        if (!(error instanceof RegistryWriterBusyError)) console.error("[account-migration] intent completion failed", safeProviderDiagnostic(error));
+        if (!isRegistryWriterBusyError(error)) console.error("[account-migration] intent completion failed", safeProviderDiagnostic(error));
       }).finally(() => {
         cursor.intents.delete(intent.id);
         if (!remaining()) requestAccountMigrationTick();

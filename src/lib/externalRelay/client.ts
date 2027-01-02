@@ -198,12 +198,14 @@ export async function relayCall<T = unknown>(
           if (status >= 400) {
             reportRefusal(parsed);
             const error = parsed as {
-              error?: { code?: unknown; retry_after_s?: number } | { code?: unknown; retry_after?: number }[];
+              error?: { code?: unknown; retry_after_s?: number; retry_after?: number } | { code?: unknown; retry_after?: number }[];
+              parameters?: { retry_after?: number };
             } | null;
             const wireError = Array.isArray(error?.error) ? error.error[0] : error?.error;
             const code = wireError?.code;
             const retry =
               (Array.isArray(error?.error) ? error.error[0]?.retry_after : error?.error?.retry_after_s) ??
+              (status === 429 && code === "rate_limited" ? wireError?.retry_after ?? error?.parameters?.retry_after : undefined) ??
               Number(response.headers["retry-after"]);
             const fallbackCode = status === 401 ? "unauthorized" : status === 426 ? "unsupported_version" : "unreachable";
             reject(refusal(typeof code === "string" ? code : fallbackCode, status, Number.isFinite(retry) ? retry : null, parsed));
@@ -273,8 +275,11 @@ export async function relayDownloadMedia<T>(apiBase: string, requestId: string, 
           }
           const code = body.error?.code;
           const retry = body.error?.retry_after_s;
+          // A complete service refusal can close the lease. Local checks and
+          // incomplete responses carry no proof that the service ended it.
+          const leaseLoss = response.complete && status === 409 && code === "lease_lost" ? body : undefined;
           throw new ExternalRelayError(typeof code === "string" && /^[a-z_]{1,64}$/.test(code) ? code : "malformed", status,
-            typeof retry === "number" && Number.isFinite(retry) ? retry : null);
+            typeof retry === "number" && Number.isFinite(retry) ? retry : null, leaseLoss);
         }
         options.signal.throwIfAborted(); options.beforeSend();
         const result = await consume(response);

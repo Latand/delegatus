@@ -1,10 +1,20 @@
-import type { Pipeline, PipelinePublicationFailure, PipelinePublicationRecovery, PipelineStageAttempt } from "./types";
+import type { Pipeline, PipelineDelivery, PipelinePublicationFailure, PipelinePublicationRecovery, PipelineStageAttempt } from "./types";
 
 const HISTORY_LIMIT = 64;
 export const PUBLICATION_RETRY_DELAYS_MS = [60_000, 5 * 60_000, 15 * 60_000];
 export const APP_PUSH_WAIT_REASON = "waiting for GitHub to accept the App push";
 export const APP_PUSH_WINDOW_ENDED_REASON = `${APP_PUSH_WAIT_REASON}; the one-hour automatic retry window ended`;
 export const APP_PUSH_RETRY_WINDOW_MS = 60 * 60_000;
+
+export const STAGE_SETTLEMENT_ADMISSION_SUPERSEDED = "publication admission superseded by the passed-stage settlement decision";
+
+/** Before outcomes were persisted, only these two exact pre-execution
+ * refusals identified a cancelled reservation. Check output can echo them. */
+export function supersededAdmission(operation: NonNullable<PipelineDelivery["operation"]>, result = operation.result): boolean {
+  return result?.outcome === "superseded" || (operation.state === "settled" && result?.ok === false
+    && result.outcome === undefined && result.failure === undefined && operation.executor === undefined
+    && (result.error === "publication admission superseded before execution" || result.error === STAGE_SETTLEMENT_ADMISSION_SUPERSEDED));
+}
 
 export function publicationInterrupted(result: { error: string; outcome?: "not-landed" | "superseded" }): boolean {
   return result.outcome !== "superseded" && (result.outcome === "not-landed" || result.error === "interrupted publication did not leave its accepted head on the remote");
@@ -98,7 +108,7 @@ export function recordPublicationFailure(pipeline: Pipeline, attempt: Pick<Pipel
   const recorded = recovery.history.find(item => item.operationId === operation.id);
   if (recorded) return recorded;
   const result = operation.result ?? operation.executor?.result;
-  const superseded = input.cause === "superseded" || result?.outcome === "superseded";
+  const superseded = input.cause === "superseded" || supersededAdmission(operation, result);
   const recoverable = !superseded && input.recoverable;
   const cause = superseded ? "superseded" : result?.ok === false && publicationEnvironmentFailure(result) || input.detail.startsWith("stage environment:")
     ? "environment" : input.cause === "check-failure" && result?.ok === false && publicationRemoteRefusal(result.failure)
@@ -133,8 +143,10 @@ export function recordPublicationFailure(pipeline: Pipeline, attempt: Pick<Pipel
     retryAt = Date.parse(input.at) >= end ? null
       : new Date(Math.min(end, Date.parse(input.at) + PUBLICATION_RETRY_DELAYS_MS[Math.min(count, PUBLICATION_RETRY_DELAYS_MS.length - 1)]!)).toISOString();
   }
-  const record = { operationId: input.operationId, epoch: input.epoch, at: input.at,
-    cause: admissionWait ? "cpu-admission" as const : cause, detail, retryAt };
+  if (pipeline.publicationRetryGate) retryAt = null;
+  // Callers bound the detail by length, which can end it inside a character.
+  const record = { operationId: input.operationId, ...(operation.origin ? { origin: operation.origin } : {}), epoch: input.epoch, at: input.at,
+    cause: admissionWait ? "cpu-admission" as const : cause, detail: detail.replace(/[\uD800-\uDBFF]$/, ""), retryAt };
   if (!superseded) recovery.totalAttempts++;
   recovery.history = [...recovery.history, record].slice(-HISTORY_LIMIT);
   return record;

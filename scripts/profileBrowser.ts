@@ -68,6 +68,7 @@ export function seededEnvironment(root: string, options: { nodeEnv?: "developmen
     LLV_CLAUDE_HOME: path.join(home, ".claude"),
     LLV_CODEX_HOME: path.join(home, ".codex"),
     LLV_ACCOUNT_CONTROLLER_DISABLED: "1",
+    LLV_ACCOUNT_QUOTA_DISABLED: "1",
     LLV_REAPER_ENABLED: "0",
     NEXT_TELEMETRY_DISABLED: "1",
     TZ: "UTC",

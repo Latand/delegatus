@@ -1,10 +1,12 @@
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readFileSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import type { DeploymentWorkVerdict, ViewerDeploymentStatus } from "@/lib/runtime/contracts";
 import type { ApplyIntent } from "./apply";
 import { writeJsonDurably } from "@/lib/state/durableJson";
-import { compactWorkVerdict, readInventory, summarizeInventory } from "./protectedWorkInventory";
-import { readCompact, workAtDeadline } from "./protectedWorkStore";
+import { withFileTransactionAttempt } from "@/lib/state/fileTransaction";
+import { compactWorkVerdict, readInventory, recordedProcessGone, summarizeInventory, validWorkItems, workPreview, workRowId,
+  type WorkRow } from "./protectedWorkInventory";
+import { compactFile, readCompact, saveObservation, workAtDeadline } from "./protectedWorkStore";
 
 function storedCheckoutDeployments(directory: string): ViewerDeploymentStatus[] {
   const file = join(directory, "deployments.json");
@@ -14,16 +16,81 @@ function storedCheckoutDeployments(directory: string): ViewerDeploymentStatus[] 
   return rows;
 }
 function deploymentWork(directory: string, id: string, cut: DeploymentWorkVerdict, now: number | null) {
-  if (cut.state !== "observing") return compactWorkVerdict(cut);
-  let latest = readCompact(directory, id);
-  if (!latest) {
-    // Includes receipts written before the per-deployment compact files.
-    try { latest = summarizeInventory(readInventory(directory, id)); }
-    catch { /* The admission receipt still owns the deadline. */ }
+  if (!validWorkItems(cut)) cut = workPreview(cut);
+  if (cut.noRestart) return compactWorkVerdict(cut);
+  const latest = readCompact(directory, id);
+  let work = latest?.cutAt === cut.cutAt ? latest : cut;
+  if (work.state === "observing" && now !== null && now >= Date.parse(work.deadlineAt)) {
+    work = workAtDeadline(directory, id, work);
   }
-  const work = latest?.cutAt === cut.cutAt ? latest : cut;
-  return compactWorkVerdict(work.state === "observing" && now !== null && now >= Date.parse(work.deadlineAt)
-    ? workAtDeadline(directory, id, work) : work);
+  // Expand after settlement, which can add handoff rows at the deadline.
+  const incomplete = () => work.items.length !== work.owed + work.givenUp + work.recovered + (work.closed ?? 0);
+  const legacy = work.state === "needs_decision" && work.items.some(item =>
+    (item.state === "owed" || item.state === "given_up") && !item.rowId);
+  if (latest?.cutAt !== cut.cutAt || incomplete() || legacy) {
+    try {
+      const report = readInventory(directory, id);
+      if (report.cutAt === cut.cutAt && (!work.settledAt || report.settledAt === work.settledAt)) work = summarizeInventory(report, "all");
+    } catch { /* The last durable receipt still owns the deadline. */ }
+  }
+  if (incomplete()) {
+    work = { ...work, state: work.settledAt ? "needs_decision" : "observing",
+      inventoryError: work.inventoryError ?? "The deployment work list is incomplete" };
+  }
+  return compactWorkVerdict(work);
+}
+
+type CloseWork = Pick<NonNullable<WorkRow["closure"]>, "rowId" | "clientRequestId" | "writer"> & {
+  deploymentId: string;
+  reason: string;
+};
+
+/** The MCP binding supplies the authenticated writer. Serialize with deadline
+ * settlement and late recovery. Never change serving status or the journal. */
+export function closeDeploymentWork(directory: string, input: CloseWork, assertCaller?: () => void):
+  { error: string } | { deploymentId: string; rowId: string; state: "closed"; reason: string; closedAt: string } {
+  const { deploymentId, rowId, clientRequestId, writer } = input;
+  const reason = input.reason.trim();
+  if (!reason || reason.length > 500 || !clientRequestId.trim() || !/^work_[a-f0-9]{32}$/.test(rowId)
+    || !/^[A-Za-z0-9_-]{1,128}$/.test(deploymentId)) return { error: "Invalid deployment, row or closure reason" };
+  const file = compactFile(directory, deploymentId);
+  return withFileTransactionAttempt(file, "deployment work receipt is busy", () => {
+    const status = storedCheckoutDeployments(directory).find(entry => entry.deploymentId === deploymentId);
+    const cut = status?.protectedWork;
+    if (!status?.terminal || !cut || cut.noRestart) return { error: "No terminal checkout deployment with protected work" };
+    const report = readInventory(directory, deploymentId);
+    if (!report.settledAt || report.noRestart || report.cutAt !== cut.cutAt) return { error: "Deployment work is unsettled or changed" };
+    const prior = report.rows.find(row => row.closure?.clientRequestId === clientRequestId
+      && row.closure.writer.kind === writer.kind && row.closure.writer.conversationId === writer.conversationId);
+    if (prior?.closure) {
+      if (prior.closure.rowId !== rowId || prior.reason !== reason || prior.state !== "closed") {
+        return { error: "Closure request already used for a different decision" };
+      }
+      assertCaller?.();
+      return { deploymentId, rowId, state: "closed", reason, closedAt: prior.closure.at };
+    }
+    const row = report.rows.find((item, index) => (item.state === "owed" || item.state === "given_up")
+      && workRowId(report, item, index) === rowId);
+    if (!row || row.state !== "owed" && row.state !== "given_up") return { error: "Deployment work row changed or already settled" };
+    // A lost binding leaves the stage and its engine in separate census rows.
+    // Check every possible owner, even one whose own row has already settled.
+    const hosts = row.hostKey === null && row.stage && !row.process && !row.obligationId
+      ? report.rows.filter(host => host.hostKey && (host.hostKey === row.attemptKey || row.conversationId
+        && (host.conversationId === row.conversationId || host.historicalConversationId === row.conversationId)))
+      : [row];
+    if (!hosts.length || !hosts.every(recordedProcessGone)) return { error: "The recorded process may still be alive" };
+    assertCaller?.();
+    const closedAt = new Date().toISOString();
+    row.closure = { rowId, clientRequestId, writer, at: closedAt, previous: { state: row.state, reason: row.reason } };
+    row.state = "closed";
+    row.watching = false;
+    row.reason = reason;
+    // A crash between the two writes must leave readers using the durable
+    // inventory instead of an older settled receipt.
+    rmSync(file, { force: true });
+    saveObservation(directory, deploymentId, report);
+    return { deploymentId, rowId, state: "closed", reason, closedAt };
+  });
 }
 
 export function checkoutDeployments(directory: string, now: number | null = Date.now()): ViewerDeploymentStatus[] {
@@ -50,8 +117,9 @@ export function checkoutDeploymentByIdempotencyKey(directory: string, idempotenc
 export function saveCheckoutDeployment(directory: string, status: ViewerDeploymentStatus): void {
   const rows = storedCheckoutDeployments(directory);
   const index = rows.findIndex(row => row.deploymentId === status.deploymentId);
-  if (index < 0) rows.push(status);
-  else rows[index] = { ...status, ...(rows[index].protectedWork && !status.protectedWork?.noRestart ? { protectedWork: rows[index].protectedWork } : {}) };
+  const previous = rows[index]?.protectedWork;
+  const work = previous && validWorkItems(previous) && !status.protectedWork?.noRestart ? previous : status.protectedWork;
+  rows[index < 0 ? rows.length : index] = { ...status, ...(work && { protectedWork: workPreview(work) }) };
   writeJsonDurably(join(directory, "deployments.json"), rows, { space: 0 });
 }
 export function settleCheckoutDeployment(directory: string, intent: ApplyIntent): void {
@@ -61,7 +129,8 @@ export function settleCheckoutDeployment(directory: string, intent: ApplyIntent)
   const phase = intent.state === "done" ? "succeeded" : intent.state === "failed" ? intent.rolledBack ? "rolled-back" : "failed"
     : intent.state === "switching" ? "host-handoff" : "building";
   const terminal = ["done", "failed"].includes(intent.state);
-  const cut = (!status.protectedWork || !status.protectedWork.noRestart && intent.protectedWork?.noRestart) && intent.protectedWork;
+  const cut = (!status.protectedWork || !validWorkItems(status.protectedWork)
+    || !status.protectedWork.noRestart && intent.protectedWork?.noRestart) && intent.protectedWork;
   if (!cut && status.phase === phase && status.terminal === terminal && status.error === (intent.detail ?? null)) return;
   saveCheckoutDeployment(directory, { ...status, ...(cut ? { protectedWork: cut } : {}), phase, terminal, error: intent.detail ?? null,
     updatedAt: new Date().toISOString(), revisionNumber: status.revisionNumber + 1 });

@@ -100,7 +100,7 @@ test("a restarted scheduled sweep restores a quarantined root before expiry and 
   } finally { if (!storeClosed) store.close(); clock.mockRestore(); }
 });
 
-test.each([false, true])("all roots of an acknowledged check await expiry after clock rollback (restart=%s)", async restart => {
+test.each([false, true])("all roots of an acknowledged check await expiry after clock rollback (restart=%p)", async restart => {
   const { AttemptTempStore, sweepAttemptTemps } = await import("./attemptTempRetention");
   const { attemptTempAuthority } = await import("./attemptTempProduction");
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "retention-sibling-rollback-")); roots.push(root);
@@ -208,7 +208,7 @@ test.each(["acknowledgement", "quarantine", "removal"] as const)(
 });
 
 test.each([["root", false], ["copy", false], ["root", true], ["copy", true]] as const)(
-  "a protected %s quarantine releases retry and reopen after owner death (already restored=%s)", async (kind, restored) => {
+  "a protected %s quarantine releases retry and reopen after owner death (already restored=%p)", async (kind, restored) => {
   const { AttemptTempStore, sweepAttemptTemps } = await import("./attemptTempRetention");
   const { attemptTempAuthority } = await import("./attemptTempProduction");
   const { sweepEvidenceCopies } = await import("./attemptEvidenceCopies");
@@ -260,6 +260,9 @@ test.each(["identity", "occupied", "binding"] as const)("refused quarantine canc
   const { claimAttemptRetirement } = await import("@/lib/pipelines/store");
   const { restoreRefusedAttemptTrash } = await import("@/lib/pipelines/retirementClaim");
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "retention-cancel-fence-")); roots.push(root);
+  // Releasing with a pending journal consumes the admission. The refused
+  // claim must survive that release, so give each case its own claim store.
+  isolateState(root);
   const p = finishedLane(root, "2026-10-01T00:00:00Z"); savePipelines([p]);
   const directory = path.join(root, "llv-stage-cancel"), trash = path.join(root, ".delegatus-trash-llv-stage-cancel-replay");
   fs.mkdirSync(directory); fs.writeFileSync(path.join(directory, "payload"), "keep data");
@@ -275,10 +278,10 @@ test.each(["identity", "occupied", "binding"] as const)("refused quarantine canc
     expect(fs.existsSync(journal)).toBeTrue(); expect(fs.readFileSync(path.join(trash, "payload"), "utf8")).toBe("keep data");
     if (change === "occupied") expect(fs.readFileSync(path.join(directory, "payload"), "utf8")).toBe("replacement");
     release(); p.state = "running"; expect(() => savePipelines([p])).toThrow("retirement pending");
-  } finally { fs.unlinkSync(journal); release(); } // Only this test owns the intent; no remover was launched.
+  } finally { release(); }
 });
 
-test.each([null, "invalid-clock"])("unknown completed attempt clock preserves the real hold and automatic copy (%s)", async completedAt => {
+test.each([null, "invalid-clock"])("unknown completed attempt clock preserves the real hold and automatic copy (%p)", async completedAt => {
   const { AttemptTempStore, sweepAttemptTemps } = await import("./attemptTempRetention");
   const { attemptTempAuthority } = await import("./attemptTempProduction");
   const { sweepEvidenceCopies } = await import("./attemptEvidenceCopies");
@@ -349,9 +352,10 @@ test.each([["root", "retry"], ["root", "reopen"], ["copy", "retry"], ["copy", "r
   } finally { removal.mockRestore(); store.close(); }
 });
 
-test.each([false, true])("a retirement claim recovers after owner death (pending journal=%s)", async pending => {
+test.each([false, true])("a retirement claim recovers after owner death (pending journal=%p)", async pending => {
   const { AttemptTempStore } = await import("./attemptTempRetention");
   const now = Date.parse("2026-11-01T00:00:01Z"), root = fs.mkdtempSync(path.join(os.tmpdir(), "retention-claim-restart-")); roots.push(root);
+  isolateState(root);
   const directory = path.join(root, "llv-stage-restart"); fs.mkdirSync(directory);
   const p = finishedLane(root, "2026-10-01T00:00:00Z"); savePipelines([p]);
   const store = new AttemptTempStore(path.join(root, "owners.sqlite"));
@@ -370,15 +374,18 @@ test.each([false, true])("a retirement claim recovers after owner death (pending
       fs.writeFileSync(attemptTempJournalPath(directory), JSON.stringify({ directory, trash, uid: stat.uid,
         identity: `${stat.dev}:${stat.ino}`, disposable: true }));
     } else {
-      // A process may finish settlement but die before releasing its claim.
+      // Forgetting a ledger entry alone cannot prove removal.
       const settled = new AttemptTempStore(path.join(root, "owners.sqlite"));
       try { settled.forget(directory); } finally { settled.close(); }
     }
     owner.stdin.end(); expect(await owner.exited).toBe(0);
-    if (!pending) {
-      expect(() => savePipelines([reopened])).not.toThrow(); expect(fs.existsSync(directory)).toBeTrue(); return;
-    }
     expect(() => savePipelines([reopened])).toThrow("retirement pending");
+    if (!pending) {
+      expect(fs.existsSync(directory)).toBeTrue();
+      fs.rmSync(directory, { recursive: true });
+      expect(() => savePipelines([reopened])).not.toThrow();
+      return;
+    }
     const recovery = Bun.spawn([process.execPath, fixture, path.join(root, "owners.sqlite"), String(now), "expired"],
       { env: { ...process.env }, stdout: "pipe", stderr: "pipe" });
     const [output, error, exit] = await Promise.all([new Response(recovery.stdout).text(), new Response(recovery.stderr).text(), recovery.exited]);
@@ -415,7 +422,7 @@ test("seven-day retention settles an unread check and retires its root in one vi
   } finally { store.close(); }
 });
 
-test.each([false, true])("six-day retention keeps the check and excludes human pins from reclaimable bytes (keep=%s)", async keep => {
+test.each([false, true])("six-day retention keeps the check and excludes human pins from reclaimable bytes (keep=%p)", async keep => {
   const { AttemptTempStore, sweepAttemptTemps } = await import("./attemptTempRetention");
   const { attemptTempAuthority } = await import("./attemptTempProduction");
   const now = Date.parse("2026-11-01T00:00:00Z"), expiresAt = now + 86400000;
@@ -635,6 +642,9 @@ function isolateState(root: string): void {
   const prior = process.env.LLV_STATE_DIR;
   process.env.LLV_STATE_DIR = path.join(root, "state");
   stateRestores.push(() => { if (prior === undefined) delete process.env.LLV_STATE_DIR; else process.env.LLV_STATE_DIR = prior; });
+  // Initialize custody before the sweep. Reopening a legacy database during
+  // the mutation fence can emit a WAL attribute change on Linux.
+  new RecordedCheckStore().close();
 }
 // The shared registry handle belongs to one test's state directory: a tick that
 // reclaims over the cap opens it, and the next test must open its own.
@@ -657,7 +667,77 @@ const emptyScan = () => ({ ownNamespace: null, processes: [] });
 const workPorts = { scan: emptyScan, availableBytes: () => 412e9 };
 const workMode: NodeJS.ProcessEnv = { NODE_ENV: "test", LLV_TEMP_SWEEP: "on" };
 
-async function productionFixtureTick(at: number, args: readonly string[] = [], env?: NodeJS.ProcessEnv) {
+test("a legacy scratch custody reader sees a newly created check ledger", async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "scratch-custody-")); roots.push(root); isolateState(root);
+  savePipelines([finishedLane(root, "2035-01-15T00:00:00Z")]);
+  const { recordedRootHeld } = await import("../recordedChecks/store");
+  expect(recordedRootHeld(root)).toBeFalse();
+  await holdFinishedRoot(root);
+  expect(recordedRootHeld(root)).toBeTrue();
+});
+
+test.skipIf(process.platform !== "linux").each(["completed", "closed"] as const)(
+  "a %s lane retires unreleased scratch after grace, a missing checkout and a live holder", async terminal => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "scratch-terminal-")); roots.push(root); isolateState(root);
+    const { runAttemptTempSweep } = await import("./attemptTempProduction");
+    const start = Date.parse("2035-01-15T00:00:00Z"), close = start + 60_000, due = close + 15 * 60_000;
+    const clock = spyOn(Date, "now").mockReturnValue(start);
+    const registry = new AgentRegistry(path.join(root, "registry.json"), undefined, undefined, { sqliteMode: "off" });
+    const store = new AttemptTempStore();
+    let fd: number | undefined;
+    try {
+      const repo = path.join(root, "repo"); fs.mkdirSync(repo);
+      const lane = finishedLane(repo, new Date(close).toISOString());
+      const launchId = "fixture-launch", conversationId = "conversation_fixture" as const;
+      const attempt: PipelineStageAttempt = { n: 1, state: "running", launchId, conversationId,
+        effectiveRole: lane.stages[0]!.effectiveRole, sessionId: null, agentPath: null, paneId: null, flowId: null,
+        startedAt: new Date(start).toISOString(), completedAt: null, input: null, activatedBy: null, output: null, verdict: null, error: null };
+      lane.state = "running"; lane.closedAt = null; lane.runs = [{ stageId: "build", attempts: [attempt] }];
+      const other = { ...lane, ...pipelineIdentity("other", lane.task, repo), id: "other", checkoutVerified: true as const, runs: [{ stageId: "build", attempts: [] }] };
+      savePipelines([lane, other]);
+      expect(tempOwnerForConversation(registry, "conversation_wrong", launchId).pipelineId).toBeNull();
+      const access = await materializeOwnedStructuredHostAccess(false, { ...process.env, HOME: root }, null,
+        () => tempOwnerForConversation(registry, conversationId, launchId));
+      const directory = access.scratchDirectory!, file = path.join(directory, "payload");
+      fs.writeFileSync(file, "held");
+      for (const dir of [directory, access.env.LLV_AGENT_SANDBOX_ROOT!])
+        expect(store.owner(dir)).toMatchObject({ pipelineId: lane.id, launchId, released: 0 });
+      const tick = () => runAttemptTempSweep({ ...workPorts, references, scan: (): ProcessScan => ({
+        ownNamespace: null, processes: fd === undefined ? [] : [{ pid: process.pid, namespace: null, stamped: false,
+          paths: [fs.readlinkSync(`/proc/self/fd/${fd}`)] }],
+      }) }, workMode);
+      await tick();
+      expect(store.retentionExpiry(directory)).toBeNull();
+      expect(fs.existsSync(file)).toBeTrue();
+      attempt.state = "passed"; attempt.completedAt = new Date(close).toISOString();
+      lane.state = terminal; lane.closedAt = attempt.completedAt;
+      savePipelines([lane, other]);
+      clock.mockReturnValue(due - 1);
+      expect((await tick())?.removed).toBe(0);
+      expect(store.retentionExpiry(directory)).toBe(due);
+      clock.mockReturnValue(due);
+      const proof = await attemptScratchAuthority(store.owner(directory)!);
+      expect(proof.isCurrent()).toBeTrue();
+      fs.mkdirSync(other.worktreeDir, { recursive: true });
+      expect(proof.isCurrent()).toBeFalse();
+      fs.rmdirSync(other.worktreeDir);
+      fd = fs.openSync(file, "r");
+      expect((await tick())?.outcomes).toContainEqual(expect.objectContaining({ directory, disposition: "live", reasonCode: "reference_observer_hold" }));
+      expect(fs.existsSync(file)).toBeTrue();
+      fs.closeSync(fd); fd = undefined;
+      clock.mockReturnValue(due + 31 * 60_000);
+      expect((await tick())?.removed).toBe(1);
+      expect(store.has(directory)).toBeFalse();
+      expect(fs.existsSync(directory)).toBeFalse();
+    } finally {
+      if (fd !== undefined) fs.closeSync(fd);
+      registry.close(); store.close(); clock.mockRestore();
+    }
+  });
+
+async function productionFixtureTick(at: number, args: readonly string[] = [], env: NodeJS.ProcessEnv = process.env) {
+  // Bun's own default is the environment this process started with, which still
+  // names the state directory from before isolateState moved it.
   const child = Bun.spawn([process.execPath, path.join(import.meta.dir, "attemptTempRetention.fixture.ts"),
     "--production-report", String(at), "--fixture-container-inventory", ...args],
   { stdout: "pipe", stderr: "pipe", env });
@@ -710,7 +790,17 @@ test.each([
     input: null, activatedBy: null, output: null, verdict: null, error: null }] }];
   savePipelines([lane]);
   const directory = statePath("scratch", "llv-stage-prompt"); fs.mkdirSync(directory, { recursive: true });
-  const payload = path.join(directory, "data.png");
+  const payload = path.join(directory, "tmp", "data.png");
+  const uv = path.join(directory, "tmp", "relay-round.fixture", "uv");
+  const reviewCache = path.join(directory, "tmp", "review-cache");
+  const cachePaths = [uv, reviewCache, ...["go-build", "mod", "venv", "home/.cache/pip"].map(name => path.join(directory, "tmp", name))];
+  const evidence = statePath("evidence", lane.id, "review.log");
+  fs.mkdirSync(path.dirname(evidence), { recursive: true });
+  fs.writeFileSync(evidence, "retained");
+  for (const cache of cachePaths) {
+    fs.mkdirSync(cache, { recursive: true });
+    fs.writeFileSync(path.join(cache, "entry"), "package");
+  }
   const allocation = 1024 ** 2;
   fs.writeFileSync(payload, Buffer.alloc(allocation, 7));
   const store = new AttemptTempStore();
@@ -745,13 +835,14 @@ test.each([
     const scan = (): ProcessScan => ({ ownNamespace: null, processes: scenario === "process"
       ? [{ pid: 123, namespace: null, stamped: false, cwd: path.join(directory, "tmp"), paths: [path.join(directory, "tmp")] }] : [] });
     // For the early release, preparation skips the recent measurement.
-    clock.mockReturnValue(WORK_TICK - 2);
+    clock.mockReturnValue(completed + 1);
     const first = (await runAttemptTempSweep({
       ...workPorts, scan, ...(scenario === "process" ? {} : { references }),
     }, workMode))!;
     expect(first.errors).toBe(0);
+    expect(fs.readFileSync(evidence, "utf8")).toBe("retained");
     if (scenario === "released" || scenario === "early-release" || scenario === "intent" || scenario === "vanished") {
-      expect(first.removed).toBe(scenario === "vanished" ? 0 : 1);
+      expect(first.removed, JSON.stringify(first.outcomes)).toBe(scenario === "vanished" ? 0 : 1);
       if (scenario !== "vanished") expect(first.removedBytes).toBeGreaterThanOrEqual(allocation);
       expect(store.bytes()).toBe(0);
       expect(store.has(directory)).toBeFalse();
@@ -760,6 +851,7 @@ test.each([
     }
     expect(first.removed).toBe(0);
     expect(fs.statSync(payload).size).toBe(allocation);
+    expect(cachePaths.map(cache => fs.readFileSync(path.join(cache, "entry"), "utf8"))).toEqual(cachePaths.map(() => "package"));
     const reasons = { process: "process_reference", custody: "recorded_evidence_lifetime", linked: "linked_evidence_hold",
       keep: "keep_marker", checkout: "checkout_changed" } as const;
     if (scenario in reasons) expect(first.outcomes.find(row => row.directory === directory)?.reasonCode)
@@ -852,8 +944,10 @@ test("absent allocation entries and recurring deferrals leave a path to the tail
     expect(fs.existsSync(deep)).toBeFalse();
     expect(fs.readFileSync(path.join(live, "payload"), "utf8")).toBe("live data");
     expect([...firstPage].every(directory => fs.existsSync(directory))).toBeTrue();
-  } finally { clock.mockRestore(); store.close(); }
-}, 180_000);
+  } finally { measureBatch.mockRestore(); clock.mockRestore(); store.close(); }
+  // Allow for all 66 scheduled pages on a busy disk. maxTicks still bounds
+  // the number of sweeps needed to reach the last allocation.
+}, 900_000);
 
 test("registered live allocation is measured over cap and a pending quarantine keeps its bytes", async () => {
   const { store } = workScratchFixture(0, 0);
@@ -991,7 +1085,7 @@ test("attributing a legacy copy before its registered source retires survives th
   } finally { clock.mockRestore(); store.close(); }
 });
 
-test.each([false, true])("a verified legacy copy is bound before its source retires (discovery sealed=%s)", async sealed => {
+test.each([false, true])("a verified legacy copy is bound before its source retires (discovery sealed=%p)", async sealed => {
   const { store, directories: [original] } = workScratchFixture(1, 1);
   const clock = spyOn(Date, "now").mockReturnValue(WORK_TICK);
   try {
@@ -1050,7 +1144,7 @@ test.each(["report-linked payload", "replaced destination"] as const)("an attrib
   } finally { clock.mockRestore(); store.close(); }
 });
 
-test.each([true, false])("a source registered after the copy cursors seal is checked across helper restarts (binding matches=%s)", async matches => {
+test.each([true, false])("a source registered after the copy cursors seal is checked across helper restarts (binding matches=%p)", async matches => {
   const { store } = workScratchFixture(0, 0);
   const original = statePath("scratch", "llv-stage-late-source");
   fs.mkdirSync(original, { mode: 0o700 });
@@ -1202,7 +1296,8 @@ test.skipIf(process.platform !== "linux")("fresh helpers drain more than one exp
     live.runs = [{ stageId: "build", attempts: [attempt] }];
     const consumer = pausedScratchConsumer(checkout);
     live.repoDir = checkout;
-    live.worktreeDir = checkout;
+    Object.assign(live, pipelineIdentity(live.id, live.task, checkout));
+    fs.mkdirSync(path.join(live.worktreeDir, ".git"), { recursive: true });
     fs.symlinkSync(linked, path.join(checkout, "input"));
     savePipelines([...loadPipelines().filter(lane => lane.id !== live.id), live, consumer]);
     const held = [linked, opened, running];
@@ -1288,7 +1383,7 @@ test.each([
   try {
     const report = await runAttemptTempSweep({ scan: emptyScan, availableBytes: () => freeBytes, references },
       { ...workMode, LLV_ATTEMPT_TEMP_CAP_BYTES: capBytes });
-    expect(report).toMatchObject({ lowSpace, pressure: false, pass: null, rootPageLimit: 32, checked: 1, removed: 1 });
+    expect(report).toMatchObject({ lowSpace, pressure: false, pass: null, rootPageLimit: 32, expiryPage: { checked: 1, removed: 1 }, removed: 1 });
     expect(fs.existsSync(expired!)).toBeFalse();
     expect(fs.readFileSync(path.join(young!, "payload"), "utf8")).toBe("fixture");
     expect(store.activePressurePass()).toBeNull();
@@ -1514,7 +1609,7 @@ function quarantineWorkRoot(store: AttemptTempStore, directory: string) {
   return trash;
 }
 
-test("scheduled mutation fence backoff allows prompt resumption of journaled trash above the cap", async () => {
+test("journaled trash above the cap resumes when the mutation fence backoff expires", async () => {
   const { store, directories: [directory] } = workScratchFixture(1, 1);
   const env = { ...process.env, LLV_ATTEMPT_TEMP_CAP_BYTES: "1" };
   try {
@@ -1523,7 +1618,9 @@ test("scheduled mutation fence backoff allows prompt resumption of journaled tra
     const starting = await productionFixtureTick(WORK_TICK + 60_000, ["--fixture-mutation-fence=observe"], env);
     expect(starting).toMatchObject({ pressure: false, removed: 0, fixtureMutationFences: 0,
       outcomes: [expect.objectContaining({ reasonCode: "recovery_binding_scan" })] });
-    const resumed = await productionFixtureTick(WORK_TICK + 120_000, ["--fixture-mutation-fence=observe"], env);
+    const early = await productionFixtureTick(WORK_TICK + 120_000, ["--fixture-mutation-fence=observe"], env);
+    expect(early).toMatchObject({ removed: 0, fixtureMutationFences: 0 });
+    const resumed = await productionFixtureTick(WORK_TICK + 15 * 60_000, ["--fixture-mutation-fence=observe"], env);
     expect(resumed).toMatchObject({ pressure: false, checked: 1, removed: 1, errors: 0 });
     expect(resumed.fixtureMutationFences).toBeGreaterThan(0);
     expect(fs.existsSync(trash)).toBeFalse();
@@ -1575,7 +1672,7 @@ test.skipIf(process.platform !== "linux").each(["missing scan", "unreadable proc
   } finally { fence.mockRestore(); clock.mockRestore(); store.close(); }
 });
 
-test.each([false, true])("a process first seen by the quarantine scan reports its live reference (journal replay=%s)", async replay => {
+test.each([false, true])("a process first seen by the quarantine scan reports its live reference (journal replay=%p)", async replay => {
   const { store, directories: [directory] } = workScratchFixture(1, 1);
   let now = WORK_TICK;
   const clock = spyOn(Date, "now").mockImplementation(() => now);
@@ -1585,7 +1682,7 @@ test.each([false, true])("a process first seen by the quarantine scan reports it
       store.defer(directory!, now + 15 * 60_000);
       const starting = await runAttemptTempSweep({ ...workPorts, references }, workMode);
       expect(starting).toMatchObject({ removed: 0, outcomes: [expect.objectContaining({ reasonCode: "recovery_binding_scan" })] });
-      now += 60_000;
+      now += 15 * 60_000;
     }
     let quarantineReads = 0, quarantine: string | undefined, injected = false;
     const report = await runAttemptTempSweep({ ...workPorts,
@@ -1603,7 +1700,10 @@ test.each([false, true])("a process first seen by the quarantine scan reports it
     }, workMode);
     expect(injected).toBeTrue();
     expect(quarantineReads).toBe(replay ? 4 : 2);
-    expect(fs.readFileSync(path.join(trash ?? directory!, "payload"), "utf8")).toBe("fixture");
+    // A refused replay cancels its journaled rename, so a late holder finds
+    // the root and its data back at the original path.
+    if (trash) expect(fs.existsSync(trash)).toBeFalse();
+    expect(fs.readFileSync(path.join(directory!, "payload"), "utf8")).toBe("fixture");
     expect(report).toMatchObject({ removed: 0, errors: 0, liveHeld: 1, outcomes: [expect.objectContaining({
       directory, disposition: "live", reasonCode: "process_reference",
     })] });
@@ -1857,7 +1957,7 @@ test.skipIf(process.platform !== "linux")("unregistered retirement refreshes che
   const { runUnregisteredScratchPass } = await import("./unregisteredScratch");
   const { removeTreeWithinAttemptBudget } = await import("./attemptTempRemoval");
   const scratch = statePath("scratch"); fs.mkdirSync(scratch, { recursive: true });
-  const first = path.join(scratch, "llv-stage-boundary-a1"), second = path.join(scratch, "llv-stage-boundary-b2");
+  const first = path.join(scratch, "llv-stage-bndra1"), second = path.join(scratch, "llv-stage-bndrb2");
   const checkout = path.join(root, "consumer"); fs.mkdirSync(path.join(checkout, ".git"), { recursive: true });
   for (const directory of [first, second]) { fs.mkdirSync(directory); fs.writeFileSync(path.join(directory, "payload"), "fixture"); }
   const old = new Date(Date.now() - 48 * 60 * 60_000);
@@ -1869,7 +1969,7 @@ test.skipIf(process.platform !== "linux")("unregistered retirement refreshes che
     const report = await runUnregisteredScratchPass(store, {
       mode: "on", now: () => Date.now(), availableBytes: () => 100e9,
       scan: () => ({ ownNamespace: null, processes: [{ pid: process.pid, namespace: null, stamped: false, cwd: checkout, paths: [checkout] }] }),
-      references: async () => true,
+      references: async () => true, containers: async () => true,
       remove: async (target, ...args) => {
         const result = await removeTreeWithinAttemptBudget(target, ...args);
         if (target === first && !injected) { fs.symlinkSync(second, link, "dir"); injected = true; }
@@ -1890,7 +1990,7 @@ test.skipIf(process.platform !== "linux")("unregistered quarantine replay rechec
   const { runUnregisteredScratchPass } = await import("./unregisteredScratch");
   const { removeTreeWithinAttemptBudget } = await import("./attemptTempRemoval");
   const scratch = statePath("scratch"); fs.mkdirSync(scratch, { recursive: true });
-  const directory = path.join(scratch, "llv-stage-quarantine-a1"), checkout = path.join(root, "consumer");
+  const directory = path.join(scratch, "llv-stage-quara1"), checkout = path.join(root, "consumer");
   fs.mkdirSync(directory); fs.writeFileSync(path.join(directory, "payload"), "fixture");
   fs.mkdirSync(path.join(checkout, ".git"), { recursive: true });
   const old = new Date(Date.now() - 48 * 60 * 60_000);
@@ -1903,7 +2003,7 @@ test.skipIf(process.platform !== "linux")("unregistered quarantine replay rechec
   const ports = (remove?: typeof removeTreeWithinAttemptBudget) => ({ mode: "on" as const, now: () => now,
     availableBytes: () => 100e9,
     scan: () => ({ ownNamespace: null, processes: [{ pid: process.pid, namespace: null, stamped: false, cwd: checkout, paths: [checkout] }] }),
-    references: async () => true, ...(remove ? { remove } : {}) });
+    references: async () => true, containers: async () => true, ...(remove ? { remove } : {}) });
   try {
     const refused = async (target: string, mutationStarted: () => void, runner?: Parameters<typeof removeTreeWithinAttemptBudget>[2],
       expected?: string, account?: Parameters<typeof removeTreeWithinAttemptBudget>[4]) => {
@@ -1979,7 +2079,7 @@ test("a paused lane's repository checkout keeps a released producer payload with
 
 test("a planned checkout on an unrelated draft does not delay an expired scratch root", async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "llv-draft-checkout-retirement-")); roots.push(root); isolateState(root);
-  const now = Date.parse("2035-01-15T00:02:00.000Z"), clock = spyOn(Date, "now").mockReturnValue(now);
+  const now = Date.parse("2035-01-15T00:16:00.000Z"), clock = spyOn(Date, "now").mockReturnValue(now);
   const producer = finishedLane(root, "2035-01-15T00:00:30.000Z");
   const attempt = { n: 1, state: "passed" as const, launchId: "draft-retirement-attempt", effectiveRole: producer.stages[0]!.effectiveRole,
     conversationId: "fixture", sessionId: null, agentPath: null, paneId: null, flowId: null,
@@ -2438,6 +2538,7 @@ test.each(["due", "upcoming"] as const)("the persisted %s forecast clears after 
 
 test("quiet minute ticks refresh CPU metrics without repeating journal lines", async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "llv-idle-tick-")); roots.push(root);
+  isolateState(root);
   const { runAttemptTempSweep } = await import("./attemptTempProduction");
   const { AttemptTempStore } = await import("./attemptTempRetention");
   const report = statePath("attempt-temp-report.json");
@@ -2514,7 +2615,7 @@ test.each(["passed", "failed", "needs_decision", "skipped", "committing"] as con
 });
 
 
-test.each([false, true])("production access gives managed scratch and durable evidence (restricted=%s)", async restricted => {
+test.each([false, true])("production access gives managed scratch and durable evidence (restricted=%p)", async restricted => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "production-managed-scratch-")); roots.push(root); isolateState(root);
   const { emptyLaunchProfile } = await import("@/lib/accounts/migration/contracts");
   const { structuredHostAccessPolicy } = await import("./structuredSpawn");

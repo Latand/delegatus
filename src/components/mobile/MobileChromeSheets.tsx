@@ -1,15 +1,16 @@
 "use client";
 
 import { ChevronRight, Copy, Ellipsis, FileText, Square } from "lucide-react";
-import { useState } from "react";
+import { useEffect, useState } from "react";
 
 import { useLocale } from "@/lib/i18n";
 import { cleanTitle } from "@/lib/title";
 import type { FileEntry } from "@/lib/types";
+import { taskBoardStatus } from "@/lib/tasks/boardStatus";
 import type { BoardTask } from "@/lib/tasks/types";
 
 import { copyText } from "../feed/CopyButton";
-import { LogFeed } from "../LogFeed";
+import { LogFeed } from "../onDemand/conversation";
 import { TASK_TONES, taskTitle } from "../tasks/taskModel";
 import type { TaskRelation } from "../tasks/taskRelations";
 import { useProcessKill } from "../TaskHeader";
@@ -44,7 +45,7 @@ export function MobilePinnedSheet({ relations, onOpenTask, onClose }: {
           <div key={task.id} data-mobile2-pinned-item={task.id} className="flex flex-col">
             {index > 0 ? <MobileSheetDivider /> : null}
             <div className="flex items-start gap-2 px-4 pb-1 pt-2">
-              <span aria-hidden className="mt-[7px] h-2 w-2 shrink-0 rounded-full" style={{ backgroundColor: TASK_TONES[task.status].color }} />
+              <span aria-hidden className="mt-[7px] h-2 w-2 shrink-0 rounded-full" style={{ backgroundColor: TASK_TONES[taskBoardStatus(task)].color }} />
               <p className="min-w-0 flex-1 whitespace-pre-wrap break-words text-body leading-[1.45] text-primary">{task.text}</p>
             </div>
             <MobileSheetRow
@@ -57,6 +58,34 @@ export function MobilePinnedSheet({ relations, onOpenTask, onClose }: {
             />
           </div>
         ))}
+      </div>
+    </MobileSheet>
+  );
+}
+
+/** The conversation's first message in full, wherever the feed stands and however much of it is loaded. */
+export function MobileFirstRequestSheet({ file, onClose }: { file: FileEntry; onClose: () => void }) {
+  const { t } = useLocale();
+  const { path, engine, fmt } = file;
+  const [read, setRead] = useState<{ state: "loading" | "failed" } | { state: "ready"; text: string | null }>({ state: "loading" });
+  useEffect(() => {
+    const abort = new AbortController();
+    import("../conversation/firstRequest")
+      .then(({ readFirstRequest }) => abort.signal.aborted ? null : readFirstRequest({ path, engine, fmt }, abort.signal))
+      .then(
+        (text) => { if (!abort.signal.aborted) setRead({ state: "ready", text }); },
+        () => { if (!abort.signal.aborted) setRead({ state: "failed" }); },
+      );
+    return () => abort.abort();
+  }, [path, engine, fmt]);
+  return (
+    <MobileSheet name="first-request" title={t("mobile2.chat.firstRequest")} onClose={onClose}>
+      <div data-mobile2-first-request={read.state} aria-busy={read.state === "loading"} className="px-4 pb-4 pt-1">
+        {read.state === "ready" && read.text !== null
+          ? <p dir="auto" className="select-text whitespace-pre-wrap break-words text-body leading-[1.45] text-primary">{read.text}</p>
+          : <p role="status" className={`text-body leading-[1.45] ${read.state === "failed" ? "text-danger" : "text-muted"}`}>
+            {t(read.state === "loading" ? "common.loading" : read.state === "failed" ? "mobile2.chat.firstRequestFailed" : "mobile2.chat.firstRequestEmpty")}
+          </p>}
       </div>
     </MobileSheet>
   );

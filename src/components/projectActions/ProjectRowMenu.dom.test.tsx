@@ -58,7 +58,8 @@ globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
   return { ok: answer.status < 400, status: answer.status, json: async () => answer.body } as Response;
 }) as unknown as typeof fetch;
 
-const { ProjectRail } = await import("../ProjectRail");
+const { Sidebar } = await import("../navigation/Sidebar");
+const { readFleet } = await import("../navigation/fleet");
 const { writeProjectPresentation } = await import("./presentationClient");
 const { projectRights } = await import("./rights");
 
@@ -100,13 +101,19 @@ const actions = {
   unarchive: (project: string) => writeProjectPresentation(project, { archived: false }),
 };
 
-async function render(extra: Partial<React.ComponentProps<typeof ProjectRail>> = {}, existing?: HTMLElement): Promise<HTMLElement> {
+async function render(extra: Partial<React.ComponentProps<typeof Sidebar>> = {}, existing?: HTMLElement): Promise<HTMLElement> {
   const host = existing ?? dom.document.createElement("div");
   if (!existing) document.body.appendChild(host as unknown as Node);
   await act(async () => {
     if (!existing) root = createRoot(host as unknown as Element);
     root!.render(
-      <ProjectRail
+      <Sidebar
+        fleet={readFleet(files, 2_000, [])}
+        legatusSelected={false}
+        onOpenLegatus={() => {}}
+        newAgentOpen={false}
+        onNewAgent={() => {}}
+        onHide={() => {}}
         files={files}
         projectCatalog={catalog}
         pipelines={[]}
@@ -135,7 +142,7 @@ const key = async (target: unknown, name: string, shiftKey = false) => {
   await act(async () => { ((target ?? document.body) as Element).dispatchEvent(new dom.KeyboardEvent("keydown", { key: name, shiftKey, bubbles: true, cancelable: true }) as unknown as Event); });
   await settle();
 };
-/* Type through React's own onChange, as ProjectRail.firstRun.dom.test.tsx does: in happy-dom an input
+/* Type through React's own onChange, as the create form's test does: in happy-dom an input
    event dispatched in a portal on document.body reaches the body, yet React never records the change. */
 const type = async (input: HTMLInputElement, value: string) => {
   const propsKey = Object.keys(input).find((name) => name.startsWith("__reactProps$"))!;
@@ -175,14 +182,14 @@ describe("at rest and opening", () => {
     expect((menu() as HTMLElement).style.top).toBe("320px");
     expect(document.activeElement).toBe(focused);
   });
-  test("no row shows a control at rest; the ⋯ takes the age's place only on hover, and opens the menu", async () => {
+  test("no row shows a control at rest; the ⋯ takes the number's place only on hover, and opens the menu", async () => {
     const host = await render();
     expect(host.querySelector("[data-rail-move], [data-rail-crown]")).toBeNull();
     const trigger = host.querySelector("[data-rail-row-menu='atlas']")!;
     expect(trigger.className).toContain("opacity-0");
     expect(trigger.className).toContain("group-hover:opacity-100");
     expect(trigger.getAttribute("aria-label")).toBe(t("rail.row.actions", { name: "Atlas" }));
-    expect(host.querySelector("[data-rail-row='atlas'] [data-rail-slot='age']")!.className).toContain("group-hover:opacity-0");
+    expect(host.querySelector("[data-rail-row='busy-lab'] [data-rail-live]")!.className).toContain("group-hover:opacity-0");
     await click(trigger);
     expect(menu()?.getAttribute("data-row-menu")).toBe("atlas");
     expect(trigger.getAttribute("aria-expanded")).toBe("true");
@@ -236,8 +243,8 @@ describe("at rest and opening", () => {
     /* A live pane elsewhere on the page scrolls by itself: the menu stays. */
     await scroll(pane);
     expect(menu()?.getAttribute("data-row-menu")).toBe("atlas");
-    /* The rail's list scrolls under it: the menu would stand beside nothing, so it closes. */
-    await scroll(host.querySelector("nav"));
+    /* The sidebar's list scrolls under it: the menu would stand beside nothing, so it closes. */
+    await scroll(host.querySelector("[data-flip-key='atlas']")!.parentElement!.parentElement);
     expect(menu()).toBeNull();
   });
 
@@ -352,7 +359,7 @@ describe("crown, archive, delete", () => {
       if (exit === "cancel") await click(menu()!.querySelector("[data-row-menu-cancel]"));
       else await key(document.activeElement, "Escape");
       expect(menu()?.getAttribute("data-row-menu-view")).toBe("rest");
-      await act(async () => { release({ status: 200, body: { items: [file("atlas")], nextCursor: null } }); });
+      await act(async () => { release({ status: 200, body: { revision: "seen", items: [file("atlas")], nextCursor: null } }); });
       await settle();
       expect(menu()?.getAttribute("data-row-menu-view")).toBe("rest");
       expect(requests.some(request => request.method === "POST")).toBe(false);
@@ -415,7 +422,8 @@ describe("crown, archive, delete", () => {
     root = null;
     dom.document.body.replaceChildren();
     const shelf = await render({ archivedProjects: new Set(["atlas"]), selected: "busy-lab" });
-    await click(shelf.querySelector("[data-rail-archive]"));
+    await click(shelf.querySelector("[data-rail-filter]"));
+    await click(document.querySelector("[data-drop-choice='archive']"));
     await click(shelf.querySelector("[data-rail-archived] [data-rail-row-menu='atlas']"));
     expect(items().map(([id]) => id)).toEqual(["rename", "share", "links", "unarchive", "delete"]);
     await click(menu()!.querySelector("[data-row-menu-item='unarchive']"));
@@ -440,7 +448,7 @@ describe("crown, archive, delete", () => {
   test("Delete counts the conversations, asks, then deletes those paths and leaves the selected project", async () => {
     const conversations = [file("atlas", { path: "/sessions/atlas-1.jsonl" }), file("atlas", { path: "/sessions/atlas-2.jsonl" })];
     answerFor = (url, method) => {
-      if (url.startsWith("/api/conversations")) return { status: 200, body: { items: conversations, nextCursor: null } };
+      if (url.startsWith("/api/conversations")) return { status: 200, body: { revision: "seen", items: conversations, nextCursor: null } };
       if (method === "POST") return { status: 200, body: { ok: true, deleted: 2 } };
       return { status: 404, body: {} };
     };
@@ -451,14 +459,14 @@ describe("crown, archive, delete", () => {
     expect(menu()!.textContent).toContain(t("rail.row.deleteBody", { count: 2 }));
     expect(requests.some((request) => request.method === "POST")).toBe(false);
     await click(menu()!.querySelector("[data-row-menu-confirm='delete']"));
-    expect(requests.at(-1)).toEqual({ url: "/api/log/project-delete", method: "POST", body: { project: "atlas", paths: ["/sessions/atlas-1.jsonl", "/sessions/atlas-2.jsonl"] } });
+    expect(requests.at(-1)).toEqual({ url: "/api/log/project-delete", method: "POST", body: { project: "atlas", revision: "seen", paths: ["/sessions/atlas-1.jsonl", "/sessions/atlas-2.jsonl"] } });
     expect(menu()).toBeNull();
     expect(selected).toEqual(["__overview__"]);
   });
 
-  test("a refused delete stays on its page with how many were left", async () => {
+  test("a refused delete stays on its page with the refusal", async () => {
     answerFor = (url, method) => {
-      if (url.startsWith("/api/conversations")) return { status: 200, body: { items: [file("atlas")], nextCursor: null } };
+      if (url.startsWith("/api/conversations")) return { status: 200, body: { revision: "seen", items: [file("atlas")], nextCursor: null } };
       if (method === "POST") return { status: 403, body: { error: "path not allowed" } };
       return { status: 404, body: {} };
     };
@@ -466,7 +474,7 @@ describe("crown, archive, delete", () => {
     await click(host.querySelector("[data-rail-row-menu='atlas']"));
     await click(menu()!.querySelector("[data-row-menu-item='delete']"));
     await click(menu()!.querySelector("[data-row-menu-confirm='delete']"));
-    expect(menu()!.querySelector("[data-row-menu-error]")?.textContent).toBe(t("trash.notDeleted", { failed: 1, total: 1 }));
+    expect(menu()!.querySelector("[data-row-menu-error]")?.textContent).toBe(t("trash.projectDeleteFailed"));
     expect(selected).toEqual([]);
   });
 });
@@ -584,4 +592,37 @@ describe("this project and the other machines", () => {
       dom.document.body.replaceChildren();
     }
   });
+});
+
+test("a created project without conversations can leave the list", async () => {
+  answerFor = (_, method) => ({ status: 200, body: method === "POST" ? { ok: true, deleted: 0 } : { revision: "seen", items: [], nextCursor: null } });
+  const host = await render({ files: [], projectCatalog: [{ ...catalog[0]!, conversations: 0 }] });
+  await click(host.querySelector("[data-rail-row-menu='atlas']"));
+  await click(menu()!.querySelector("[data-row-menu-item='delete']"));
+  expect(menu()!.textContent).not.toContain(t("trash.projectLoadFailed"));
+  const confirm = menu()!.querySelector<HTMLButtonElement>("[data-row-menu-confirm='delete']")!;
+  expect(confirm.disabled).toBe(false);
+  await click(confirm);
+  expect(requests.at(-1)?.body).toEqual({ project: "atlas", revision: "seen", paths: [] });
+  expect(selected).toEqual(["__overview__"]);
+});
+
+test("a refused empty deletion keeps the selected row and explains the designated seat", async () => {
+  answerFor = (_, method) => method === "POST" ? { status: 409, body: { code: "PROJECT_SEAT" } } : { status: 200, body: { revision: "seen", items: [] } };
+  const host = await render({ files: [], projectCatalog: [{ ...catalog[0]!, conversations: 0 }] });
+  await click(host.querySelector("[data-rail-row-menu='atlas']"));
+  await click(menu()!.querySelector("[data-row-menu-item='delete']"));
+  await click(menu()!.querySelector("[data-row-menu-confirm='delete']"));
+  expect(menu()!.textContent).toContain(t("trash.projectSeat"));
+  expect(selected).toEqual([]);
+});
+
+for (const native of [true, false]) test(`a retained project explains why it stays (native=${native})`, async () => {
+  answerFor = () => ({ status: 200, body: { revision: "seen", items: native ? [file("atlas", { root: "opencode-sessions" })] : [] } });
+  const host = await render({ files: [], projectCatalog: [{ ...catalog[0]!, conversations: native ? 1 : 0, ...(!native ? { hasTasks: true as const } : {}) }] });
+  await click(host.querySelector("[data-rail-row-menu='atlas']"));
+  await click(menu()!.querySelector("[data-row-menu-item='delete']"));
+  expect(menu()!.textContent).toContain(t(native ? "trash.keepSessions" : "trash.keepWork"));
+  expect(menu()!.textContent).not.toContain(t("rail.row.deleteTitle", { name: "Atlas" }));
+  expect(menu()!.querySelector("[data-row-menu-confirm='delete']:disabled")).toBeTruthy();
 });

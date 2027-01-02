@@ -1,10 +1,12 @@
 "use client";
 
 import { CornerUpLeft } from "lucide-react";
+import { createPortal } from "react-dom";
 
 import type { TFunction } from "@/lib/i18n";
 import { MIN_WIDTH, RAIL_WIDTH, RESERVED_BESIDE_DOCK } from "../orchestrator/OrchestratorDock";
 import { useLeftShellInset } from "../shellLayout";
+import { useReturnSlot } from "./returnSlot";
 import { Z } from "@/components/layers";
 
 /** Back stays available after the passive arrival explanation expires. */
@@ -60,6 +62,18 @@ export function LaneWithdrawnNote({ text }: { text: string }) {
 export function FocusReturnChip({ onReturn, precise, t, arrival }: FocusReturnChipProps) {
   const label = precise ? t("attention.return") : t("attention.returnLine");
   const left = useClusterLeft();
+  const slot = useReturnSlot();
+  if (slot) return createPortal(
+    <div data-testid="focus-return-chip">
+      {arrival ? <p data-testid="attention-arrival" role="status" className="aw-arrival">{arrival}</p> : null}
+      <button type="button" data-testid="attention-return" onClick={onReturn}
+        className="or-close-all aw-back">
+        <CornerUpLeft aria-hidden />
+        {label}
+      </button>
+    </div>,
+    slot,
+  );
   return (
     // AttentionHost mounts at the Viewer root, outside the board's flex column.
     <div

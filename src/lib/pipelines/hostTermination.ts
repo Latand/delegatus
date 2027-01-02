@@ -1,10 +1,12 @@
 import fs from "node:fs";
 import crypto from "node:crypto";
 import { agentRegistry, type AgentRegistryEntry } from "@/lib/agent/registry";
+import { sessionKeyId } from "@/lib/agent/sessionKey";
 import { procBackend } from "@/lib/proc";
 import { processIdentityStatus, systemBootEpoch, type ProcessIdentity } from "@/lib/processIdentity";
 import { differentKernelBoot } from "@/lib/runtime/agentScope";
 import { agentScopeCommand, recordedAgentScope } from "@/lib/runtime/agentScope";
+import { releasedAgentScopesOf } from "@/lib/runtime/agentScopeLeftovers";
 import type { PipelineStageHostRef } from "./types";
 import type { HostTerminationProgress } from "./hostTerminationProof";
 import type { IdleStopBinding } from "./stageControlCustody";
@@ -151,6 +153,14 @@ export async function probePipelineStageHostTermination(target: PipelineStageHos
       }
       if (entry.structuredTerminationSurvivors?.length) registryIdentitySources.push(entry.structuredTerminationSurvivors);
     }
+    // A released scope left its row for a durable record, written first, so it
+    // is read after the rows. It still holds what the exited engine started.
+    const rowKeys = new Set(entries.map(entry => sessionKeyId(entry.key)));
+    if (launchKey) rowKeys.add(sessionKeyId(launchKey.sessionKey));
+    for (const scope of await releasedAgentScopesOf(registry.filename, rowKeys)) {
+      scopes.set(`${scope.unit}\u0000${scope.bootEpoch ?? ""}`, scope);
+    }
+    if (!inputCurrent() || !sourceCurrent()) return unknown;
     // A root PID can disappear while a detached child remains in its recorded
     // systemd scope. The scope is the ownership boundary, including legacy
     // memory.unit records. Only not-found (or a proven earlier kernel boot)
@@ -213,7 +223,7 @@ export async function probePipelineStageHostTermination(target: PipelineStageHos
         sequence, targetPathMatched, identitySeen }, checked, sourceRevision };
     }
     if (!identitySeen || current && target.agentPath && !targetPathMatched && !registry.livenessConversationPathMatches(current.id, target.agentPath)) return unknown;
-    return { terminated: true, progress: { source, next, generationNext: generationOffset, sequence }, checked, sourceRevision };
+    return { terminated: true, progress: { source, next, generationNext: generationOffset, sequence, targetPathMatched, identitySeen }, checked, sourceRevision };
   } catch { return unknown; }
 }
 

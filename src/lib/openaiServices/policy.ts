@@ -58,7 +58,7 @@ function baseline(feature: ServiceFeature, voiceBaseline?: CompanionBackend): { 
   return { provider: "openrouter", lockedBy: null };
 }
 function serviceOptions(feature: ServiceFeature): { id: string; available: boolean }[] {
-  if (feature === "read") return ttsBackendInfo(Date.now(), true).options;
+  if (feature === "read") return ttsBackendInfo(true).options;
   if (feature === "dictation") return transcribeBackendInfo(true).options;
   if (feature === "voice") return [{ id: "codex", available: codexVoiceAvailable() }, { id: "api", available: !!readKey("openai").value }];
   return ["openrouter", "openai"].map(id => ({ id, available: !!readKey(id as ApiKeyId).value }));
@@ -82,7 +82,7 @@ export function resolveService<F extends ServiceFeature>(feature: F, options: { 
   const held = opted && !openai.value;
   const effective = opted && openai.value ? openaiProvider(feature) : native.provider;
   const keyId = effective === "api" ? "openai" : effective;
-  const apiKey = keyId === "openai" ? openai.value : ["openrouter", "elevenlabs", "soniox", "fishaudio"].includes(keyId) ? readKey(keyId as ApiKeyId).value : null;
+  const apiKey = keyId === "openai" ? openai.value : ["openrouter", "elevenlabs", "soniox"].includes(keyId) ? readKey(keyId as ApiKeyId).value : null;
   return { feature, requested, effective, held, lockedBy: native.lockedBy,
     available: effective === "local" ? localWhisperReady() : effective === "chatgpt" ? readCodexAuth() !== null : effective === "codex" ? codexVoiceAvailable() : !!apiKey,
     apiKey } as ServiceResolution<Providers[F]>;

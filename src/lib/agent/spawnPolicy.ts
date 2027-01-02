@@ -1,3 +1,4 @@
+import { repositoryRootForPath } from "@/lib/projects/identity";
 import { engineMemoryOff } from "@/lib/memory/source";
 import fs from "node:fs";
 import os from "node:os";
@@ -16,6 +17,7 @@ import { viewerMcpStateContext } from "../../../bin/mcp-state-paths.mjs";
 import type { AgentEngine } from "./cli";
 import { grantedMcpServers } from "./mcpAllowlist";
 import { operatorTelegramClaudeEntry } from "@/lib/runtime/telegramConnectorEnv";
+import { installReadOnlyGitHook } from "./readOnlyGitHook";
 import { installProcessCleanupHook, PROCESS_CLEANUP_HOOK_PREFIX } from "./processCleanupPolicy";
 
 type JsonObject = Record<string, unknown>;
@@ -43,6 +45,16 @@ const MCP_APPROVAL_SETTINGS = [
   "enabledMcpjsonServers",
   "disabledMcpjsonServers",
 ] as const;
+
+/** Claude Code asks an MCP server for protocol 2026-07-28 before `initialize`,
+    under its own 5 s deadline. The Viewer's server speaks up to 2025-11-25, so
+    the question can only cost a launch time: when it times out and the
+    `initialize` after it fails too, the CLI reports the question's timeout,
+    drops the real failure, and `assertViewerMcpTools` ends the launch with it.
+    `legacy` asks nothing: `initialize` has the whole `MCP_TIMEOUT` and a
+    refusal keeps the server's own text. The CLI retries a transient refusal,
+    and the stream host waits for those retries (`viewerMcpRetryMs`). */
+const CLAUDE_MCP_NEGOTIATION_ENV = "MCP_PROTOCOL_NEGOTIATION";
 
 /** Every native multi-agent entry point in the installed Claude CLI (#381 audit,
     CLI 2.1.214): subagent spawns (Task, Agent), Workflow orchestration scripts,
@@ -439,6 +451,69 @@ function withoutManagedHandlers(value: unknown): unknown[] {
   });
 }
 
+// A single slash in a file rule belongs to its settings source. Claude
+// interprets // as the filesystem root. Directory grants are ordinary paths.
+function anchorClaudeRule(rule: string, directory: string): string {
+  return rule.replace(/^(Read|Edit|Write|MultiEdit|NotebookEdit|Glob|Grep|LS)\(\/(?!\/)/, (_, tool) => {
+    const base = directory.split(path.sep).join("/").replace(/^\/|\/$/g, "");
+    return tool + "(//" + (base ? base + "/" : "");
+  });
+}
+
+/** Only read permissions and tool guards from disabled project sources.
+ * Keep account defaults, except settings that select additional prompt sources. */
+function cleanClaudeSettings(account: JsonObject, accountPath: string, cwd: string, repository: boolean): JsonObject {
+  const canonical = fs.realpathSync(cwd);
+  const root = repositoryRootForPath(canonical) ?? canonical;
+  const settings = { ...account };
+  for (const key of ["agent", "outputStyle", "enabledPlugins", "extraKnownMarketplaces", "autoMemoryDirectory", "userInstructions"]) delete settings[key];
+  const excludes = new Set(stringArray(account.claudeMdExcludes));
+  if (repository) {
+    for (let parent = path.dirname(root); parent !== root; parent = path.dirname(parent)) {
+      for (const name of ["CLAUDE.md", ".claude/CLAUDE.md", ".claude/rules/**"]) {
+        excludes.add(path.join(parent, name).split(path.sep).join("/"));
+      }
+      if (parent === path.dirname(parent)) break;
+    }
+  }
+  const sources = [{ source: account, directory: path.dirname(accountPath) }];
+  // Claude's project source follows the launch directory, even at HOME
+  // or inside a repository. The local source is disabled in both modes.
+  for (const directory of new Set([root, canonical])) {
+    for (const name of ["settings.json", "settings.local.json"]) {
+      if (repository && directory === canonical && name === "settings.json") continue;
+      const file = path.join(directory, ".claude", name);
+      if (file !== accountPath) sources.push({ source: readSettings(file), directory });
+    }
+  }
+  const permissions: JsonObject = {};
+  const guards: Record<string, unknown[]> = {};
+  for (const { source, directory } of sources) {
+    const rules = record(source.permissions);
+    if (source.permissions !== undefined && !rules) throw Error("Invalid Claude permissions");
+    for (const [key, value] of Object.entries(rules ?? {})) {
+      if (["allow", "deny", "ask", "additionalDirectories"].includes(key)) {
+        if (!Array.isArray(value) || value.some(entry => typeof entry !== "string")) throw Error("Invalid Claude permission list");
+        const entries = key === "additionalDirectories" ? value : value.map(rule => anchorClaudeRule(rule, directory));
+        permissions[key] = [...new Set([...stringArray(permissions[key]), ...entries])];
+      } else permissions[key] = value;
+    }
+    const hooks = record(source.hooks);
+    if (source.hooks !== undefined && !hooks) throw Error("Invalid Claude hooks");
+    for (const event of ["PreToolUse", "PermissionRequest"]) {
+      const entries = hooks?.[event];
+      if (entries === undefined) continue;
+      if (!Array.isArray(entries)) throw Error("Invalid Claude tool guards");
+      (guards[event] ??= []).push(...entries);
+    }
+  }
+  return { ...settings, permissions, hooks: guards, claudeMdExcludes: [...excludes] };
+}
+
+export function claudeSettingSourceArgs(cleanRepository: boolean | undefined, provider?: boolean): string[] {
+  return cleanRepository !== undefined || provider ? ["--setting-sources", cleanRepository ? "project" : ""] : [];
+}
+
 /** Reconciles the Viewer-owned Claude hook while preserving every user key and handler. */
 export function applyClaudeSpawnPolicy(
   home: string,
@@ -447,6 +522,8 @@ export function applyClaudeSpawnPolicy(
     /** A clean launch (src/lib/memory/eligibility.ts): no shared-memory hook,
         and Claude's own auto memory off in the settings and their env. */
     cleanMemory?: boolean;
+    /** Presence selects clean sources. False excludes the repository too. */
+    cleanRepository?: boolean;
     baseSettingsPath?: string | null;
     providerAccount?: boolean;
     /** Installation publication settings from the launch's original env. */
@@ -459,6 +536,11 @@ export function applyClaudeSpawnPolicy(
     /** How this launch reaches the Viewer tools; see
         {@link viewerMcpTransportForLaunch}. Absent means stdio. */
     viewerTransport?: ViewerMcpTransport;
+    /** A read-only role reads no settings file. It keeps how the account signs
+        in, and nothing that could allow a tool call: no permission rules, no
+        inherited hook that answers for one. Git reads in other checkouts are
+        allowed by a hook of its own, except where the role may write. */
+    readOnlyRole?: { writable: readonly string[] };
   } = {},
 ): ClaudeSpawnPolicyResult {
   const publicationIdentity = agentPublicationIdentityEnv(options.publicationEnv ?? process.env);
@@ -466,10 +548,14 @@ export function applyClaudeSpawnPolicy(
   const profileId = options.profileId ?? crypto.randomUUID();
   const result = claudeSpawnPolicyPaths(home, profileId);
   const sourceExists = fs.existsSync(sourceSettingsPath);
-  const sourceSettings = sourceExists
-    ? readSettings(sourceSettingsPath)
-    : options.baseSettingsPath ? readSettings(options.baseSettingsPath) : {};
-  const settings = sourceExists ? {} : { ...sourceSettings };
+  const accountPath = sourceExists ? sourceSettingsPath : options.baseSettingsPath ?? sourceSettingsPath;
+  const accountSettings = readSettings(accountPath);
+  const clean = options.cleanRepository !== undefined;
+  if (clean && !options.cwd) throw Error("A clean Claude launch requires a working directory");
+  const sourceSettings = clean ? cleanClaudeSettings(accountSettings, path.resolve(accountPath), options.cwd!, options.cleanRepository!) : accountSettings;
+  const settings: JsonObject = options.readOnlyRole
+    ? Object.fromEntries(["env", "apiKeyHelper"].flatMap(key => sourceSettings[key] === undefined ? [] : [[key, sourceSettings[key]]]))
+    : sourceExists && !clean ? {} : { ...sourceSettings };
   if (options.providerAccount) {
     // --settings outranks process env. Keep the owner's hooks and UI settings,
     // while refusing endpoint, credential and model overrides from shared JSON.
@@ -487,13 +573,17 @@ export function applyClaudeSpawnPolicy(
   if (sourceSettings.allowManagedHooksOnly === true) {
     throw new Error("Claude settings allowManagedHooksOnly prevents the Viewer spawn policy from enforcing process cleanup");
   }
-  const hooks = sourceSettings.hooks === undefined ? {} : record(sourceSettings.hooks);
+  const sourceHooks = sourceSettings.hooks === undefined ? {} : record(sourceSettings.hooks);
+  const hooks = sourceHooks && options.readOnlyRole
+    ? Object.fromEntries(Object.entries(sourceHooks).filter(([event]) => event !== "PreToolUse" && event !== "PermissionRequest"))
+    : sourceHooks;
   if (!hooks) throw new Error("Claude settings hooks must contain a JSON object");
 
   const preToolUse = withoutManagedHandlers(hooks.PreToolUse);
   preToolUse.push({ matcher: "Bash", hooks: [{ type: "command", command: installProcessCleanupHook(home) }] });
+  if (options.readOnlyRole) preToolUse.push({ matcher: "Bash", hooks: [{ type: "command", command: installReadOnlyGitHook(home, options.readOnlyRole.writable) }] });
   let memoryHook: ReturnType<typeof installMemoryHook> = null;
-  try { if (!options.cleanMemory) memoryHook = installMemoryHook(home, options.publicationEnv ?? process.env, options.memoryQueuePath ?? null); } catch { /* optional memory must never stop a launch */ }
+  try { if (!clean && !options.cleanMemory) memoryHook = installMemoryHook(home, options.publicationEnv ?? process.env, options.memoryQueuePath ?? null); } catch { /* optional memory must never stop a launch */ }
   const promptHooks = Array.isArray(hooks.UserPromptSubmit) ? hooks.UserPromptSubmit : [];
   if (!options.allowSubagents) {
     const script = `#!/bin/sh\nprintf '%s\\n' ${shellQuote(NATIVE_SUBAGENT_DENY_MESSAGE)} >&2\nexit 2\n`;
@@ -530,13 +620,18 @@ export function applyClaudeSpawnPolicy(
     ...excludedProjectMcpServers,
   ])];
   if (disabledMcpjsonServers.length > 0) approvalSettings.disabledMcpjsonServers = disabledMcpjsonServers;
-  const memoryOff = engineMemoryOff(options);
+  const memoryOff = clean || engineMemoryOff(options);
+  /* `--settings` outranks the launch env and the account's own settings, which
+     a provider launch never reads, so it carries the value they name. */
+  const mcpNegotiation = record(sourceSettings.env)?.[CLAUDE_MCP_NEGOTIATION_ENV]
+    ?? ((options.publicationEnv ?? process.env)[CLAUDE_MCP_NEGOTIATION_ENV] || "legacy");
   atomicWrite(result.settingsPath, JSON.stringify({
     ...settingsWithoutMcp,
     ...approvalSettings,
     ...(memoryOff ? { autoMemoryEnabled: false } : {}),
     // Claude reapplies settings.env after startup, over the child's launch env.
     env: { ...(record(settingsWithoutMcp.env) ?? {}), ...publicationIdentity,
+      [CLAUDE_MCP_NEGOTIATION_ENV]: mcpNegotiation,
       ...(memoryOff ? { CLAUDE_CODE_DISABLE_AUTO_MEMORY: "1" } : {}) },
     hooks: { ...hooks, PreToolUse: preToolUse,
       ...(memoryHook ? { UserPromptSubmit: [...promptHooks, { hooks: [memoryHook] }] } : {}) },

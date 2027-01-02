@@ -8,8 +8,9 @@ Use the attempts' lifecycle bounds for outlines and `observedTurn` for the
 collapsed coloured strip and expanded coloured interval. These are distinct
 measurements: a stage's elapsed span includes waiting and delayed settlement.
 
-The board already reads `/api/files?view=summary`. Its `filesReadSummary`
-projection preserves all attempt timestamps and effective runtimes. The task
+The board already reads `/api/files?view=summary`. Its board summary
+projection (`src/lib/boardSummary.ts`, which replaced `filesReadSummary`)
+preserves all attempt timestamps and effective runtimes. The task
 summary and chronology work also consumes these records; event chronology
 alone lacks the start/end pairs needed for bars. Separate reads through
 `/api/tasks` and `/api/pipelines` can feed the projection too. No endpoint or

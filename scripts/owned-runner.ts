@@ -1,7 +1,9 @@
+import { isolated, isolatedExec, readServiceLaunch, restartIsolatedTest, runnerEnvironment, testDispatch } from "./isolated-environment";
+import { awaitGuardian } from "../src/lib/testing/guardianReady";
 import { ownGateSandboxes } from "./gateSandboxRecords";
 import { timedCommand, observeCommandExecution } from "../src/lib/recordedChecks/commandTiming";
 import { spawn, spawnSync } from "node:child_process";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -30,6 +32,7 @@ import { serviceSurvivors } from "./owned-runner.cleanup";
  * are translated to the host, where the service checks them, and the service
  * runs the command inside the owner's namespaces. */
 type Launch = { command: string[]; cwd: string; env: NodeJS.ProcessEnv; owner: ProcessIdentity; parent?: ProcessIdentity; unit: string; timeoutMs: number; namespace?: true; output?: OwnedCommandOutput };
+if (process.env.LLV_ISOLATED_PHASE === "restart") restartIsolatedTest();
 const args = process.argv.slice(2);
 let commandOutput: OwnedCommandOutput | undefined;
 // Capture the direct command separately. The waiting caller owns the runner
@@ -58,9 +61,8 @@ if (process.env.LLV_CHECK_ADMISSION_FILE) process.env.LLV_GATE_CHECK_ADMISSION_F
 
 // Linux admission observes opens before compiler or test configuration loads.
 // Caller runtime options remain untouched, including native home probes.
-const launchOwner = args[0] === "--service"
-  ? (JSON.parse(fs.readFileSync(args[1]!, "utf8")) as Launch).owner : undefined;
-const broker = await startCheckBroker(launchOwner);
+const serviceLaunch = args[0] === "--service" ? readServiceLaunch(args[1]!) as Launch : undefined;
+const broker = await startCheckBroker(serviceLaunch?.owner);
 process.env.LLV_CHECK_BROKER = broker.address;
 delete process.env.DELEGATUS_CHECK_BROKER;
 const offset = args[0] === "--budget" ? 2 : ["--portable", "--namespace"].includes(args[0] ?? "") ? 1 : 0;
@@ -75,7 +77,9 @@ if (args[offset] && !args[offset]!.startsWith("--")) {
     Object.assign(process.env, startup.env);
     process.once("exit", startup.release);
   }
-  const compiler = withCompilerEntry(admitted);
+  // Keep the entry supervisor outside the final exec. The CPU scope shell,
+  // when present, still verifies placement before the worker starts.
+  const compiler = withCompilerEntry(isolated ? testDispatch(admitted, testAdmissionOffset(command)) : admitted);
   if (compiler) {
     process.once("exit", compiler.release);
     const token = process.env.LLV_OWNED_RUN_COMPLETION_TOKEN;
@@ -145,14 +149,35 @@ if (args[0] === "--namespace-guardian") {
   fs.writeFileSync(ledger, "", { mode: 0o600 });
   const guardianOwner = captureProcessIdentity(process.pid);
   const budget = cpuWaitBudget(process.env);
-  // The push deadline survives check isolation. The supervisor has already
-  // converted its remaining execution time to timeoutMs for this invocation.
-  const guardianBudget = process.env.LLV_GATE_PUSH_DEADLINE ? [String(timeoutMs + 30_000)] : [];
-  const guardian = Bun.spawn([process.execPath, path.join(import.meta.dir, "test-child-guardian.ts"),
-    ledger, JSON.stringify(guardianOwner), ...guardianBudget], {
-    env: budget.env, stdin: "ignore", stdout: "ignore", stderr: "inherit",
-  });
-  guardian.unref();
+  const closeBeforeDispatch = async () => {
+    budget.close();
+    fs.rmSync(directory, { recursive: true, force: true });
+    await broker.close();
+    producerReport("portable", null, { phase: "close", cleanup: "confirmed" });
+  };
+  const started = performance.now();
+  let guardian: Bun.Subprocess<"ignore", "pipe", "inherit">;
+  try {
+    guardian = Bun.spawn([...(isolated ? isolatedExec("guardian") : [process.execPath]), path.join(import.meta.dir, "test-child-guardian.ts"),
+      ledger, JSON.stringify(guardianOwner), String(timeoutMs)], {
+      env: runnerEnvironment(budget.env, "guardian", broker.address), stdin: "ignore", stdout: "pipe", stderr: "inherit",
+    });
+    await awaitGuardian(guardian, timeoutMs);
+  } catch {
+    await closeBeforeDispatch();
+    console.error(isolated ? "isolated runner guardian refused" : "owned runner: guardian startup refused");
+    process.exit(69);
+  }
+  const remaining = timeoutMs - (performance.now() - started);
+  const refusal = recordedSupervisorRefusal(recorded);
+  if (remaining <= 0 || refusal || !parentAlive()) {
+    // No command or descendants exist yet, so the guardian owns no work.
+    guardian.ref();
+    guardian.kill("SIGKILL");
+    await guardian.exited;
+    await closeBeforeDispatch();
+    process.exit(remaining <= 0 || refusal === "deadline" ? 124 : 137);
+  }
   delete budget.env.LLV_OWNED_RUN_COMPLETION_RECEIPT;
   delete budget.env.LLV_OWNED_RUN_COMPLETION_TOKEN;
   const slot = inheritedCpuSlot() ?? cpuSlotForOwner(captureProcessIdentity(process.pid));
@@ -173,7 +198,8 @@ if (args[0] === "--namespace-guardian") {
   // Only timedCommand's Linux shell writes and closes fd 3. Native Windows
   // commands have no marker writer; an unused inherited pipe can remain open
   // after the command exits and strand the verdict in execution() below.
-  const child = spawnOwnedCommand(portableCommand, { marker: process.platform === "linux", env: budget.env, output: commandOutput });
+  const child = spawnOwnedCommand(portableCommand, { marker: process.platform === "linux",
+    env: runnerEnvironment(budget.env, "command", broker.address), output: commandOutput });
   const execution = observeCommandExecution(child);
   if (child.pid) fs.appendFileSync(ledger, `${JSON.stringify(captureProcessIdentity(child.pid))}\n`);
   const commandIdentity = producerCommandIdentity(child.pid);
@@ -205,11 +231,12 @@ if (args[0] === "--namespace-guardian") {
     if (refusal || !parentAlive()) cancel(refusal === "deadline" ? 124 : 137);
   }, 100);
   process.on("SIGTERM", () => cancel(143)); process.on("SIGINT", () => cancel(130, "SIGINT"));
-  const stopTimer = cpuBudgetTimer(timeoutMs, budget.elapsed, () => { console.error("owned runner: deadline expired"); cancel(124); });
+  const stopTimer = cpuBudgetTimer(remaining, budget.elapsed, () => { console.error("owned runner: deadline expired"); cancel(124); });
   const code = await close;
   await cleanup;
   clearInterval(parentTimer); stopTimer();
   try {
+    if (interrupted === 124) fs.writeFileSync(`${ledger}.deadline`, "");
     fs.writeFileSync(`${ledger}.done`, "done");
     await Promise.race([guardian.exited, Bun.sleep(OWNED_GUARDIAN_FINISH_MS).then(() => { guardian.kill("SIGKILL"); throw new Error("owned runner guardian exceeded cleanup deadline"); })]);
   } finally { budget.close(); }
@@ -229,7 +256,7 @@ if (args[0] === "--namespace-guardian") {
   process.exit(cleanupFailed ? 1 : interrupted || code || guardian.exitCode || 0);
 } else if (args[0] === "--service") {
   const file = args[1]!;
-  const launch: Launch = JSON.parse(fs.readFileSync(file, "utf8"));
+  const launch = serviceLaunch!;
   fs.unlinkSync(file);
   process.once("exit", () => {
     // A killed client cannot retire its private admission/observation files.
@@ -277,7 +304,7 @@ if (args[0] === "--namespace-guardian") {
     }
     saveTasks();
   } catch (error) {
-    console.error(`GATE_TASK_LIMIT_UNAVAILABLE: ${launch.unit}: ${(error as Error).message}; command did not run`);
+    console.error(isolated ? "isolated service tasks refused" : `GATE_TASK_LIMIT_UNAVAILABLE: ${launch.unit}: ${(error as Error).message}; command did not run`);
     budget.close(); process.exit(69);
   }
   const serviceEvidence = { unit: launch.unit, invocation: process.env.INVOCATION_ID ?? "", cgroup };
@@ -295,25 +322,36 @@ if (args[0] === "--namespace-guardian") {
   // token to this command's PID. A nested test cannot reuse its parent's token.
   const shell = timedCommand(launch.command, 'export LLV_OWNED_TEST_RUNNER_PID=$$; ');
   const argv = launch.namespace ? sandboxGateEntryCommand(launch.owner, launch.cwd, shell) : shell;
-  const child = spawnOwnedCommand(argv, { cwd: launch.cwd, env: { ...budget.env, INVOCATION_ID: invocation, LLV_OWNED_TEST_RUN_CGROUP: cgroup }, marker: true, output: launch.output });
+  const child = spawnOwnedCommand(argv, { cwd: launch.cwd, env: runnerEnvironment({
+    ...budget.env, INVOCATION_ID: invocation, LLV_OWNED_TEST_RUN_CGROUP: cgroup,
+  }, "command", broker.address), marker: true, output: launch.output });
   const execution = observeCommandExecution(child);
   // Capture before any await; systemd owns every fork in the cgroup from birth.
   const identity = producerCommandIdentity(child.pid);
   producerReport("service", identity, { service: serviceEvidence, boundary: launch.namespace ? "namespace" : "direct" });
   let commandExit: number | null = null, commandSignal: string | null = null;
+  let commandSettled!: () => void;
+  const commandClosed = new Promise<void>(resolve => { commandSettled = resolve; });
   let cancellation: ProducerReport["cancellation"] = null;
   let settled = false;
   let stopExecutionTimer = () => {};
   const finish = async (code: number) => {
     if (settled) return;
     settled = true;
+    // Closing the broker ends a test as if its admission had failed. Stop the
+    // command first, so its worker entry cleans up for the cancellation.
+    const cancelled = commandExit === null && commandSignal === null && cancellation !== null;
+    if (cancelled) {
+      child.kill("SIGTERM");
+      await Promise.race([commandClosed, Bun.sleep(1_000)]);
+    }
     clearInterval(taskTimer);
     stopExecutionTimer();
     await stopNotify();
     try { if (saveTasks().denied > 0) code = GATE_TASK_LIMIT_EXIT; }
-    catch (error) { console.error(`GATE_TASK_OBSERVATION_FAILED: ${launch.unit}: ${(error as Error).message}`); code = 1; }
+    catch (error) { console.error(isolated ? "isolated service observation refused" : `GATE_TASK_OBSERVATION_FAILED: ${launch.unit}: ${(error as Error).message}`); code = 1; }
     // Only a command that finished on its own leaves members worth draining.
-    const commandFinished = commandExit !== null || commandSignal !== null;
+    const commandFinished = !cancelled && (commandExit !== null || commandSignal !== null);
     const survivors = await serviceSurvivors(members, async () => {
       try { await broker.close(); } finally { budget.close(); }
     }, commandFinished ? undefined : 0);
@@ -321,7 +359,7 @@ if (args[0] === "--namespace-guardian") {
     // Its pending children are expected; the waiting client returns only after
     // that cleanup. A normal exit with children still refuses the check.
     if (survivors.length) {
-      const waitingForDeadlineCleanup = code === 124 && commandExit === null;
+      const waitingForDeadlineCleanup = code === 124 && !commandFinished;
       const diagnostic = `owned runner: ${waitingForDeadlineCleanup ? "processes awaiting deadline cleanup" : "surviving owned processes"}: ${survivors.map(member => `${member.pid} (${member.startIdentity})`).join(", ")}`;
       const token = process.env.LLV_OWNED_RUN_COMPLETION_TOKEN;
       if (launch.output && token && !waitingForDeadlineCleanup) {
@@ -343,11 +381,15 @@ if (args[0] === "--namespace-guardian") {
     process.exit(survivors.length && code === 0 ? 1 : code);
   };
   child.once("error", error => { console.error(`owned runner: command could not start: ${error.message}`); void finish(1); });
-  child.once("exit", (code, signal) => { commandExit = code; commandSignal = signal; void finish(commandStatus(code, signal)); });
+  child.once("exit", (code, signal) => {
+    commandExit = code; commandSignal = signal;
+    commandSettled();
+    void finish(commandStatus(code, signal));
+  });
   // Reading counters needs no new task, including when fork/clone is refused.
   const taskTimer = setInterval(() => {
     try { if (tasks.sample().denied > 0) void finish(GATE_TASK_LIMIT_EXIT); }
-    catch (error) { console.error(`GATE_TASK_OBSERVATION_FAILED: ${launch.unit}: ${(error as Error).message}`); void finish(1); }
+    catch (error) { console.error(isolated ? "isolated service observation refused" : `GATE_TASK_OBSERVATION_FAILED: ${launch.unit}: ${(error as Error).message}`); void finish(1); }
   }, 50);
   setInterval(() => {
     const alive = (owner: ProcessIdentity) => processIdentityStatus(owner) === "alive" && !procBackend.processExited(owner.pid);
@@ -355,7 +397,10 @@ if (args[0] === "--namespace-guardian") {
     if (refusal) cancellation ??= supervisorCancellation(refusal);
     if (refusal || !alive(launch.owner) || (launch.parent && !alive(launch.parent))) void finish(refusal === "deadline" ? 124 : 137);
   }, 100);
-  stopExecutionTimer = cpuBudgetTimer(launch.timeoutMs, budget.elapsed, () => { console.error("owned runner: deadline expired"); void finish(124); });
+  stopExecutionTimer = cpuBudgetTimer(launch.timeoutMs, budget.elapsed, () => {
+    cancellation ??= supervisorCancellation("deadline");
+    console.error("owned runner: deadline expired"); void finish(124);
+  });
   // A kernel watchdog bounds a hung supervisor while its execution timer
   // excludes queue waits. RuntimeMaxSec cannot be extended on older systemd.
   // A short-lived helper can fail under pressure while the command is healthy.
@@ -422,13 +467,34 @@ if (args[0] === "--namespace-guardian") {
     try { parent = hostProcessIdentity(parent); }
     catch (error) { throw new Error(`owned runner cannot verify its supervising process from the gate service: ${(error as Error).message}`); }
   }
-  fs.writeFileSync(file, JSON.stringify({ command: args, cwd: process.cwd(), env: process.env, owner, parent, unit, timeoutMs, output: commandOutput, ...(sandbox ? { namespace: true as const } : {}) } satisfies Launch), { mode: 0o600 });
+  const payload = JSON.stringify({ command: args, cwd: process.cwd(), env: runnerEnvironment(process.env, "launch", broker.address),
+    owner, parent, unit, timeoutMs, output: commandOutput, ...(sandbox ? { namespace: true as const } : {}) } satisfies Launch);
+  fs.writeFileSync(file, payload, { mode: 0o600 });
   const cpu = [...gateServiceProperties(), ...gateTaskProperties()];
   const recorded = process.env.LLV_RECORDED_CHECK_ID ? [`--setenv=LLV_RECORDED_CHECK_ID=${process.env.LLV_RECORDED_CHECK_ID}`] : [];
-  const service = spawn("systemd-run", [...cpu, "--user", "--quiet", "--wait", "--pipe", "--collect", `--unit=${unit}`, ...recorded, "--service-type=exec", "-p", "Delegate=yes", "-p", "KillMode=control-group", "-p", "TimeoutStopSec=2s", "-p", "WatchdogSec=60s", "-p", "NotifyAccess=all", "-p", `MemoryMax=${process.env.LLV_GATE_MEM ?? "14G"}`, "--", process.execPath, import.meta.path, "--service", file], { stdio: "inherit" });
+  const entry = isolated
+    ? [`--working-directory=${process.cwd()}`, "--", ...isolatedExec("service"), createHash("sha256").update(payload).digest("hex")]
+    : ["--", process.execPath];
+  const service = spawn("systemd-run", [...cpu, "--user", "--quiet", "--wait", "--pipe", "--collect", `--unit=${unit}`, ...recorded, "--service-type=exec", "-p", "Delegate=yes", "-p", "KillMode=control-group", "-p", "TimeoutStopSec=2s", "-p", "WatchdogSec=60s", "-p", "NotifyAccess=all", "-p", `MemoryMax=${process.env.LLV_GATE_MEM ?? "14G"}`, ...entry, import.meta.path, "--service", file], {
+    stdio: isolated ? ["inherit", "pipe", "pipe"] : "inherit",
+  });
+  const taskFile = `${file}.tasks`;
+  if (isolated) {
+    // The manager can print the entire invocation on a failed start. Only
+    // relay command output after this client's private admission record.
+    const custody = process.env.LLV_RECORDED_CHECK_DIRECTORY;
+    const proof = custody ? path.join(custody, "supervisor.json") : taskFile;
+    let admitted = false;
+    for (const [stream, fd] of [[service.stdout!, 1], [service.stderr!, 2]] as const) {
+      stream.on("data", (chunk: Buffer) => {
+        admitted ||= fs.existsSync(proof);
+        if (admitted) fs.writeSync(fd, chunk);
+      });
+    }
+  }
   const close = new Promise<number>(resolve => {
-    service.once("exit", (code, signal) => resolve(code ?? (signal === "SIGTERM" ? 143 : 137)));
-    service.once("error", error => { console.error(`owned runner: systemd admission failed: ${error.message}`); resolve(1); });
+    service.once(isolated ? "close" : "exit", (code, signal) => resolve(code ?? (signal === "SIGTERM" ? 143 : 137)));
+    service.once("error", error => { console.error(isolated ? "isolated service admission refused" : `owned runner: systemd admission failed: ${error.message}`); resolve(1); });
   });
   // The unit name is a fresh capability created by this invocation. No process
   // search, argv match or recycled process-group number authorizes stopping it.
@@ -445,7 +511,6 @@ if (args[0] === "--namespace-guardian") {
   process.on("SIGINT", stop);
   // The client is outside the limited unit. It can still stop that exact unit
   // if its supervisor stalls at saturation, and keeps a peak if it is killed.
-  const taskFile = `${file}.tasks`;
   let tasks: GateTasks | undefined, taskError = false;
   let snapshot: GateTaskSnapshot = { max: null, peak: null, peakSource: "sampled", denied: 0 };
   const sampleTasks = () => {
@@ -460,7 +525,7 @@ if (args[0] === "--namespace-guardian") {
         if (snapshot.denied > 0) stop();
       }
     } catch (error) {
-      if (!taskError) console.error(`GATE_TASK_OBSERVATION_FAILED: ${unit}: ${(error as Error).message}`);
+      if (!taskError) console.error(isolated ? "isolated service observation refused" : `GATE_TASK_OBSERVATION_FAILED: ${unit}: ${(error as Error).message}`);
       taskError = true; stop();
     }
   };
@@ -469,27 +534,45 @@ if (args[0] === "--namespace-guardian") {
   clearInterval(taskTimer);
   sampleTasks();
   await stopping;
-  console.error(gateTaskResult(unit, snapshot));
-  if (snapshot.denied > 0) console.error(gateTaskFailure(unit, snapshot));
-  else if (code !== 0 && !fs.existsSync(taskFile)) console.error(`GATE_UNIT_START_FAILED: ${unit}: systemd-run exited ${code}; gate supervisor did not report admission`);
-  if (process.env.LLV_RECORDED_CHECK_DIRECTORY) {
-    const filename = path.join(process.env.LLV_RECORDED_CHECK_DIRECTORY, "supervisor.json");
-    const report = reportSchema.parse(readEnvelope(filename));
-    // --wait returned after systemd's stop job; also inspect the exact cgroup.
-    const group = report.service?.cgroup;
-    const empty = group && (!fs.existsSync(path.join("/sys/fs/cgroup", group))
-      || /^populated 0$/m.test(fs.readFileSync(path.join("/sys/fs/cgroup", group, "cgroup.events"), "utf8")));
-    const finalReport = { ...report, cleanup: report.phase === "close" && empty ? "confirmed" : "unknown" };
-    writeEnvelope(path.join(path.dirname(filename), `${report.kind}.json`), finalReport);
-    writeEnvelope(filename, finalReport);
+  let status = snapshot.denied > 0 ? GATE_TASK_LIMIT_EXIT : taskError ? 1 : code;
+  try {
+    if (isolated && !fs.existsSync(taskFile)) {
+      console.error("isolated service startup refused");
+      status ||= 69;
+    } else {
+      if (!isolated) {
+        console.error(gateTaskResult(unit, snapshot));
+        if (snapshot.denied > 0) console.error(gateTaskFailure(unit, snapshot));
+        else if (code !== 0 && !fs.existsSync(taskFile)) console.error(`GATE_UNIT_START_FAILED: ${unit}: systemd-run exited ${code}; gate supervisor did not report admission`);
+      }
+      if (process.env.LLV_RECORDED_CHECK_DIRECTORY) {
+        const filename = path.join(process.env.LLV_RECORDED_CHECK_DIRECTORY, "supervisor.json");
+        const report = reportSchema.parse(readEnvelope(filename));
+        if (isolated && (report.kind !== "service" || report.service?.unit !== unit || report.runId !== process.env.LLV_RECORDED_CHECK_ID))
+          throw new Error("gate service report mismatch");
+        // --wait returned after systemd's stop job; also inspect the exact cgroup.
+        const group = report.service?.cgroup;
+        const empty = group && (!fs.existsSync(path.join("/sys/fs/cgroup", group))
+          || /^populated 0$/m.test(fs.readFileSync(path.join("/sys/fs/cgroup", group, "cgroup.events"), "utf8")));
+        const finalReport = { ...report, cleanup: report.phase === "close" && empty ? "confirmed" : "unknown" };
+        writeEnvelope(path.join(path.dirname(filename), `${report.kind}.json`), finalReport);
+        writeEnvelope(filename, finalReport);
+      }
+      if (!taskError && fs.existsSync(taskFile)) {
+        try {
+          const { cgroup } = JSON.parse(fs.readFileSync(taskFile, "utf8")) as { cgroup?: string };
+          const events = cgroup && path.join("/sys/fs/cgroup", cgroup, "cgroup.events");
+          if (events && fs.existsSync(events) && /^populated 0$/m.test(fs.readFileSync(events, "utf8"))) writeCompletionReceipt();
+        } catch { /* A missing/invalid cgroup observation cannot authorize cleanup. */ }
+      }
+    }
+  } catch (error) {
+    if (!isolated) throw error;
+    console.error("isolated service report refused");
+    status ||= 69;
+  } finally {
+    fs.rmSync(directory, { recursive: true, force: true });
+    await broker.close();
   }
-  if (!taskError && fs.existsSync(taskFile)) {
-    try {
-      const { cgroup } = JSON.parse(fs.readFileSync(taskFile, "utf8")) as { cgroup?: string };
-      const events = cgroup && path.join("/sys/fs/cgroup", cgroup, "cgroup.events");
-      if (events && fs.existsSync(events) && /^populated 0$/m.test(fs.readFileSync(events, "utf8"))) writeCompletionReceipt();
-    } catch { /* A missing/invalid cgroup observation cannot authorize cleanup. */ }
-  }
-  fs.rmSync(directory, { recursive: true, force: true });
-  process.exit(snapshot.denied > 0 ? GATE_TASK_LIMIT_EXIT : taskError ? 1 : code);
+  process.exit(status);
 }

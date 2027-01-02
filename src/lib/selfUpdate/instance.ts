@@ -668,6 +668,7 @@ export function productionDeps(env: Readonly<Record<string, string | undefined>>
         .update(JSON.stringify([...registryAdmissionEvidence(agentRegistry().readOnlySnapshot()), flowPipelineController().idle(), seatTickIdle()]))
         .digest("hex"),
       launchSetupBlocker: () => agentRegistry().launchSetupBlocker(),
+      launchSetupPipeline: (launchId) => agentRegistry().launchSetupPipeline(launchId),
       reconcileLaunchSetup: (deadlineAt) => agentRegistry().reconcileFailedLaunchSetup(deadlineAt),
       runtimeSnapshot: async () => {
         const client = runtimeHostClient();

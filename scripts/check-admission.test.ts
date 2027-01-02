@@ -8,6 +8,7 @@ import { CheckAdmission, acquireCheckSlot, checkAdmissionFile, checkCapacity, te
 import { onlineCpuCount } from "../src/lib/runtime/cpuPlacement";
 import { captureProcessIdentity, processIdentityMayRun, type ProcessIdentity, type ProcessIdentityStatus } from "../src/lib/processIdentity";
 import { stopFixtureProcess } from "../src/lib/testing/fixtureProcess";
+import { OWNED_GUARDIAN_FINISH_MS } from "../src/lib/testing/ownedDrain";
 import { withoutInheritedGate } from "../src/lib/testing/inheritedGateEnv";
 
 // The runner gives its command 500 ms before escalation, then waits for its
@@ -115,6 +116,31 @@ test("one claim reserves K free slots for the first K verified FIFO waiters", ()
     state.set(101, "alive"); queue.cancel(identity(104));
     expect(queue.claim(identity(107), 3)).toBe(false);
     expect(rows()).toEqual([[101, 1], [105, 1], [106, 1], [107, 0]]);
+  } finally { queue.close(); f.close(); }
+});
+
+test("a stopped worker gets the next free permit before runs that never started", () => {
+  const f = fixture(), exited = new Set<number>();
+  const queue = new CheckAdmission(f.file, { status: () => "alive", exited: owner => exited.has(owner.pid) });
+  const held = () => queue.db.query<{ owner: string }, []>("SELECT owner FROM checks WHERE held = 1 ORDER BY seq").all().map(row => JSON.parse(row.owner).pid);
+  const parent = identity(101), peer = identity(102), independent = identity(103), nested = identity(104);
+  try {
+    expect(queue.claim(parent, 2)).toBe(true);
+    expect(queue.claim(peer, 2)).toBe(true);
+    expect(queue.claim(independent, 2)).toBe(false);
+    expect(queue.claim(nested, 2, [parent])).toBe(false);
+    queue.lend(parent, nested);
+    // The earlier independent run cannot take the lent permit.
+    expect(queue.claim(independent, 2)).toBe(false);
+    expect(held()).toEqual([102, 104]);
+    expect(queue.claim(parent, 2, [], true)).toBe(false);
+    exited.add(104);
+    // Whoever reclaims the ended nested run, its stopped parent goes next.
+    expect(queue.claim(independent, 2)).toBe(false);
+    expect(held()).toEqual([102, 101]);
+    expect(queue.claim(parent, 2, [], true)).toBe(true);
+    exited.add(102);
+    expect(queue.claim(independent, 2)).toBe(true);
   } finally { queue.close(); f.close(); }
 });
 
@@ -324,11 +350,16 @@ test.skipIf(process.platform !== "linux")("fixture cancellation lets the real ru
   fs.writeFileSync(preload, `import fs from "node:fs";
     if (process.argv[1]?.endsWith("/test-child-guardian.ts")) {
       fs.writeFileSync(${JSON.stringify(ledgerFile)}, JSON.stringify({ ledger: process.argv[2], pid: process.pid }));
-      while (!fs.existsSync(${JSON.stringify(released)})) await Bun.sleep(10);
+      // Hold cleanup only after the guardian has acknowledged startup.
+      const sleep = Bun.sleep;
+      Bun.sleep = async ms => {
+        while (!fs.existsSync(${JSON.stringify(released)})) await sleep(10);
+        return sleep(ms);
+      };
     } else {
       const rawSleep = Bun.sleep;
       Bun.sleep = ((ms) => {
-        if (ms !== 3000) return rawSleep(ms);
+        if (ms !== ${OWNED_GUARDIAN_FINISH_MS}) return rawSleep(ms);
         fs.writeFileSync(${JSON.stringify(deadlineReady)}, "ready");
         return (async () => {
           while (!fs.existsSync(${JSON.stringify(released)})) await rawSleep(10);

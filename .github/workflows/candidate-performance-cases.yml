@@ -38,6 +38,7 @@ concurrency:
 
 jobs:
   cases:
+    if: (github.event_name != 'pull_request' || vars.LANE_PR_CHECKS != 'privacy-only' || !startsWith(github.head_ref, 'pipeline/') || github.event.pull_request.head.repo.full_name != github.repository)
     name: Candidate performance (scale 0.1)
     runs-on: ubuntu-24.04
     timeout-minutes: 45
@@ -79,7 +80,7 @@ jobs:
           test -x "$chrome"
           printf 'CHROME_BIN=%s\n' "$chrome" >> "$GITHUB_ENV"
           { bun --revision; node --version; "$chrome" --version; } | tee "$EVIDENCE/tools.txt"
-          bun install --frozen-lockfile
+          node scripts/ci-install.mjs
       - name: Build the production Viewer
         env:
           HOME: ${{ runner.temp }}/candidate-build/home

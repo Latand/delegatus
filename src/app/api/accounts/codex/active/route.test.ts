@@ -3,14 +3,15 @@ import os from "node:os";
 import path from "node:path";
 
 import { afterAll, expect, test } from "bun:test";
+import { setTestAccountHomes } from "@/lib/testing/accountHome.fixture";
 import { NextRequest } from "next/server";
 
 const SANDBOX = fs.mkdtempSync(path.join(os.tmpdir(), "llv-codex-active-route-test-"));
 const OLD_STATE = process.env.LLV_STATE_DIR;
-const OLD_HOME = process.env.LLV_CODEX_HOME;
 const OLD_SQLITE = process.env.LLV_AGENT_REGISTRY_SQLITE;
 process.env.LLV_STATE_DIR = path.join(SANDBOX, "state");
-process.env.LLV_CODEX_HOME = path.join(SANDBOX, "legacy");
+const codexHome = path.join(SANDBOX, "legacy");
+const restoreHomes = setTestAccountHomes({ codex: codexHome });
 process.env.LLV_AGENT_REGISTRY_SQLITE = "sqlite";
 
 // Production incident regression (2026-07-23, prod 5a5fbaee): the select route
@@ -22,8 +23,8 @@ fs.mkdirSync(process.env.LLV_STATE_DIR, { recursive: true });
 fs.writeFileSync(path.join(process.env.LLV_STATE_DIR, "agent-registry.json"), JSON.stringify({
   version: 1, entries: {}, receipts: { stale: { launchId: "stale" } }, conversations: {},
 }) + "\n");
-fs.mkdirSync(process.env.LLV_CODEX_HOME, { recursive: true });
-fs.writeFileSync(path.join(process.env.LLV_CODEX_HOME, "auth.json"), "{}");
+fs.mkdirSync(codexHome, { recursive: true });
+fs.writeFileSync(path.join(codexHome, "auth.json"), "{}");
 
 const { POST } = await import("./route");
 const { setAgentRegistryForTests } = await import("@/lib/agent/registry");
@@ -34,10 +35,9 @@ setAgentRegistryForTests(null);
 
 afterAll(() => {
   setAgentRegistryForTests(null);
+  restoreHomes();
   if (OLD_STATE === undefined) delete process.env.LLV_STATE_DIR;
   else process.env.LLV_STATE_DIR = OLD_STATE;
-  if (OLD_HOME === undefined) delete process.env.LLV_CODEX_HOME;
-  else process.env.LLV_CODEX_HOME = OLD_HOME;
   if (OLD_SQLITE === undefined) delete process.env.LLV_AGENT_REGISTRY_SQLITE;
   else process.env.LLV_AGENT_REGISTRY_SQLITE = OLD_SQLITE;
   fs.rmSync(SANDBOX, { recursive: true, force: true });

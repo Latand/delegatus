@@ -1,3 +1,4 @@
+import type { ListLane } from "@/lib/pipelines/archiveList";
 import path from "node:path";
 import { claudeAccountsForPrivacy } from "@/lib/accounts/claude";
 import { codexAccountsForPrivacy } from "@/lib/accounts/codex";
@@ -7,8 +8,8 @@ import { readForgeCache } from "@/lib/forge/cache";
 import { pipelineRepository } from "@/lib/forge/resolve";
 import { githubRepositoryOfRemote } from "@/lib/forge/workLinks";
 import { readHistory } from "@/lib/limitsHistoryStore";
-import { findPipelineRecord, loadArchivedPipelinesForListAsync, loadPipelinesForListAsync } from "@/lib/pipelines/store";
-import type { Pipeline } from "@/lib/pipelines/types";
+import { findPipelineRecord, loadArchivedPipelinesForListAsync, loadPipelinesForListAsync, pipelineListSignature } from "@/lib/pipelines/store";
+import { StateSnapshotChangedError } from "@/lib/state/sqliteStateStore";
 import { recordedProjectRemotes } from "@/lib/projects/aliases";
 import { namedProjectDirectory, resolveNamedProject, type NamedProjectDirectory } from "@/lib/projects/nameResolution";
 import { readPrototypeReviews } from "@/lib/prototypeReview/read";
@@ -67,11 +68,32 @@ export function productionDoneWorld(options: { recover?: boolean } = {}): DoneWo
     tasks ??= new Map(quietly(() => loadTasksForList(), [] as readonly BoardTask[]).map((task) => [task.id, task] as const));
     return tasks;
   };
-  let pipelines: Promise<readonly Pipeline[]> | null = null;
-  const laneList = () => (pipelines ??= Promise.all([
-    loadPipelinesForListAsync().catch(() => [] as readonly Pipeline[]),
-    loadArchivedPipelinesForListAsync().catch(() => [] as readonly Pipeline[]),
-  ]).then(([live, archived]) => [...live, ...archived]));
+  let pipelines: Promise<readonly ListLane[]> | null = null;
+  // A lane can move between the two sources. Retry both together on a
+  // revision race and defer the projection if the second snapshot also moves.
+  const available = (result: PromiseSettledResult<readonly ListLane[]>): readonly ListLane[] => {
+    if (result.status === "fulfilled") return result.value;
+    if (result.reason instanceof StateSnapshotChangedError) throw result.reason;
+    return [];
+  };
+  const readLanes = async () => {
+    const start = quietly(pipelineListSignature, null);
+    // Let the first archive fill publish before retrying a failed live read.
+    const [live, archived] = await Promise.allSettled([loadPipelinesForListAsync(), loadArchivedPipelinesForListAsync()]);
+    if (start !== quietly(pipelineListSignature, null)) throw new StateSnapshotChangedError();
+    return [...available(live), ...available(archived)];
+  };
+  const laneList = () => (pipelines ??= readLanes().catch(error => {
+    if (error instanceof StateSnapshotChangedError) return readLanes();
+    throw error;
+  }));
+  // Resolve the remote document once per sweep, including for missing projects.
+  let remotes: Readonly<Record<string, string>> | undefined;
+  const projectRemotes = () => remotes ??= recordedProjectRemotes();
+  const remote = (project: string) => {
+    const recorded = projectRemotes();
+    return Object.hasOwn(recorded, project) ? recorded[project]! : null;
+  };
   let repositories: NamedProjectDirectory | null = null;
   const labels = new Map<string, Map<string, string>>();
   // One pass owns this bounded tier cache; a new pass reads fresh decisions.
@@ -117,12 +139,12 @@ export function productionDoneWorld(options: { recover?: boolean } = {}): DoneWo
     },
     reports: () => quietly(() => readBridgeReportLog().reports, []),
     limits: () => quietly(() => readHistory().series, {}),
-    pipelineRepository: (pipeline) => quietly(() => pipelineRepository(pipeline), null),
+    pipelineRepository: (pipeline) => quietly(() => pipelineRepository(pipeline, remote), null),
     pipelineRecord: (pipelineId) => quietly(() => findPipelineRecord(pipelineId), null),
     repositoryProject(repository) {
       return quietly(() => {
         if (!repositories) {
-          const remotes = recordedProjectRemotes();
+          const remotes = projectRemotes();
           repositories = namedProjectDirectory({}, Object.keys(remotes));
           // This projection receives a full repository identifier from forge
           // records. Restrict its candidates to that identity vocabulary.
@@ -158,7 +180,7 @@ export function productionDoneWorld(options: { recover?: boolean } = {}): DoneWo
     },
     async album(taskId, pipeline) {
       const page = await readTaskAlbum(taskId, { limit: ALBUM_PAGE_MAX }, productionAlbumDeps());
-      const roles = new Map(pipeline.stages.map((stage) => [stage.id, stage.effectiveRole?.roleId ?? stage.role?.roleId ?? null] as const));
+      const roles = new Map(pipeline.stages.map((stage) => [stage.id, stage.effectiveRole?.roleId ?? ("role" in stage ? stage.role?.roleId : null) ?? null] as const));
       const own = page.items.filter((item) => item.source.stage?.pipelineId === pipeline.id);
       const hit = own.find((item) => roles.get(item.source.stage!.stageId) === "visual-critic") ?? own.find((item) => evidenceFile(item.src) !== null);
       return { frame: hit ? { src: hit.src, caption: hit.name ?? "" } : null, settled: !page.indexing };

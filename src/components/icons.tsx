@@ -21,6 +21,7 @@ import {
   Copy,
   Crown,
   Eye,
+  EyeOff,
   FileDiff,
   FileText,
   FolderPlus,
@@ -70,6 +71,7 @@ export {
   Copy,
   Crown,
   Eye,
+  EyeOff,
   FileText,
   FolderPlus,
   FoldVertical,
@@ -107,7 +109,6 @@ export { Loader2 } from "lucide-react";
 export type GlyphName =
   | "shell"
   | "tool"
-  | "cmd-group"
   | "codex"
   | "claude"
   | "antigravity"
@@ -131,7 +132,6 @@ export type GlyphName =
 const GLYPHS: Record<GlyphName, LucideIcon> = {
   shell: ChevronRight,
   tool: Wrench,
-  "cmd-group": Terminal,
   codex: Command,
   claude: Sparkle,
   antigravity: Sparkle,

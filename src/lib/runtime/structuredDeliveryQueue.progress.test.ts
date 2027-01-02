@@ -2,7 +2,7 @@ import { DeliveryEffectPages } from "./deliveryEffectPages";
 import { RuntimeHostUnavailableError, type RuntimeHostClient } from "./client";
 import { expect, test, setSystemTime } from "bun:test";
 
-import type { DeliveryReceipt, EngineHost, HostState, QueueEntry, RuntimeEvent } from "./engineHost";
+import { StructuredSendRefusedError, type DeliveryReceipt, type EngineHost, type HostState, type QueueEntry, type RuntimeEvent } from "./engineHost";
 import { DeliveryProgressStore } from "./deliveryProgress";
 import { cancelDeliveryWakeForKick, DeliveryWake } from "./deliveryWake";
 import { DELIVERY_WAIT_REASONS } from "./deliveryWaitReason";
@@ -388,7 +388,7 @@ test("an overdue wake of a send the journal does not hold yet goes to the drain 
   expect(handed).toEqual([["op-held"], ["op-held"]]);
 });
 
-test("a lost turn-end wake costs one safety interval: the waiting send is delivered once by the watchdog", async () => {
+test("a lost turn-end wake costs less than one safety interval: the waiting send is delivered once by the watchdog", async () => {
   const time = clock();
   const journal = fakeJournal();
   const progress = new DeliveryProgressStore(null, time.now);
@@ -403,9 +403,14 @@ test("a lost turn-end wake costs one safety interval: the waiting send is delive
 
   /* The turn ends and the event that would have woken the queue is lost. */
   turn = null;
-  time.advance(4_000);
+  /* This host cannot say by itself that it is idle, so it is asked again after
+     three seconds and not on every tick. */
+  time.advance(2_000);
   await queue.tick();
   expect(target.inputs).toEqual([]);
+  time.advance(2_000);
+  await queue.tick();
+  expect(target.inputs).toEqual(["op-wait"]);
   time.advance(1_000);
   await queue.tick();
   expect(target.inputs).toEqual(["op-wait"]);
@@ -1226,6 +1231,25 @@ test.each([
   } finally { queue.retire(); progress.close(); }
 });
 
+test("a seat's message held on an unverified engine version names that version", async () => {
+  const time = clock();
+  const journal = fakeJournal(); journal.admit("operator-to-seat", "seat", "queue");
+  const progress = new DeliveryProgressStore(null, time.now);
+  const target = fakeHost(delivered, () => idleState("seat-turn"));
+  Object.assign(target.engine, { supportsSteer: false, coalescesQueuedInput: true, sendWaitsForRunningTurn: true,
+    supportsQueuedSend: false, acceptsInputDuringTurn: true,
+    midTurnInputUnavailable: "Claude Code 2.1.999 is not verified to take a message during a turn" });
+  const queue = queueFor(journal.port({ progress, coalescesConversation: () => true, bindDeliveryBatch: async () => true }),
+    { seat: target.engine }, { now: time.now });
+  try {
+    await queue.drain();
+    expect(progress.get("operator-to-seat")).toMatchObject({ waitReason: "awaiting-turn",
+      detail: "waits for running turn seat-turn to end: a seat takes its inbox together when its turn ends; "
+        + "Claude Code 2.1.999 is not verified to take a message during a turn; an interrupt ends the turn sooner" });
+    expect(target.inputs).toEqual([]);
+  } finally { queue.retire(); progress.close(); }
+});
+
 test("a live turn renews its boundary deadline without inventing a lost wake, then dispatches once", async () => {
   const time = clock();
   const journal = fakeJournal(); journal.admit("long-followup", "working");
@@ -1246,4 +1270,172 @@ test("a live turn renews its boundary deadline without inventing a lost wake, th
   await queue.drain(); await queue.drain();
   expect(target.inputs).toEqual(["long-followup"]);
   expect(journal.ops.get("long-followup")?.status).toBe("delivered");
+});
+
+test.each(["waiting", "single input", "unanswered", "late", "confirmed", "lost reply", "ordinary", "foreign", "revoked",
+  "prewrite refusal", "delayed write", "large", "external"] as const)(
+  "a bound urgent relay at the next supported tool boundary (%s)", async scenario => {
+    const { bindLegatusRelay } = await import("@/lib/monitor/legatusRelay");
+    const time = clock();
+    const progress = new DeliveryProgressStore(null, time.now);
+    const journal = fakeJournal();
+    const recipient = "conversation_seat";
+    const sender = "conversation_sender";
+    const relay = `legatus_boundary_${scenario.replace(" ", "_")}`;
+    expect(await bindLegatusRelay({ operation: relay, project: "seat-project", sender, sender_epoch: 1,
+      recipient, recipient_epoch: 1, urgent: Number(scenario !== "ordinary"), digest: "fixture" })).toBe(true);
+    const first = deferred<DeliveryReceipt>();
+    const fenced = deferred<void>();
+    const release = deferred<void>();
+    const arrived = deferred<void>();
+    const prewrite = scenario === "prewrite refusal" || scenario === "delayed write";
+    const detached = prewrite || scenario === "large" || scenario === "external"
+      || scenario === "unanswered" || scenario === "late" || scenario === "confirmed";
+    let idle = false;
+    let pendingWrite = prewrite;
+    const written = deferred<void>();
+    const requeued = deferred<void>();
+    let attention = !detached;
+    let revoked = false;
+    const writes: string[][] = [];
+    const host = fakeHost(delivered, () => idle ? idleState() : attention
+      ? { ...idleState("running"), status: "attention", pendingAttention: ["permission"] } : idleState("running"));
+    Object.assign(host.engine, { supportsSteer: false, supportsQueuedSend: scenario !== "single input", coalescesQueuedInput: true,
+      sendWaitsForRunningTurn: true, acceptsInputDuringTurn: true, usesNativeInputIdentity: scenario !== "single input" });
+    host.engine.send = async (entry, _dispatch, authorize, timing) => {
+      authorize?.();
+      if (pendingWrite && entry.id === "earlier") {
+        await release.promise;
+        pendingWrite = false;
+        if (scenario === "prewrite refusal") return { outcome: "rejected", reason: "stale-turn",
+          refusal: "claude-native-broker/admission: persistence-pending" };
+      }
+      writes.push(entry.parts?.map(part => part.operationId) ?? [entry.id]);
+      timing?.("claude-write-end");
+      written.resolve();
+      if (detached && entry.id === "earlier") return first.promise;
+      return delivered();
+    };
+    const source = journal.port();
+    const queue = queueFor(journal.port({
+      progress, coalescesConversation: () => true,
+      confirmedDelivery: async id => scenario === "confirmed" && id === "earlier",
+      bindDeliveryBatch: async () => { revoked = scenario === "revoked"; return true; },
+      authorizeDispatch: id => {
+        if (id === relay && revoked) throw new StructuredSendRefusedError("relay permission revoked");
+      },
+      effects: async () => (await source.effects()).map(effect => effect.payload.operationId === relay
+        ? { ...effect, payload: { ...effect.payload, turnId: null,
+          origin: { kind: "agent", role: "legatus", project: "source", conversationId: scenario === "foreign" ? "conversation_other" : sender } } }
+        : effect),
+      transition: async (...args) => {
+        await source.transition(...args);
+        if (scenario === "lost reply" && args[0] === "earlier" && args[1] === "delivering") {
+          fenced.resolve();
+          await release.promise;
+          throw new RuntimeHostUnavailableError("runtime host request timed out");
+        }
+        if (args[0] === "earlier" && args[1] === "queued") requeued.resolve();
+        if (args[0] === relay && TERMINAL.has(args[1])) arrived.resolve();
+      },
+    }), { [recipient]: host.engine }, { now: time.now });
+    try {
+      journal.admit("earlier", recipient, "steer-or-queue");
+      if (scenario === "large") journal.ops.get("earlier")!.text = "a".repeat(31_600);
+      await queue.drain();
+      journal.admit(relay, recipient, "steer-or-queue");
+      if (scenario === "large") journal.ops.get(relay)!.text = "b".repeat(500);
+      progress.note(relay, recipient, { waitReason: "queued", nextWakeMs: 1000 });
+      if (scenario === "single input") journal.admit("later", recipient, "steer-or-queue");
+      if (attention) {
+        await queue.drain();
+        expect(writes).toEqual([]);
+        expect(progress.get(relay)?.waitReason).toBe("awaiting-turn");
+        attention = false;
+      }
+      if (scenario === "lost reply") {
+        const writing = queue.drainFreshAdmission(recipient);
+        await fenced.promise;
+        await queue.drain();
+        expect(progress.get(relay)?.waitReason).toBe("conversation-busy");
+        time.advance(32_000);
+        release.resolve();
+        await writing;
+        expect(writes).toEqual([]);
+      }
+      await queue.drain({ safety: true });
+      if (prewrite) {
+        expect(writes).toEqual([]);
+        expect(journal.ops.get(relay)?.status).toBe("queued");
+        release.resolve();
+        await (scenario === "prewrite refusal" ? requeued.promise : written.promise);
+        for (let pass = 0; pass < 3; pass++) await queue.drain();
+      }
+      if (scenario === "revoked") {
+        expect(writes).toEqual([]);
+        await arrived.promise;
+        expect(journal.ops.get(relay)?.status).toBe("failed");
+        await queue.drain();
+        expect(writes).toEqual([["earlier"]]);
+        return;
+      }
+      if (scenario === "ordinary" || scenario === "foreign") {
+        expect(writes).toEqual([["earlier"]]);
+        expect(journal.ops.get(relay)?.status).toBe("queued");
+        return;
+      }
+      expect(writes.flat()).toEqual(["earlier", relay]);
+      if (!detached) expect(writes).toHaveLength(1);
+      expect(progress.get(relay)?.wakeLostAt).toBeNull();
+      await arrived.promise;
+      if (scenario === "external") {
+        await source.transition("earlier", "delivered", { turnId: "running" });
+        time.advance(11 * 60_000);
+        idle = true;
+        journal.admit("later", recipient, "steer-or-queue");
+        await queue.tick();
+        await queue.drain();
+        expect(writes.flat()).toEqual(["earlier", relay, "later"]);
+        const before = journal.transitions.filter(([id]) => id === "earlier");
+        first.resolve({ outcome: "rejected", reason: "stale-turn" });
+        await queue.drain();
+        expect(journal.transitions.filter(([id]) => id === "earlier")).toEqual(before);
+        expect(writes.flat()).toEqual(["earlier", relay, "later"]);
+        return;
+      }
+      if (scenario === "late" || prewrite) first.resolve(await delivered());
+      if (scenario === "single input") expect(journal.ops.get("later")?.status).toBe("queued");
+      time.advance(39 * 60_000);
+      await queue.tick();
+      await queue.drain();
+      expect(journal.ops.get("earlier")?.status).toBe(scenario === "unanswered" || scenario === "large" ? "uncertain" : "delivered");
+      expect(journal.ops.get(relay)?.status).toBe("delivered");
+      expect(writes.flat()).toEqual(["earlier", relay]);
+    } finally { release.resolve(); first.resolve(await delivered()); queue.retire(); progress.close(); }
+  },
+);
+
+test("the watchdog leaves an applied native add open for consumption or removal", async () => {
+  const time = clock();
+  const progress = new DeliveryProgressStore(null, time.now);
+  const journal = fakeJournal();
+  const queue = queueFor(journal.port({ progress, effects: async () => [] }), {}, { now: time.now });
+  try {
+    for (const id of ["applied", "delivered"]) {
+      journal.admit(id, "conversation_fixture");
+      journal.ops.get(id)!.status = id;
+      progress.note(id, "conversation_fixture", { kind: "send", waitReason: "awaiting-turn" });
+    }
+    await queue.drain();
+    await queue.tick();
+    await Bun.sleep(0);
+    expect(progress.get("delivered")?.terminal?.state).toBe("delivered");
+    expect(progress.get("applied")?.terminal).toBeNull();
+    journal.ops.get("applied")!.status = "failed";
+    time.advance(60_000);
+    await queue.drain();
+    await queue.tick();
+    await Bun.sleep(0);
+    expect(progress.get("applied")?.terminal?.state).toBe("failed");
+  } finally { queue.retire(); progress.close(); }
 });

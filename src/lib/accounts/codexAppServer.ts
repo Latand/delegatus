@@ -3,7 +3,7 @@ import { spawn } from "node:child_process";
 import { StringDecoder } from "node:string_decoder";
 import type { ChildProcessWithoutNullStreams } from "node:child_process";
 import { findAgentBinary } from "../../../bin/agent-binaries.mjs";
-import { CodexPinnedProtocol, installedCodexVersion, resolveCodexProtocol, type CodexSchemaGenerator } from "./codexPinnedProtocol";
+import { CodexPinnedProtocol, probeCodexVersion, resolveCodexProtocol, type CodexSchemaGenerator } from "./codexPinnedProtocol";
 import { paidCredits } from "./creditGuard";
 
 import {
@@ -14,6 +14,7 @@ import {
   type AppServerRequestId,
 } from "./codexAppServerProtocol";
 import { signalDetachedProcessGroup, signalProcessGroup, type ProcessSignal } from "../processGroup";
+import { cleanCodexArgs, openCleanCodexHome, type CleanCodexHome } from "../agent/cleanCodexHome";
 import { headlessCodexThreadConfig } from "../codexHeadlessConfig";
 
 export interface CodexAppServerChild {
@@ -42,13 +43,14 @@ export interface CodexAppServerOptions {
   launchBinary?: string;
   /** Complete argv for a specialised app-server consumer. */
   args?: readonly string[];
+  cleanRepository?: boolean;
   spawn?: CodexAppServerSpawn;
   clock?: CodexAppServerClock;
   requestTimeoutMs?: number;
   shutdownGraceMs?: number;
   maxStdoutBufferBytes?: number;
   signalProcess?: ProcessSignal;
-  readProtocolVersion?: typeof installedCodexVersion;
+  readProtocolVersion?: (binary: string, env: NodeJS.ProcessEnv) => string | Promise<string>;
   /** Schema generation for an unpinned executable's additive admission. */
   generateProtocolSchemas?: CodexSchemaGenerator;
   /** Thread migration and voice declare the methods and fields they need.
@@ -163,6 +165,25 @@ const defaultClock: CodexAppServerClock = {
   clearTimeout: (timer) => clearTimeout(timer),
 };
 
+/* A process that starts app-servers (the quota worker) can exit while a probe
+   still waits: the client's own shutdown runs only when the probe settles, and
+   the detached group outlives its starter. Such a process opts in, and every
+   group it started and has not yet killed is ended as it exits. */
+const exitReapedAppServers = new Set<CodexAppServerChild>();
+let reapAppServersOnExit = false;
+
+export function reapCodexAppServersOnExit(): void {
+  if (reapAppServersOnExit) return;
+  reapAppServersOnExit = true;
+  process.on("exit", reapLiveCodexAppServers);
+}
+
+/** Synchronously SIGKILLs every app-server group this process still owns. */
+export function reapLiveCodexAppServers(): void {
+  for (const child of exitReapedAppServers) signalDetachedProcessGroup(child, "SIGKILL");
+  exitReapedAppServers.clear();
+}
+
 export function codexAppServerEnvironment(home: string): NodeJS.ProcessEnv {
   return { ...withoutUnsupportedApiCredentials(process.env), CODEX_HOME: home };
 }
@@ -209,6 +230,12 @@ function serverError(value: { code: number; message: string }): CodexAppServerEr
 function requiredString(value: Record<string, unknown>, key: string, method: string): string {
   if (typeof value[key] !== "string" || !value[key]) throw protocolError(`${method} response is missing ${key}`);
   return value[key] as string;
+}
+
+/** `YYYY-MM-DD` of a day that exists: `Date` rolls the 31st of a short month into the next one. */
+function isCalendarDate(value: string): boolean {
+  const at = /^\d{4}-\d{2}-\d{2}$/.test(value) ? Date.parse(`${value}T00:00:00Z`) : NaN;
+  return Number.isFinite(at) && new Date(at).toISOString().slice(0, 10) === value;
 }
 
 function optionalWindow(value: unknown, method: string): AppServerRateLimitWindow | null {
@@ -284,13 +311,16 @@ export class CodexAppServerClient {
     private readonly shutdownGraceMs: number,
     private readonly maxStdoutBufferBytes: number,
     private readonly signalProcess: ProcessSignal,
+    private readonly cleanHome?: CleanCodexHome,
   ) {
+    if (reapAppServersOnExit) exitReapedAppServers.add(child);
     child.stdout.on("data", (chunk: Buffer | string) => this.acceptStdout(typeof chunk === "string" ? chunk : this.stdoutDecoder.write(chunk)));
     child.stderr?.on("data", (chunk: Buffer | string) => {
       this.stderrTail = redactAppServerDetail((this.stderrTail + String(chunk)).slice(-2_000));
     });
     child.on("error", (error) => this.fail(new CodexAppServerError(`Codex app-server child error: ${error.message}`, "unknown")));
     child.on("close", (code, signal) => {
+      this.cleanHome?.close();
       this.reaped = true;
       this.emitLifecycle({ type: "reaped" });
       const detail = this.stderrTail ? `: ${this.stderrTail}` : "";
@@ -309,21 +339,33 @@ export class CodexAppServerClient {
 
   private static async startWithCliGuard(options: CodexAppServerOptions): Promise<CodexAppServerClient> {
     const binary = options.launchBinary ?? codexAccountBinary();
-    const protocol = await resolveCodexProtocol((options.readProtocolVersion ?? installedCodexVersion)(binary, process.env), binary, process.env, options.generateProtocolSchemas);
+    const protocol = await resolveCodexProtocol(await (options.readProtocolVersion ?? probeCodexVersion)(binary, process.env), binary, process.env, options.generateProtocolSchemas);
     const capabilities = options.protocolProfile === "thread-control"
       ? protocol.initializeCapabilities(["thread/fork", "thread/resume", "thread/read", "thread/name/set", "thread/goal/set"], [{ method: "thread/resume", field: "path" }])
       : options.protocolProfile === "voice"
       ? protocol.initializeCapabilities(["account/read", "account/rateLimits/read", "thread/start", "thread/realtime/start", "thread/realtime/appendSpeech", "thread/realtime/stop"])
       : protocol.initializeCapabilities(["account/read", "account/rateLimits/read", "account/login/start"]);
     options.assertCurrent?.();
+    const clean = options.cleanRepository === undefined ? undefined : await openCleanCodexHome(options.home);
+    const home = clean?.home ?? options.home;
+    const args = options.cleanRepository === undefined ? options.args ?? CODEX_ACCOUNT_APP_SERVER_ARGS
+      : [...cleanCodexArgs(options.cleanRepository), "-c", "mcp_servers={}", "app-server"];
+    let child: CodexAppServerChild;
+    try {
+      if (clean) options.assertCurrent?.();
+      child = options.spawn ? options.spawn(home, args) : spawnCodexAppServer(home, args, binary);
+    } catch (error) {
+      clean?.close();
+      throw error;
+    }
     const client = new CodexAppServerClient(
-      options.spawn ? options.spawn(options.home, options.args ?? CODEX_ACCOUNT_APP_SERVER_ARGS)
-        : spawnCodexAppServer(options.home, options.args ?? CODEX_ACCOUNT_APP_SERVER_ARGS, binary),
+      child,
       options.clock ?? defaultClock,
       options.requestTimeoutMs ?? DEFAULT_TIMEOUT_MS,
       options.shutdownGraceMs ?? DEFAULT_SHUTDOWN_GRACE_MS,
       options.maxStdoutBufferBytes ?? DEFAULT_MAX_STDOUT_BUFFER_BYTES,
       options.signalProcess ?? process.kill,
+      clean,
     );
     client.protocol = protocol;
     client.experimentalApi = capabilities.experimentalApi;
@@ -413,6 +455,26 @@ export class CodexAppServerClient {
     };
   }
 
+  /** The account's own token totals per UTC day (`account/usage/read` without
+      a thread id). It starts no turn. Null when the backend sent no daily
+      figures, which is not the same as no usage. */
+  async readDailyUsage(): Promise<Map<string, number> | null> {
+    const response = await this.request("account/usage/read");
+    if (!isRecord(response) || !isRecord(response.summary)) throw protocolError("account/usage/read response is malformed");
+    const buckets = response.dailyUsageBuckets;
+    if (buckets === null || buckets === undefined) return null;
+    if (!Array.isArray(buckets)) throw protocolError("account/usage/read response has invalid daily buckets");
+    const days = new Map<string, number>();
+    for (const bucket of buckets) {
+      if (!isRecord(bucket) || typeof bucket.startDate !== "string" || !isCalendarDate(bucket.startDate)
+        || typeof bucket.tokens !== "number" || !Number.isSafeInteger(bucket.tokens) || bucket.tokens < 0) {
+        throw protocolError("account/usage/read response has an invalid daily bucket");
+      }
+      days.set(bucket.startDate, (days.get(bucket.startDate) ?? 0) + bucket.tokens);
+    }
+    return days;
+  }
+
   /** Redeems one usage-limit reset credit (issue #1373) — the spend the Codex
       TUI performs from `/usage`. The app-server carries the account's own
       stored token to the backend; the Viewer never handles it. Same
@@ -430,13 +492,13 @@ export class CodexAppServerClient {
 
   async forkThread(threadId: string, options: { omitSkillsInstructions?: boolean } = {}): Promise<AppServerThreadRef> {
     const response = await this.request("thread/fork", { threadId,
-      ...(options.omitSkillsInstructions ? { config: { skills: { include_instructions: false } } } : {}),
+      ...(this.cleanHome || options.omitSkillsInstructions ? { config: { skills: { include_instructions: false } } } : {}),
     });
     const thread = isRecord(response) && isRecord(response.thread) ? response.thread : response;
     if (!isRecord(thread)) throw protocolError("thread/fork response is malformed");
     return {
       id: requiredString(thread, "id", "thread/fork"),
-      path: typeof thread.path === "string" ? thread.path : null,
+      path: typeof thread.path === "string" ? this.cleanHome?.transcript(thread.path) ?? thread.path : null,
     };
   }
 
@@ -458,7 +520,7 @@ export class CodexAppServerClient {
       includeLayers: false,
     });
     const config = {
-      ...headlessCodexThreadConfig(effectiveConfig, false, undefined, undefined, "stdio", [], false, options.omitSkillsInstructions === true),
+      ...headlessCodexThreadConfig(effectiveConfig, false, undefined, undefined, "stdio", [], !!this.cleanHome, !!this.cleanHome || options.omitSkillsInstructions === true),
       ...(options.effort ? { model_reasoning_effort: options.effort } : {}),
     };
     const resumeParams = {
@@ -484,7 +546,7 @@ export class CodexAppServerClient {
     }
     const thread = isRecord(response) && isRecord(response.thread) ? response.thread : response;
     if (!isRecord(thread)) throw protocolError("thread/resume response is malformed");
-    return { id: requiredString(thread, "id", "thread/resume"), path: typeof thread.path === "string" ? thread.path : null };
+    return { id: requiredString(thread, "id", "thread/resume"), path: typeof thread.path === "string" ? this.cleanHome?.transcript(thread.path) ?? thread.path : null };
   }
 
   async readThread(threadId: string): Promise<AppServerThreadRef> {
@@ -493,7 +555,7 @@ export class CodexAppServerClient {
     const response = await this.request("thread/read", { threadId });
     const thread = isRecord(response) && isRecord(response.thread) ? response.thread : response;
     if (!isRecord(thread)) throw protocolError("thread/read response is malformed");
-    return { id: requiredString(thread, "id", "thread/read"), path: typeof thread.path === "string" ? thread.path : null };
+    return { id: requiredString(thread, "id", "thread/read"), path: typeof thread.path === "string" ? this.cleanHome?.transcript(thread.path) ?? thread.path : null };
   }
 
   async setThreadName(threadId: string, name: string): Promise<void> {
@@ -669,6 +731,7 @@ export class CodexAppServerClient {
     if (!this.shutdownTimer) {
       this.shutdownTimer = this.clock.setTimeout(() => {
         this.shutdownTimer = null;
+        exitReapedAppServers.delete(this.child);
         if (this.reaped) signalProcessGroup(this.child.pid, "SIGKILL", this.signalProcess);
         else signalDetachedProcessGroup(this.child, "SIGKILL", this.signalProcess);
       }, this.shutdownGraceMs);

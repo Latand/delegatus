@@ -2,7 +2,7 @@ import { afterAll, afterEach, beforeEach, expect, test } from "bun:test";
 
 import { installComposerStorageForTests } from "@/test-helpers/composerStorage";
 import { Window } from "happy-dom";
-import { useSyncExternalStore } from "react";
+import { useEffect, useSyncExternalStore } from "react";
 import { composerSubmissionPayloads } from "@/lib/composerSubmissionPayloads";
 import { flushSync } from "react-dom";
 import { createRoot } from "react-dom/client";
@@ -43,7 +43,7 @@ const mobileViewport = false;
 });
 
 import { ConversationComposer } from "./ConversationComposer";
-import { OutboxBubbles } from "./conversation/OutboxBubbles";
+import { OutboxBubbles, useOutboxRowActions } from "./conversation/OutboxBubbles";
 import { messageRowRecovery } from "./conversation/rowRecovery";
 import { readOutbox, resetOutboxForTests, retryOutbox, useOutbox } from "./conversation/outbox";
 import { capabilitiesFor } from "./agentCapabilities";
@@ -101,8 +101,23 @@ async function untilSendEnabled(host: HTMLElement): Promise<void> {
 }
 
 
+import { OperatorMessageRow } from "./conversation/OperatorMessageRow";
+import { publishRenderedMessageRows } from "./conversation/renderedRows";
+
 function Harness({ file, active = true }: { file: FileEntry; active?: boolean }) {
   const entries = useOutbox(file.conversationId!);
+  const id = file.conversationId!;
+  const actions = useOutboxRowActions(id, entries);
+  const key = entries[0]?.id;
+  useEffect(() => {
+    if (!id.endsWith("-image-row") || !key) return;
+    publishRenderedMessageRows(id, [key]);
+    return () => publishRenderedMessageRows(id, []);
+  }, [id, key]);
+  if (id.endsWith("-image-row")) return <>
+    {key && <OperatorMessageRow conversationId={id} submissionId={key} entry={entries[0]!} actions={actions} />}
+    <ConversationComposer file={file} viewActive={active} />
+  </>;
   return <><OutboxBubbles cardId={file.conversationId!} entries={entries} /><ConversationComposer file={file} viewActive={active} /></>;
 }
 async function scenario(name: string, run: (fixture: Awaited<ReturnType<typeof mountScenario>>) => Promise<void>, fault: "lost" | "outage" = "lost") {
@@ -113,7 +128,7 @@ async function scenario(name: string, run: (fixture: Awaited<ReturnType<typeof m
 async function mountScenario(name: string, fault: "lost" | "outage") {
   const conversationId = `conversation-recovery-${name}`;
   const original = "Synthetic confirmed message";
-  const state = { sends: 0, lookups: 0, exposed: false, receipt: null as RuntimeReceipt | null,
+  const state = { bodies: [] as string[], sends: 0, lookups: 0, exposed: false, receipt: null as RuntimeReceipt | null,
     receipts: [] as RuntimeReceipt[], listeners: new Set<() => void>(),
     lookup: null as null | ((signal?: AbortSignal) => Promise<import("@/hooks/useRuntime").RuntimeAdmissionLookup>) };
   const view = { session: { conversationId, hostKind: "codex-app-server", host: "hosted", turn: "idle",
@@ -130,8 +145,10 @@ async function mountScenario(name: string, fault: "lost" | "outage") {
     },
     sendRuntimeMessage: async options => {
       state.sends += 1;
+      state.bodies.push(JSON.stringify(options));
       state.receipt = { operationId: "operation-recovery", conversationId, idempotencyKey: options.idempotencyKey,
         kind: "send", status: "delivered", text: options.text, at: new Date().toISOString(), revision: 3 };
+      if (name === "image-row" && state.sends === 2) return { ok: true, receipt: state.receipt, operationId: state.receipt.operationId };
       return fault === "outage" ? { ok: false, error: "runtime host is unavailable" } : new Promise(() => {});
     },
     lookupRuntimeAdmission: async (id, key, signal) => {
@@ -153,7 +170,7 @@ async function mountScenario(name: string, fault: "lost" | "outage") {
     render();
   };
   render(); await untilSendEnabled(host);
-  if (name === "attachment") {
+  if (name === "attachment" || name === "image-row") {
     const input = host.querySelector("textarea")!;
     const propsKey = Object.keys(input).find(key => key.startsWith("__reactProps$"))!;
     const props = (input as unknown as Record<string, { onPaste(event: unknown): void }>)[propsKey]!;
@@ -269,6 +286,26 @@ test("a retained attachment receives the canonical receipt in storage and in its
     await fixture.delivered();
     expect(await composerSubmissionPayloads.restore({ conversationId: fixture.conversationId, key: fixture.key })).toBeNull();
     expect((fixture.host.querySelector("textarea") as HTMLTextAreaElement).value).toBe("Later attachment draft");
+  });
+});
+
+test("the feed recovers a timed-out image under its original key after an authoritative negative lookup", async () => {
+  await scenario("image-row", async fixture => {
+    const { state, host, key, conversationId } = fixture;
+    fixture.remount();
+    await until(() => Boolean(host.querySelector("[data-outbox-check]")));
+    expect(host.querySelector("[data-outbox-retry]")).toBeNull();
+    expect(state.sends).toBe(1);
+    state.lookup = async () => ({ outcome: "not-executed" });
+    flushSync(() => host.querySelector<HTMLButtonElement>("[data-outbox-check]")!.click());
+    await until(() => Boolean(host.querySelector("[data-outbox-retry]")));
+    expect(state.sends).toBe(1);
+    flushSync(() => host.querySelector<HTMLButtonElement>("[data-outbox-retry]")!.click());
+    await until(() => state.sends === 2);
+    expect(JSON.parse(state.bodies[0]!).images).toHaveLength(1);
+    expect(JSON.parse(state.bodies[1]!)).toEqual(JSON.parse(state.bodies[0]!));
+    expect(state.receipt?.idempotencyKey).toBe(key);
+    await until(() => readOutbox(conversationId)[0]?.state === "delivered");
   });
 });
 

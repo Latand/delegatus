@@ -155,13 +155,13 @@ describe("createKaraoke (#1022)", () => {
 describe("karaokeRoots (#1022)", () => {
   test("collects the follow-on blocks of the same answer and stops at the next one", () => {
     const feed = render(`
-      <div data-feed-kind="prose"><div data-tts-message="claude:1700">
+      <div data-feed-kind="answer"><div data-tts-message="claude:1700">
         <button data-tts-trigger></button><div data-tts-body id="a">First block.</div>
       </div></div>
-      <div data-feed-kind="prose"><div data-tts-message="claude:1700">
+      <div data-feed-kind="answer"><div data-tts-message="claude:1700">
         <div data-tts-body id="b">Same answer, second block.</div>
       </div></div>
-      <div data-feed-kind="prose"><div data-tts-message="claude:1800">
+      <div data-feed-kind="answer"><div data-tts-message="claude:1800">
         <button data-tts-trigger></button><div data-tts-body id="c">A different answer.</div>
       </div></div>
     `);
@@ -175,10 +175,10 @@ describe("karaokeRoots (#1022)", () => {
      part of the answer above it. */
   test("a neighbouring answer with no control of its own is not absorbed", () => {
     const feed = render(`
-      <div data-feed-kind="prose"><div data-tts-message="claude:1700">
+      <div data-feed-kind="answer"><div data-tts-message="claude:1700">
         <button data-tts-trigger></button><div data-tts-body id="a">First block.</div>
       </div></div>
-      <div data-feed-kind="prose"><div data-tts-message="codex:1900">
+      <div data-feed-kind="answer"><div data-tts-message="codex:1900">
         <div data-tts-body id="d">A different, unspeakable answer.</div>
       </div></div>
     `);
@@ -188,7 +188,7 @@ describe("karaokeRoots (#1022)", () => {
   });
 
   test("a control with no rendered body of its own maps nothing", () => {
-    const feed = render(`<div data-feed-kind="prose"><div data-tts-message="claude:1700"><button data-tts-trigger></button></div></div>`);
+    const feed = render(`<div data-feed-kind="answer"><div data-tts-message="claude:1700"><button data-tts-trigger></button></div></div>`);
     expect(karaokeRoots(feed.querySelector("[data-tts-trigger]")!)).toEqual([]);
   });
 });

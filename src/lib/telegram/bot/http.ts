@@ -53,6 +53,8 @@ const STATUS: Record<TelegramBotErrorCode, number> = {
   storage_unsafe: 500,
   intake_not_owner_group: 403,
   intake_unavailable: 409,
+  secret_order_refused: 403,
+  secret_order_chat_refused: 403,
 };
 
 /** The global service may belong to another compiled route's module graph. */

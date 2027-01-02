@@ -1,7 +1,7 @@
 "use client";
 
 import {
-  Activity, AudioLines, ChevronDown, ChevronLeft, ChevronRight, ChevronUp, CircleArrowUp, Compass, LifeBuoy,
+  Activity, AudioLines, CalendarDays, ChevronDown, ChevronLeft, ChevronRight, ChevronUp, CircleArrowUp, Compass, LifeBuoy,
   ListChecks, LogOut, Power, QrCode, Route, Settings, Users, type LucideIcon,
 } from "lucide-react";
 import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
@@ -130,6 +130,10 @@ function StopAllRow() {
   );
 }
 
+function mayReadYear(team: ReturnType<typeof useTeamView>) {
+  return team?.mode === "solo" || team?.me?.role === "owner";
+}
+
 /** The desktop panel's contents; the trigger and the dismissal stay with the rail's header. */
 export function HeaderMenuPanel({ project, onClose }: { project: string | null; onClose: () => void }) {
   const { t } = useLocale();
@@ -139,7 +143,7 @@ export function HeaderMenuPanel({ project, onClose }: { project: string | null; 
   const teamMe = team?.mode === "team" ? team.me : null;
   const act = (run: () => void) => () => { onClose(); run(); };
   const sectionCount = settingsSectionsOf(HEADER_LAYOUTS.desktop).length;
-  const helpItems = HEADER_LAYOUTS.desktop.rows.flatMap((row) => (row.kind === "fold" ? row.items : []));
+  const helpItems = HEADER_LAYOUTS.desktop.rows.flatMap((row) => (row.kind === "fold" ? row.items : [])).filter(item => item !== "year" || mayReadYear(team));
 
   return (
     <MemoryReadingProvider project={project}>
@@ -174,6 +178,7 @@ export function HeaderMenuPanel({ project, onClose }: { project: string | null; 
           <div role="group" aria-label={t("headerMenu.help")}>
             <button type="button" data-rail-menu-setup-guide="" className={`${ROW} ${WITHIN}`} onClick={act(() => openOnboarding("guide"))}><Icon icon={Compass} /><Title>{t("onboarding.menu.guide")}</Title></button>
             <button type="button" data-rail-menu-interface-walk="" className={`${ROW} ${WITHIN}`} onClick={act(startInterfaceWalk)}><Icon icon={Route} /><Title>{t("onboarding.menu.walk")}</Title></button>
+            {helpItems.includes("year") && <a href="/year" data-rail-menu-year="" className={`${ROW} ${WITHIN}`}><Icon icon={CalendarDays} /><Title>{t("year.title")}</Title></a>}
           </div>
         ) : null}
         <StopAllRow />
@@ -239,7 +244,9 @@ function PhoneMenu({ title, project, nav, create = [], board, rules = [], onClos
   const team = teamMobileMenuEntry(t, nav);
   const update = selfUpdateMobileMenuEntry(t, close);
   const sectionCount = settingsSectionsOf(HEADER_LAYOUTS.phone).length;
-  const helpItems = [guide, walk].filter((entry): entry is Extract<MobileMenuEntry, { kind: "row" }> => entry?.kind === "row");
+  const showYear = mayReadYear(useTeamView({ load: false }));
+  const year: MobileMenuEntry = { kind: "row", key: "year", icon: glyph(CalendarDays), label: t("year.title"), onSelect: () => nav.leave("/year") };
+  const helpItems = [guide, walk, showYear ? year : null].filter((entry): entry is Extract<MobileMenuEntry, { kind: "row" }> => entry?.kind === "row");
 
   const backRow = (label: string): MobileMenuEntry => ({
     kind: "custom",

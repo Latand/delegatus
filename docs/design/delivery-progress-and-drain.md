@@ -1263,7 +1263,12 @@ has its ending outside the request:
   preflight and its reservation is recorded `switching-accounts` before its
   ending is awaited, so the accepted send has its record during the lock wait;
   a written ending settles it `failed`, a refused one keeps the recorded hold
-  (round 8). The commit fails a held injection with the
+  (round 8). The request then answers 503 with the operation id and an
+  unconfirmed delivery (#4889): an injection is reported accepted only after
+  its writer acknowledged it. A resend of the same key while the switch is
+  pending names that same operation: unconfirmed while its reservation is
+  unsettled, its recorded ending once it settled. Changed text under a failed
+  key is refused with nothing reserved. The commit fails a held injection with the
   injection reason (`registry.ts:1446`, `NOT_CARRIED_DELIVERY_REASONS`), and a
   rollback returns it to its own thread, so it is never replayed into the
   successor's. The first revision's extra drain guard for this case is cut: it

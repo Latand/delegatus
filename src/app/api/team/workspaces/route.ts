@@ -1,6 +1,6 @@
 import { NextResponse, type NextRequest } from "next/server";
 
-import { workspaceScope } from "@/lib/team/workspaceAccess";
+import { managedWorkspaceIds, projectReach, workspaceScope } from "@/lib/team/workspaceAccess";
 import type { WorkspacesView } from "@/lib/team/contract";
 import { crossOrigin, readJson, requireMember, requireOwner, teamErrorResponse, teamJson } from "@/lib/team/http";
 import { existingTeamStore } from "@/lib/team/store";
@@ -11,7 +11,7 @@ export const dynamic = "force-dynamic";
 
 /** The workspaces (docs/design/workspaces.md §13.3), for anyone signed in;
     `?catalog=1` adds every project the installation knows, for the pages that
-    place them. A solo install answers `mode: "solo"` and creates nothing. */
+    place them, named in the reader's `locale`. A solo install answers `mode: "solo"` and creates nothing. */
 export async function GET(req: NextRequest): Promise<NextResponse> {
   const rejection = crossOrigin(req);
   if (rejection) return rejection;
@@ -24,13 +24,16 @@ export async function GET(req: NextRequest): Promise<NextResponse> {
     const scope = workspaceScope(store, authed.live.member.id);
     const view: WorkspacesView = {
       mode: "team",
+      reader: { id: authed.live.member.id, role: authed.live.member.role },
       canManage: authed.live.member.role === "owner",
-      managedWorkspaceIds: scope.workspaces.filter(workspace => ["owner", "manager"].includes(scope.role(workspace.id))).map(workspace => workspace.id),
+      managedWorkspaceIds: managedWorkspaceIds(scope),
       workspaces: scope.workspaces,
+      reach: projectReach(scope),
     };
     if (req.nextUrl.searchParams.get("catalog") === "1") {
-      const catalog = workspaceCatalog(options);
-      view.catalog = { ...catalog, projects: catalog.projects.filter(row => scope.access(row.project) !== "none") };
+      const locale = req.nextUrl.searchParams.get("locale");
+      view.catalog = workspaceCatalog({ resolve: options.resolve, ...(locale === "en" || locale === "uk" ? { locale } : {}),
+        placed: scope.workspaces.flatMap(workspace => workspace.projects), visible: project => scope.access(project) !== "none" });
     }
     return teamJson(view);
   } catch (error) {

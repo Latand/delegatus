@@ -8,7 +8,7 @@ import { sameMessageOrigin } from "./messageOrigin";
 import { operatorArrivals, type Recipient } from "./operatorMessageArrival";
 import { withOperatorJournal } from "./operatorMessageJournal";
 import type { ArrivalProof, OperatorMessage, OperatorMessageReference, OperatorMessageState } from "./operatorMessageState";
-import { lookupOriginalSend, SEND_DISCARDED_REASON, sendSettlementDue } from "./sendSettlement";
+import { deliveredProgressReceipt, lookupOriginalSend, SEND_DISCARDED_REASON, sendSettlementDue } from "./sendSettlement";
 import { structuredContentDigest } from "./structuredContent";
 
 interface Attempt {
@@ -16,6 +16,7 @@ interface Attempt {
   owner?: DeliveryOperationOwner;
   held?: HeldDelivery;
   target?: Recipient;
+  redirected?: true;
   conversationId: string;
 }
 
@@ -35,11 +36,32 @@ export function operationConversation(registry: AgentRegistry, id: string): stri
   return conversation && resolveConversationAlias(snapshot, conversation);
 }
 
+/** The words an operation was admitted with, in full. The runtime journal
+ * keeps only a bounded summary of them on its receipts. Null when the registry
+ * no longer holds them (a discarded send gives its words up). */
+export function operationText(registry: AgentRegistry, id: string): string | null {
+  if (!id || Object.hasOwn(Object.prototype, id)) return null;
+  const snapshot = registry.deliverySnapshotForOperation(id, { recipientEvidence: true });
+  const held = Object.values(snapshot.heldDeliveries).find(d => d.command.operationId === id);
+  return (snapshot.deliveryOperationOwners[id]?.evidenceText ?? held?.text) || null;
+}
+
 function submission(registry: AgentRegistry, ref: OperatorMessageReference): Submission | null {
   const byId = ref.operationId ? registry.deliverySnapshotForOperation(ref.operationId, { recipientEvidence: true }) : null;
   const source = byId && ref.operationId ? byId.deliveryOperationOwners[ref.operationId]
     ?? Object.values(byId.heldDeliveries).find(d => d.command.operationId === ref.operationId) : undefined;
-  if (byId && (!source || ref.submissionId && source.clientMessageId !== ref.submissionId)) return null;
+  if (byId && !source) {
+    // Older builds dropped both rows. Only an exact operation in the
+    // requested conversation can fill this gap. Never bypass a conflicting
+    // key, a redirect or the normal authorization and second read below.
+    if (!ref.operationId || !ref.submissionId || !ref.conversationId?.startsWith("conversation_")
+      || seatChannelRecord(ref.operationId)) return null;
+    const file = registry.deliverySnapshotForMessageKey(ref.conversationId, ref.submissionId);
+    if (!file.conversations[ref.conversationId] || Object.keys(file.deliveryOperationOwners).length
+      || Object.keys(file.heldDeliveries).length) return null;
+    return { attempts: [{ id: ref.operationId, conversationId: ref.conversationId }], incomplete: true };
+  }
+  if (source && ref.submissionId && source.clientMessageId !== ref.submissionId) return null;
   const conversationId = source?.conversationId ?? ref.conversationId;
   const clientMessageId = source?.clientMessageId ?? ref.submissionId;
   if (!conversationId || !conversationId.startsWith("conversation_")) return null;
@@ -101,34 +123,41 @@ function submission(registry: AgentRegistry, ref: OperatorMessageReference): Sub
   if (link?.class === "channel") {
     incomplete = true;
     if (original && link.outcome === "redirected" && link.fromOperationId === root && link.fromConversationId === conversationId
-      && link.clientMessageId === clientMessageId && link.toOperationId && link.toConversationId && original.evidenceText
-      && original.contentDigest === structuredContentDigest({ text: original.evidenceText, images: [] })) {
+      && link.clientMessageId === clientMessageId && link.toOperationId && link.toConversationId && typeof original.evidenceText === "string") {
       const next = registry.deliverySnapshotForOperation(link.toOperationId, { recipientEvidence: true });
       const owner = next.deliveryOperationOwners[link.toOperationId];
+      // The channel drops its payload after admission. The reservation keeps
+      // the ordered image refs even when its text is cleared. Either end can
+      // supply them because both independent digests must match.
+      const images = reservation?.runtimeImages ?? (owner && next.heldDeliveries[owner.deliveryId]?.runtimeImages) ?? [];
       const text = seatRedirectNote(link.sentAt ?? link.at, link.revokedAt) + "\n" + original.evidenceText;
       const to = next.conversations[link.toConversationId];
       const generation = to?.generations.find(g => g.id === owner?.targetGenerationId);
       if (owner && generation && owner.conversationId === link.toConversationId && owner.command.operationId === link.toOperationId
         && owner.clientMessageId === seatRedirectKey(root) && owner.command.kind === "send" && !owner.retryOfOperationId
         && sameMessageOrigin(owner.command.origin, command.origin) && owner.evidenceText === text
-        && owner.contentDigest === structuredContentDigest({ text, images: [] }) && !owner.terminalReason?.startsWith(MIGRATION_DELIVERY_CANCELLATION_PREFIX)
-        && owner.terminalReason !== SEND_DISCARDED_REASON) attempts.push({ id: link.toOperationId, owner, conversationId: to!.id,
+        && (original.evidenceText || images.length)
+        && original.contentDigest === structuredContentDigest({ text: original.evidenceText, images })
+        && owner.contentDigest === structuredContentDigest({ text, images }) && !owner.terminalReason?.startsWith(MIGRATION_DELIVERY_CANCELLATION_PREFIX)
+        && owner.terminalReason !== SEND_DISCARDED_REASON) attempts.push({ id: link.toOperationId, owner, redirected: true, conversationId: to!.id,
           target: { engine: to!.engine, path: generation.path, session: generation.id } });
     }
   }
   return { attempts, incomplete };
 }
 
-function openAttempt(registry: AgentRegistry, attempt: Attempt, progress?: DeliveryProgressRecord): OperatorMessageState {
+function openAttempt(registry: AgentRegistry, attempt: Attempt, progress?: DeliveryProgressRecord, status?: "delivering"): OperatorMessageState {
   const { owner, held, id } = attempt;
   if (owner?.terminalState || held?.state === "delivered" || held?.state === "failed"
     || !held && !owner?.retryOfOperationId && !owner?.directAdmission
-    || sendSettlementDue(id, { registry })) return unknown;
+    || sendSettlementDue(id, { registry }, status)) return unknown;
   const source = owner ?? held!;
   if (progress?.operationId === id && progress.conversationId === source.runtimeConversationId
     && progress.originalKey === source.clientMessageId && progress.kind === source.command.kind
     && Date.parse(progress.updatedAt) >= Date.parse(source.createdAt)) {
     if (progress.terminal) return unknown;
+    if (progress.waitReason === "awaiting-orchestrator") return { state: "accepted", wait: progress.waitReason };
+    if (progress.waitReason === "recovering-host") return { state: "accepted", wait: "recovering-host" };
     if (progress.waitReason === "awaiting-turn" && !progress.stalledSince
       && !progress.wakeLostAt && Date.parse(progress.updatedAt) <= Date.now()
       && (progress.nextWakeAt ? Date.parse(progress.nextWakeAt) > Date.now()
@@ -142,7 +171,8 @@ function openAttempt(registry: AgentRegistry, attempt: Attempt, progress?: Deliv
 /** Read the primary receipt twice around asynchronous recipient IO. A change
  * invalidates the answer, including a retry admitted under the original key. */
 export async function operatorMessageDelivery(registry: AgentRegistry, refs: OperatorMessageReference[],
-  options: { authorize?: (id: string) => Promise<boolean>; poll?: boolean; arrivals?: typeof operatorArrivals } = {}): Promise<OperatorMessage[]> {
+  options: { authorize?: (id: string) => Promise<boolean>; poll?: boolean; arrivals?: typeof operatorArrivals;
+    expectedRedirect?: { operationId: string; conversationId: string } } = {}): Promise<OperatorMessage[]> {
   const page = refs.slice(0, 64);
   const answers: OperatorMessage[] = page.map(ref => ({ ...ref, ...unknown }));
   if (!page.length) return answers;
@@ -156,7 +186,13 @@ export async function operatorMessageDelivery(registry: AgentRegistry, refs: Ope
 
   async function collect(): Promise<OperatorMessage[]> {
     const read = (ref: OperatorMessageReference) => {
-      try { return submission(registry, ref); } catch { return null; }
+      try {
+        const result = submission(registry, ref);
+        const expected = options.expectedRedirect;
+        if (expected && !result?.attempts.some(a => a.redirected && a.id === expected.operationId
+          && a.conversationId === expected.conversationId)) return null;
+        return result;
+      } catch { return null; }
     };
     await registry.prepareRecoveryIndexes(signal);
     signal.throwIfAborted();
@@ -185,7 +221,7 @@ export async function operatorMessageDelivery(registry: AgentRegistry, refs: Ope
     if (options.authorize) for (const id of recipients) if (!await options.authorize(id)) return answers;
     if (signal.aborted) return answers;
     const progress = readDeliveryProgress(attempts.map(a => a.id));
-    return withOperatorJournal(registry.filename, facts => {
+    return withOperatorJournal(registry.filename, (facts, journalDb) => {
       const resultPage = [...answers];
       for (const [index, prior] of before.entries()) {
         if (!prior || JSON.stringify(prior) !== JSON.stringify(read(page[index]!))) continue;
@@ -195,10 +231,21 @@ export async function operatorMessageDelivery(registry: AgentRegistry, refs: Ope
           const proof = journal.nativeArrival === undefined ? arrivals.get(id)
             : journal.nativeArrival ? "codex-queue" : undefined;
           if (journal.conflict || (journal.refusal && proof)) return null;
-          if (proof) return { state: "confirmed", proof };
+          const redirect = attempt.redirected ? { redirected: true as const } : {};
+          if (proof) return { state: "confirmed", proof, ...redirect };
+          const source = owner ?? held;
+          const arrival = deliveredProgressReceipt(id, progress.get(id), journalDb);
+          if (arrival && arrival.conversationId === attempt.conversationId
+            && arrival.clientMessageId === (source?.clientMessageId ?? page[index]!.submissionId)
+            && (!source || (source.runtimeConversationId === arrival.conversationId && source.command.kind === arrival.kind
+              && (owner?.terminalState ?? held?.state) === "delivered" && !owner?.directAdmission
+              && Date.parse(arrival.settledAt!) >= Date.parse(source.createdAt)))) {
+            return journal.refusal || journal.nativeArrival === false ? unknown : { state: "confirmed", proof: "delivery-progress", ...redirect };
+          }
+          if (!source) return unknown;
           if (journal.refusal && options.poll) return unknown;
           if (journal.refusal) return { state: "lost", proof: journal.refusal };
-          return journal.closed ? unknown : openAttempt(registry, attempt, progress.get(id));
+          return journal.closed ? unknown : openAttempt(registry, attempt, progress.get(id), journal.status);
         });
         const result = outcomes.includes(null) ? unknown
           : outcomes.find(s => s?.state === "confirmed") ?? outcomes.find(s => s?.state === "accepted")

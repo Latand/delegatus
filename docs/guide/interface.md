@@ -131,10 +131,12 @@ then an Archive fold, each section with its count.
 - **A project row.** Its name, how many items wait on you, how many agents
   are working and how long ago something last happened. "Working" counts
   agents whose turn is running right now, the same rule the board uses.
-- **The system block.** Below the list, one line each for free memory and
-  swap, every account with what is left of its weekly limit, Copilot and
-  Telegram. **Windows + priority** in its header adds each account's plan and
-  every window with its reset time and the service priority readings.
+- **The system block.** Below the list, every account with what is left of its
+  weekly limit, Copilot and Telegram, then one line each for RAM, CPU and
+  swap. An account's name opens the accounts window with each plan and every
+  window's reset time; its percentage opens the chart. The RAM, CPU and swap
+  lines open the running agent sessions, where you can stop one, the
+  background work and the kept worktrees.
 - **Low disk.** A "Disk" line shows free space and names what takes the most
   room. New lanes wait while it is critically low.
 

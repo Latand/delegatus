@@ -477,8 +477,17 @@ computes the delta locally (`<installed>` is the installed release's SHA):
 The poll is `ls-remote` alone; the fetch happens only when something is new.
 A tip that is an ancestor of the installed release (it is ahead) is reported as
 `up-to-date` with "Ahead of origin/main by N". A tip that neither contains nor
-is contained by it is `update-available` with "Diverged" in the summary;
-the update still checks out the exact tip.
+is contained by it is `update-available` with "Diverged" in the summary.
+
+**The offered revision is the newest green one** (owner request 2026-11-22).
+With a GitHub remote, the check walks the branch's first-parent revisions
+from the tip back (at most `GREEN_SCAN_LIMIT`, 8; `src/lib/selfUpdate/git.ts`)
+and offers the newest one whose CI passes Update's own policy (the branch's
+required checks, `manual-update` in `green.ts`). Red and unfinished revisions
+are skipped. The walk never goes past a revision that would drop installed
+history, and stops at a verdict GitHub could not give; with no green revision
+it offers the tip, and the Update admission names the failing checks. The
+commit list, count and changelog delta run up to the offered revision.
 
 **Changelog delta.** Parse both files into `{ heading, sections: { type,
 items[] } }` where an item is its bullet text joined to one line. The delta is
@@ -505,8 +514,8 @@ stopping at the first failure, never starting or stopping a process
 
 | step | command (cwd) | done when |
 | --- | --- | --- |
-| fetch | `git fetch --no-tags <remote> +refs/heads/<branch>:refs/self-update/tip` (checkout) | exit 0 and `git rev-parse refs/self-update/tip` equals the target recorded at update start; else failed with "The remote moved since the last check. Check again." |
-| checkout | `git worktree add --detach <release> <target sha>` (checkout); when `<release>` exists from an earlier attempt, `git checkout --detach <target sha>` (release) | exit 0 |
+| fetch | `git fetch --no-tags <remote> +refs/heads/<branch>:refs/self-update/tip` (checkout) | exit 0 and the target recorded at update start is `refs/self-update/tip` or its ancestor (`git merge-base --is-ancestor`); else failed with "The remote moved since the last check. Check again." |
+| checkout | `git worktree add --detach <release> <target sha>` (checkout); when `<release>` exists from an earlier attempt and holds nothing unproven, `git checkout --detach <target sha>` (release). A refusal to reuse that directory fails the step with its own reason, never as a command exit | exit 0 |
 | install | `<bun> install --frozen-lockfile` (release) | exit 0 |
 | build | `<bun> run build` (release) | exit 0 (`next build --webpack && bun scripts/build-mcp.ts`) |
 | ready | `git rev-parse HEAD` in `<release>` equals target and `<release>/.next/BUILD_ID` is readable; then `release.json` is published | both true |

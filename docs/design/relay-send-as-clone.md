@@ -290,7 +290,7 @@ uses its own fresh key (`service.ts:784`) and part 0.
 |---|---|
 | 200, `replayed` either way | `sent` |
 | 401, 403, 404, 409 `clone_inactive` / `clone_not_in_chat`, 422, 426, 503; 400 / 413 payload refusals; connection never opened | `refused`, **fall back** to the bot path. Codes: 401 and 403 → `chat_not_allowed`; 404 and both 409s → `bot_not_in_chat`; 422 and other 400 / 413 → `bad_request`; `format_invalid` and `text_too_long` keep their names; 426 and 503 → `telegram_failed`; no connection → `network_failed`. 426 also marks the directory unsupported. |
-| 429 `rate_limited` | `refused`, **no fallback**: `rate_limited` with `retryAfterSeconds` (a retryable code, `contracts.ts:72-74`) |
+| 429 `rate_limited` with proven non-delivery | Wait for the requested interval and retry the same part and key within the part deadline. Return `rate_limited` with `retryAfterSeconds` if the wait cannot fit. No bot fallback. |
 | 409 `send_in_progress`; 500; transport failure after sending | retry the same key while the part budget lasts, then `uncertain` |
 | 409 `send_uncertain`, 409 `idempotency_conflict`, budget spent | `uncertain` → `send_uncertain` |
 
@@ -298,16 +298,13 @@ Every answer in the fallback row proves Celestia posted nothing (P5), so a bot
 may post the message without a duplicate. The rule in one line: **fall back
 whenever the key is unused, except on a rate limit; stop on any uncertainty.**
 
-**Rate limits: refuse, never queue, never drop.** A rate-limited clone send is
-refused to its caller with the wait. Agents already retry `rate_limited`. A
-bridge report records it on its row as a failed copy with a retryable code,
-and the seat's replay under the same report key re-sends it
-(`bindings.ts:3802-3806`), as for a Bot API 429 today. Falling back to a bot on
-a rate limit is left out on purpose: the poster's identity in a chat would then
-depend on load, and the partner's per-pairing volume bound would stop bounding
-anything. A part refused mid-message after earlier parts went out is the
-existing `send_partial` with the posted ids. Volume today is well inside the
-limit (the partner saw at most 15 publishes a minute in one chat).
+**Rate limits.** The sender waits asynchronously for Relay's `retry_after_s`
+or the forwarded Telegram `retry_after` in seconds. Each retry checks current
+authority again. The caller advances only after the current part has a receipt.
+A pending, taken or uncertain key stops the send. A later refusal cannot settle
+an earlier lost response. If the deadline prevents retry, the text caller
+reports `rate_limited` on the first part or `send_partial` with the confirmed
+message ids after a prefix.
 
 ### 7. Journal, references, publication
 

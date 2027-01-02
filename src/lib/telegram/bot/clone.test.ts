@@ -16,7 +16,7 @@ import { refreshRelayDescriptorFeatures } from "@/lib/externalRelay/poller";
 import { updateRelayStore } from "@/lib/externalRelay/store";
 import * as knownRelays from "@/lib/externalRelay/knownRelays";
 import { TelegramBotService, productionTelegramBotDependencies } from "./service";
-import { FakeBotTransport, fakeBotToken, ok } from "./fakeTransport";
+import { FakeBotTransport, fakeBotToken, ok, unreachable } from "./fakeTransport";
 import { outboundState } from "./outbound";
 import { telegramBotTokenPath } from "./transport";
 import type { ClonePostingPort } from "./clone";
@@ -195,6 +195,26 @@ test.each(["unused", "uncertain", "received"] as const)("the other private desti
   expect(new Set(sends.map(send => send.client_key)).size).toBe(1);
   expect(bot.callsOf("sendMessage").map(call => call.params.chat_id)).toEqual(mode === "unused" ? [Number(id)] : []);
 });
+test("an uncertain first contact through a clone settles under its recorded key and lists the person only then", async () => {
+  const id = "700000105";
+  const contact = () => service.send({ conversationId: null, clientRequestId: "first-contact", text: "Fixture", ...service.agentDestination(id, { lookUp: true }) });
+  bot.handlers.getChat = () => ok({ id: Number(id), type: "private", first_name: "Fixture person" });
+  answer = () => ({ status: 409, body: { error: { code: "send_uncertain" } } });
+  await expect(contact()).rejects.toMatchObject({ code: "send_uncertain" });
+  expect(service.knownChatId(id)).toBeNull();
+  // A lookup that fails on the retry says nothing about the earlier attempt.
+  bot.script("getChat", unreachable("timed_out"));
+  await expect(contact()).rejects.toMatchObject({ code: "send_uncertain", message: expect.stringContaining("same clientRequestId") });
+  expect(store.sendRow("text:unidentified", "first-contact")?.state).toBe("pending");
+  expect(sends).toHaveLength(1);
+  answer = () => ({ body: cloneReceipt() });
+  expect(await contact()).toMatchObject({ messageIds: [101], sentBy: { name: "Report clone" } });
+  expect(sends).toHaveLength(2);
+  expect(sends[1]!.client_key).toBe(sends[0]!.client_key);
+  expect(store.chat(id)).toMatchObject({ title: "Fixture person", alias: null, postAllowed: true });
+  expect(await contact()).toMatchObject({ messageIds: [101], alreadySent: true });
+  expect(bot.callsOf("sendMessage")).toHaveLength(0);
+});
 test("a kicked receiving bot does not prevent an allowed private chat from using its valid clone route", async () => {
   const id = "700000103";
   store.recordLookedUpChat({ id: Number(id), type: "private" }, "kicked", new Date(now));
@@ -219,9 +239,10 @@ test("a kicked private receiving bot is ineligible for fallback after a clone re
   const id = "700000104";
   store.recordLookedUpChat({ id: Number(id), type: "private" }, "kicked", new Date(now));
   service.setChat(id, "fixture-kicked-refusal", true);
+  store.setReceiving("polling"); // The bot's own updates recorded the block, so it is current.
   answer = () => ({ status: 403, body: { error: { code: "chat_not_allowed", key_state: "unused" } } });
   await expect(service.send({ conversationId: null, clientRequestId: "kicked-refusal", chat: "fixture-kicked-refusal", text: "Fixture" }))
-    .rejects.toMatchObject({ code: "chat_not_allowed" });
+    .rejects.toMatchObject({ code: "bot_not_in_chat", message: expect.stringContaining("press Start"), extra: { refusals: [{ code: "chat_not_allowed" }, { code: "bot_not_in_chat" }] } });
   expect(sends).toHaveLength(1);
   expect(bot.callsOf("sendMessage")).toHaveLength(0);
 });
@@ -311,6 +332,28 @@ test("cache persistence failure after clone_not_in_chat still falls back and set
   answer = () => ({ body: cloneReceipt(999) });
   expect(await send()).toMatchObject({ alreadySent: true, messageIds: [201] });
   expect(sends).toHaveLength(1); expect(bot.callsOf("sendMessage")).toHaveLength(1);
+});
+test("a group answer retries only the limited part before continuing, including a following send", async () => {
+  const start = now, times: number[] = [];
+  port.send = (route, input, options) => sendAsClone(route.relay, route.targetId, input, { ...options,
+    now: () => now, sleep: async ms => { now += ms; } });
+  answer = () => {
+    times.push(now - start);
+    if (sends.length === 2) return { status: 429, body: { error: { code: "rate_limited", key_state: "unused", retry_after_s: 2 } } };
+    if (sends.length === 5) return { status: 429, body: { error: { code: "rate_limited" }, parameters: { retry_after: 3 } } };
+    return { body: cloneReceipt(100 + sends.length) };
+  };
+  const parts = ["a".repeat(4096), "b".repeat(4096), "end"];
+  const text = parts.join("");
+  expect(await send("ordered", text)).toMatchObject({ messageIds: [101, 103, 104], parts: 3 });
+  expect(await send("ordered", text)).toMatchObject({ alreadySent: true, messageIds: [101, 103, 104] });
+  expect(await send("following", "next")).toMatchObject({ messageIds: [106] });
+  expect(times).toEqual([0, 0, 2000, 2000, 2000, 5000]);
+  expect(sends.map(part => part.text)).toEqual([parts[0], parts[1], parts[1], parts[2], "next", "next"]);
+  expect(sends[2]).toEqual(sends[1]);
+  expect(sends[5]).toEqual(sends[4]);
+  expect(new Set(sends.map(part => part.client_key)).size).toBe(4);
+  expect(bot.callsOf("sendMessage")).toHaveLength(0);
 });
 test("429 refuses with a wait, releases only the unsent claim, and the same key later sends", async () => {
   answer = () => ({ status: 429, body: { error: { code: "rate_limited", retry_after_s: 7 } } });

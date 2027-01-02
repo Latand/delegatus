@@ -10,6 +10,7 @@ import { captureProcessIdentity, processIdentityMayRun } from "@/lib/processIden
 import type { RuntimeEventInput, RuntimeOperationResult, RuntimeSocketRequest } from "@/lib/runtime/contracts";
 import { RuntimeHost } from "@/runtime-host/host";
 import { RuntimeJournal } from "@/runtime-host/journal";
+import { seedForgeCommitAccount } from "@/test-helpers/forgeCommitAccount";
 
 /** Private journal and socket. The fixture answers the RPC after the journal
  * has recorded it, with an optional held acknowledgement. It runs no delivery
@@ -151,6 +152,8 @@ export async function withControllerAuditState(audit: () => Promise<void>) {
   const previousState = process.env.LLV_STATE_DIR;
   const state = fs.mkdtempSync(path.join(process.env.TMPDIR!, "controller-audit-state-"));
   process.env.LLV_STATE_DIR = state;
+  // Agent commits take the owner's forge identity (#4516); the fresh root needs the one the engine fixture seeds.
+  seedForgeCommitAccount(state);
   let registry: InstanceType<typeof AgentRegistry> | undefined;
   try {
     registry = new AgentRegistry();

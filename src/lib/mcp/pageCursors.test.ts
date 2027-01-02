@@ -6,8 +6,28 @@ import { fileURLToPath } from "node:url";
 import { runAsMcpHttpCaller } from "./callerContext";
 import type { McpToolService, McpToolName, McpToolResult } from "./server";
 import { McpPageCursorStore, MCP_CURSOR_TTL_MS, mcpPageCursorStore, withMcpPageCursors } from "./pageCursors";
+import { CURATION_TURN_LIMIT_MS } from "@/lib/memory/roleTypes";
 
 const payload = (result: McpToolResult) => result as unknown as Record<string, unknown>;
+
+test("curator continuations last for a scheduled turn while other tools keep their expiry", async () => {
+  let now = 0;
+  const service = withMcpPageCursors({ async callTool(toolName, args) {
+    return { ok: true, toolName: toolName as McpToolName, clientRequestId: null, replayed: false,
+      cursor: args.cursor ? null : "upstream-state", resumed: args.cursor === "upstream-state" };
+  } }, new McpPageCursorStore({ now: () => now }));
+  const call = (toolName: string, cursor?: unknown) => service.callTool(toolName, { cursor }).then(payload);
+  const curator = await call("curate_rules"), other = await call("list_tasks");
+
+  now = MCP_CURSOR_TTL_MS;
+  expect(await call("list_tasks", other.cursor)).toMatchObject({ cursorReset: true, resumed: false });
+  expect(await call("curate_rules", curator.cursor)).toMatchObject({ cursor: null, resumed: true });
+
+  now = CURATION_TURN_LIMIT_MS - 1;
+  expect(await call("curate_rules", curator.cursor)).toMatchObject({ resumed: true });
+  now++;
+  expect(await call("curate_rules", curator.cursor)).toMatchObject({ cursorReset: true, resumed: false });
+});
 
 test("search page state round-trips through a short caller-bound handle", async () => {
   const upstream = Buffer.from(JSON.stringify({ query: "quartz", state: "s".repeat(550) })).toString("base64url");
@@ -152,7 +172,11 @@ test("upstream cursor state that looks like a commit hash round-trips byte for b
 test("the declared cursor families cover every public cursor input", async () => {
   const { TOOL_INPUT_SCHEMAS } = await import("./server");
   const { MCP_PAGE_CURSOR_TOOLS } = await import("./pageCursors");
-  const discovered = Object.entries(TOOL_INPUT_SCHEMAS).filter(([, schema]) => "cursor" in schema.shape).map(([name]) => name);
+  // The recorded check uses a numeric offset into the receipt log.
+  expect(TOOL_INPUT_SCHEMAS.recorded_check.parse({ action: "read", clientRequestId: "offset", cursor: "7" })).toMatchObject({ cursor: 7 });
+  const discovered = Object.entries(TOOL_INPUT_SCHEMAS)
+    .filter(([name, schema]) => name !== "recorded_check" && "cursor" in schema.shape)
+    .map(([name]) => name);
   expect([...MCP_PAGE_CURSOR_TOOLS].sort()).toEqual([...discovered, "relay_service_tools"].sort());
 });
 
@@ -207,7 +231,7 @@ for (const [tool, field] of families) test(`${tool}/${field}: round-trip, caller
   const expiryHandle = expiryFirst[field];
   // The same retained handle resumes before expiry, with no intervening insertions.
   expect(await expiryCall({ query: "one", cursor: expiryHandle })).toMatchObject({ rows: ["private-state-one"] });
-  expiryNow += MCP_CURSOR_TTL_MS;
+  expiryNow += tool === "curate_rules" ? CURATION_TURN_LIMIT_MS : MCP_CURSOR_TTL_MS;
   const expired = await expiryCall({ query: "one", cursor: expiryHandle });
   expect(expired).toMatchObject({ ok: true, cursorReset: true, rows: ["first"] });
   expect(JSON.stringify(expired)).not.toContain("private-state-one");
@@ -283,7 +307,7 @@ test("nested relay tool cursors bind caller and subtool, retain empty continuati
   expect(await call("one", {}, (held.results as Array<Record<string, unknown>>)[0]!.next_cursor)).toMatchObject({ cursorReset: true });
 });
 
-test("relay pages correlate full original arguments before displayed ids are shortened", async () => {
+test("relay pages correlate full original arguments and return them exactly", async () => {
   const { createMcpToolService, MemoryMcpReceiptStore, MCP_TOOL_NAMES } = await import("./server");
   const ids = ["a".repeat(64), "a".repeat(8) + "b".repeat(56)];
   const received: Array<Record<string, unknown>> = [];
@@ -300,9 +324,9 @@ test("relay pages correlate full original arguments before displayed ids are sho
   const first = await call(ids.map(id => ({ tool: "read", arguments: { id } })));
   const rows = first.results as Array<Record<string, unknown>>;
   expect(rows.map(row => row.next_cursor)).toEqual([expect.any(String), expect.any(String)]);
-  expect(rows[0]!.arguments).toMatchObject({ id: "aaaaaaaa" });
-  expect(rows[1]!.arguments).toMatchObject({ id: "aaaaaaaa" });
-  expect((rows[0]!.arguments as Record<string, unknown>).id).toBe((rows[1]!.arguments as Record<string, unknown>).id);
+  // Relay results preserve both full ids even when their short prefixes match.
+  expect(rows.map(row => (row.arguments as Record<string, unknown>).id)).toEqual(ids);
+  expect(rows[0]!.next_cursor).not.toBe(rows[1]!.next_cursor);
   const next = await call(rows.map((row, index) => ({ tool: "read", arguments: { id: ids[index]! }, cursor: row.next_cursor as string })));
   expect(next.results).toHaveLength(2);
   expect((next.results as Array<Record<string, unknown>>).map(row => row.page_of)).toEqual(rows.map(row => row.next_cursor));

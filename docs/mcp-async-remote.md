@@ -12,7 +12,7 @@ Retrying a passed stage retains its accepted attempt and records pending head ve
 
 Publication also retains its original admission fence. A durable control token changes on pause and resume, so a pause supersedes queued and running work even when the lane returns to the same state under an unchanged clock. Takeover completion and its journal entry commit atomically with the ownership transfer; a restart sees that completed outcome. A fresh explicit publication may retry a settled failure while replaying pending or running work. Lock-admission failures settle the original operation and journal under its ID and ownership fence. Review retry teardown runs in the continuation outside the request lease. A cancelled takeover preserves the newer lane state and detail. Review-head backoff keeps its durable wait and uses a delayed tick; a held settlement lock also schedules a delayed retry. Automatic build, managed deployment and restart-request admission recheck the enabled switch and current update/restart activity after asynchronous observations.
 
-`request_attention` retains its default browser-arrival contract. `waitFor: "accepted"` returns after durable acceptance with `accepted: true`, a current arrival state and `handoff: null`; the arrival field describes the acceptance snapshot.
+`request_attention` raises a notice and moves no view. It answers once the notice is recorded, with `delivered: "notice"`, `viewMoved: false` and `handoff: null`; `waitFor` is accepted from older callers and changes nothing.
 
 ## Measurement
 

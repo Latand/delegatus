@@ -6,7 +6,7 @@ import { captureProcessIdentity, processIdentityStatus, type ProcessIdentity } f
 import { statePath } from "@/lib/configDir";
 import { captureProcessTree, signalProcessGroup } from "@/lib/processGroup";
 import { bindHostExitWriter, discardHostExitWriter, readHostExit, readHostExitSpool, reclaimHostExit, recordHostExit, recordHostStop } from "./hostExit";
-import { beforeStructuredSetupExecOffLoop, recordStructuredSetupCleanupCovered, recordStructuredSetupStartWithheld, retainStructuredSetupWaiterOffLoop, structuredSetupCustodyActive } from "./structuredSetupCustody";
+import { beforeStructuredSetupExecOffLoop, recordStructuredSetupCleanupCovered, recordStructuredSetupStartWithheld, retainStructuredSetupWaiterOffLoop, structuredSetupCustodyActive, structuredSetupWaiter } from "./structuredSetupCustody";
 
 /** Uses the serving interpreter and builtins only, including on installations
  * where the optional namespace launcher/Python is unavailable. */
@@ -185,6 +185,7 @@ export function spawnNativeWaitOwner(command: string, args: string[], options: S
     fs.rmSync(directory, { recursive: true, force: true });
   };
   return new Proxy(waiter, { get(target, key) {
+    if (key === structuredSetupWaiter) return waiterIdentity;
     if (key === "spawnReady") return spawnReady;
     if (key === "retainExit") return retainExit;
     if (key === "abortLaunch") return abortLaunch;

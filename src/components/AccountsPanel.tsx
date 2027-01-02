@@ -1,6 +1,6 @@
 "use client";
 
-import { Plus } from "lucide-react";
+import { ChartLine, Plus } from "lucide-react";
 import { createPortal } from "react-dom";
 import { createContext, forwardRef, useContext, useEffect, useLayoutEffect, useRef, useState } from "react";
 
@@ -18,11 +18,11 @@ import {
 import { consumePendingAccountPanel, onAccountPanelRequest } from "@/lib/accounts/openPanel";
 import { claudeTierDisplayName } from "@/lib/agent/models";
 import { type TFunction, useLocale } from "@/lib/i18n";
-import { handleOverlayEscape } from "@/lib/overlay";
 import { quotaAsEngineLimits, quotaReadingFromAccountLimits, reconcileQuotaReadings, type ReconciledQuota, type ReconciledQuotaWindow } from "@/lib/rateLimit";
 import { tierWindowKey, type EngineLimits, type TierWindowKey } from "@/lib/types";
 import { useIsMobile } from "@/hooks/useIsMobile";
 
+import { AccountsPanelShell, engineDisplay, LimitsCaption } from "./AccountsPanelShell";
 import { AccountRowOpening, revealRow } from "./AccountRowOpening";
 import { AccountSparkline, useWeeklySeries } from "./AccountSparkline";
 import { BurndownPanel } from "./BurndownPanel";
@@ -30,7 +30,7 @@ import { AccountSpendCredits, paidSpendingActive, showsCreditsBlock } from "./Ac
 import { AccountRemovalRefusal, liveWorkHref, refusalText } from "./AccountRemovalRefusal";
 import { AccountCleanupFailed, AccountCleanupResult, AccountRemovalSummary, ArchivePath, HiddenAccountOffer } from "./AccountRemovalSummary";
 import { AccountStatusDot, type AccountDotTone } from "./AccountStatusDot";
-import { ChevronDown, ChevronRight, Loader2, PencilLine, RotateCw, SquareTerminal, Trash2, X, Zap } from "./icons";
+import { ChevronDown, ChevronRight, EyeOff, Loader2, PencilLine, RotateCw, SquareTerminal, Trash2, Zap } from "./icons";
 import { AccountRowsSkeleton } from "./skeletons";
 import { receipts as tabReceipts, type ReceiptStore } from "./mobile/MobileReceipt";
 import { formatCheckedClock, formatQuotaAsOf, formatResetClock, windowLabel } from "./rateLimit";
@@ -45,10 +45,6 @@ const AUTH_HEALTH_KEY = {
   unknown: "accounts.auth.unknown",
   error: "accounts.auth.error",
 } as const satisfies Record<AccountAuthHealth, Parameters<TFunction>[0]>;
-
-function engineDisplay(engine: "claude" | "codex"): string {
-  return engine === "claude" ? "Claude" : "Codex";
-}
 
 function accountQuota(account: AccountOption, now: number) {
   return reconcileQuotaReadings(null, quotaReadingFromAccountLimits(account.limits), now);
@@ -373,7 +369,7 @@ function NoResetsFact({ account, facts }: { account: AccountOption; facts: RowFa
 }
 
 /** When the numbers were read, and the way to read them again. */
-function RefreshLine({ account, state, facts, receipts, engine, chart }: { account: AccountOption; state: EngineAccountsState; facts: RowFacts; receipts?: ReceiptStore; engine: "claude" | "codex"; chart?: RowSurface["chart"] }) {
+function RefreshLine({ account, state, facts, receipts, engine, chart, onChart }: { account: AccountOption; state: EngineAccountsState; facts: RowFacts; receipts?: ReceiptStore; engine: "claude" | "codex"; chart?: RowSurface["chart"]; onChart?: RowSurface["onChart"] }) {
   const { t } = useLocale();
   const s = useSizes();
   const busy = state.limitsBusy?.accountId === account.id;
@@ -386,6 +382,19 @@ function RefreshLine({ account, state, facts, receipts, engine, chart }: { accou
       ) : (
         <span className="min-w-0 flex-1 break-words">{facts.checked ? `${t("accounts.limitsChecked")} · ${facts.checked}` : t("accounts.noDataYet")}</span>
       )}
+      {onChart ? (
+        <button
+          type="button"
+          data-account-open-chart={account.id}
+          aria-haspopup="dialog"
+          aria-label={t("burndown.openAria", { engine: `${engineDisplay(engine)} · ${account.label}` })}
+          onClick={() => onChart(account.id)}
+          className={quietAction(s)}
+        >
+          <ChartLine className="h-3 w-3 text-muted" aria-hidden />
+          {t("accounts.chart")}
+        </button>
+      ) : null}
       <button
         type="button"
         data-account-refresh-limits={account.id}
@@ -556,7 +565,7 @@ function RowRefusal({ account, state, engine, phone }: { account: AccountOption;
 }
 
 /** The row's own actions as one quiet line, each an icon and its word. The provider's editor keeps Remove's line. */
-function ToolActions({ account, state, facts, removal, onProvider }: { account: AccountOption; state: EngineAccountsState; facts: RowFacts; removal: ReturnType<typeof useArmed>; onProvider: () => void }) {
+function ToolActions({ account, state, facts, removal, onProvider, onHide }: { account: AccountOption; state: EngineAccountsState; facts: RowFacts; removal: ReturnType<typeof useArmed>; onProvider: () => void; onHide: (() => void) | null }) {
   const { t } = useLocale();
   const s = useSizes();
   return (
@@ -581,6 +590,21 @@ function ToolActions({ account, state, facts, removal, onProvider }: { account: 
           <button type="button" data-account-provider-edit={account.id} onClick={onProvider} className={quietAction(s)}>
             <PencilLine className="h-3.5 w-3.5 text-muted" aria-hidden />
             {t("accounts.provider.edit")}
+          </button>
+        ) : null}
+        {/* «Сховати»: the account leaves the list for the «Неактивні» group and takes no work.
+            The default account has none: unpinned work would land on it. */}
+        {onHide ? (
+          <button
+            type="button"
+            data-account-hide={account.id}
+            aria-label={t("accounts.inactive.hideAria", { label: account.label })}
+            disabled={state.mutation !== null || state.removing === account.id}
+            onClick={onHide}
+            className={quietAction(s)}
+          >
+            <EyeOff className="h-3.5 w-3.5 text-muted" aria-hidden />
+            {t("accounts.inactive.hide")}
           </button>
         ) : null}
         {state.removing === account.id ? (
@@ -667,8 +691,10 @@ type RowSurface = {
   /** Makes the account the default; true when it did. */
   makeDefault: (account: AccountOption) => Promise<boolean>;
   receipts?: ReceiptStore;
-  /** The phone's way into an account's burndown chart; the desktop dialog has the footer's. */
+  /** The phone's way into an account's burndown chart: a press on the reading. */
   chart?: { openId: string | null; toggle: (accountId: string) => void };
+  /** The desktop dialog's way: a named control in the open row. */
+  onChart?: (accountId: string) => void;
 };
 
 export type AccountSignIn = {
@@ -821,8 +847,9 @@ function AccountRow({ account, engine, quota, surface }: {
             ) : null}
             {creditsOn ? <p data-account-line className={`break-words ${s.line} text-muted`}>{t("accounts.spendCreditsOnShort")}</p> : null}
             {engine === "codex" ? <NoResetsFact account={account} facts={facts} /> : null}
-            {!account.provider && account.authPresent ? <RefreshLine account={account} state={state} facts={facts} receipts={receipts} engine={engine} chart={surface.chart} /> : null}
-            {removal.armed ? null : <ToolActions account={account} state={state} facts={facts} removal={removal} onProvider={() => setProviderOpen(true)} />}
+            {!account.provider && account.authPresent ? <RefreshLine account={account} state={state} facts={facts} receipts={receipts} engine={engine} chart={surface.chart} onChart={surface.onChart} /> : null}
+            {removal.armed ? null : <ToolActions account={account} state={state} facts={facts} removal={removal} onProvider={() => setProviderOpen(true)}
+              onHide={state.setInactive && account.id !== state.active ? () => void state.setInactive!(account.id, true) : null} />}
           </AccountRowOpening>
           {engine === "claude" && account.provider ? <ClaudeProviderEditor state={state} account={account} phone={phone} inRow open={providerFormOpen} onOpenChange={setProviderOpen} /> : null}
           {removal.armed ? <RemoveConfirm account={account} removal={removal} disabled={state.mutation !== null} /> : null}
@@ -833,10 +860,103 @@ function AccountRow({ account, engine, quota, surface }: {
   );
 }
 
-/** The columns the percentages and dates stand in, named once for every row under it. */
-function LimitsCaption({ className }: { className: string }) {
+/**
+ * One account the operator hid («Сховати»), drawn only inside the opened
+ * «Неактивні» group: its status dot, its name, and the two ways back — the
+ * existing sign-in, and «Показати» while its sign-in still holds. Nothing here
+ * asks for a sign-in until the operator presses one; a sign-in that completes
+ * returns the account to work on its own (the server shows it again).
+ */
+function InactiveAccountRow({ account, state, phone, loginBusy, signIn }: {
+  account: AccountOption;
+  state: EngineAccountsState;
+  phone: boolean;
+  loginBusy: boolean;
+  signIn: AccountSignIn;
+}) {
   const { t } = useLocale();
-  return <span data-accounts-caption className={`whitespace-nowrap text-muted ${className}`}>{t("accounts.limitsCaption")}</span>;
+  const s = phone ? PHONE : DESK;
+  const engine = state.engine === "codex" ? "codex" : "claude";
+  const health = authHealth(account);
+  const pending = account.loginPending;
+  const word = pending ? t("accounts.pendingLogin") : t(account.provider && health === "error" ? "accounts.provider.credentialError" : AUTH_HEALTH_KEY[health]);
+  const tone: AccountDotTone = pending ? "pending" : health === "authenticated" ? "success" : health === "unknown" ? "muted" : health === "signed_out" ? "warning" : "danger";
+  const claudeLoginShown = engine === "claude" && !account.provider && account.login != null
+    && (NONTERMINAL_CLAUDE_LOGIN_PHASES.has(account.login.phase) || account.login.result?.status === "failure");
+  const challenge = engine === "codex" ? account.deviceAuth ?? (signIn.challenge?.accountId === account.id ? signIn.challenge.deviceAuth : null) : null;
+  /* Shown again without a sign-in only while the one it has still holds; otherwise it offers the sign-in. */
+  const canShow = !pending && account.authPresent && (health === "authenticated" || health === "unknown");
+  const canSignIn = !canShow && mobileSignInAvailable(engine, account) && !pending && !claudeLoginShown && !challenge;
+  const busy = state.mutation !== null;
+  return (
+    <SizesContext.Provider value={s}>
+      <div data-account-row={account.id} data-account-inactive={account.id} className={`relative isolate ${s.rowPad}`}>
+        <div data-account-head className={`flex items-start ${s.head}`}>
+          <AccountStatusDot accountId={account.id} label={account.label} word={word} tone={tone} plan={planLabel(account.plan, t)} note={t("accounts.inactive.status")} phone={phone} />
+          <span className={`flex min-w-0 flex-1 items-baseline ${s.toggle}`}>
+            <span data-account-name title={account.id} className={`min-w-0 break-words font-semibold text-secondary ${s.name}`}>{account.label}</span>
+          </span>
+          {canShow ? (
+            <button
+              type="button"
+              data-account-show={account.id}
+              aria-label={t("accounts.inactive.showAria", { label: account.label })}
+              disabled={busy || !state.setInactive}
+              onClick={() => void state.setInactive?.(account.id, false)}
+              className={`${quietAction(s)} ${s.nudge}`}
+            >
+              {t("accounts.inactive.show")}
+            </button>
+          ) : null}
+          {canSignIn ? <SignInButton account={account} disabled={busy || loginBusy} onStart={() => signIn.start(account)} /> : null}
+        </div>
+        <div data-account-below className={`flex flex-col gap-0.5 ${s.indent} ${s.below} empty:hidden`}>
+          {challenge ? <DeviceSignInLine account={account} deviceAuth={challenge} onCancel={() => signIn.cancel(account)} /> : null}
+          {engine === "claude" && !account.provider
+            ? <ClaudeLoginRow key={account.login?.operationId ?? account.id} account={account} state={state} loginBusy={loginBusy} headSignIn={canSignIn} inRow />
+            : null}
+        </div>
+      </div>
+    </SizesContext.Provider>
+  );
+}
+
+/**
+ * The bottom of the accounts list: the accounts the operator hid, collapsed
+ * behind one line with their count. Closed by default; a press opens it in
+ * place. With nothing hidden it draws nothing.
+ */
+function InactiveAccountsGroup({ state, phone, loginBusy, signIn }: {
+  state: EngineAccountsState;
+  phone: boolean;
+  loginBusy: boolean;
+  signIn: AccountSignIn;
+}) {
+  const { t } = useLocale();
+  const rows = state.inactive ?? [];
+  const [open, setOpen] = useState(false);
+  if (rows.length === 0) return null;
+  return (
+    <div data-accounts-inactive={state.engine}>
+      <button
+        type="button"
+        data-accounts-inactive-toggle={state.engine}
+        aria-expanded={open}
+        aria-label={t("accounts.inactive.groupAria", { count: rows.length })}
+        onClick={() => setOpen((value) => !value)}
+        className={`flex w-full items-center gap-1.5 text-left font-semibold text-secondary hover:bg-canvas/60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-accent/40 ${phone ? "min-h-11 px-3 text-ui" : "min-h-8 px-3.5 text-[11.5px]"}`}
+      >
+        {open ? <ChevronDown className="h-4 w-4 shrink-0 text-muted" aria-hidden /> : <ChevronRight className="h-4 w-4 shrink-0 text-muted" aria-hidden />}
+        <span>{t("accounts.inactive.group")}</span>
+        <span className="tabular-nums font-normal text-muted">{rows.length}</span>
+      </button>
+      {open ? (
+        <div data-accounts-inactive-rows className="divide-y divide-border/40">
+          {rows.map((account) => <InactiveAccountRow key={account.id} account={account} state={state} phone={phone} loginBusy={loginBusy} signIn={signIn} />)}
+        </div>
+      ) : null}
+    </div>
+  );
 }
 
 export type ProjectAccountContext = {
@@ -1222,6 +1342,8 @@ function operationText(operation: AccountOperation, t: TFunction): string {
     case "terminal": return t("accounts.operation.terminal");
     case "refreshLimits": return t("accounts.operation.refreshLimits");
     case "resetCredit": return t("accounts.operation.resetCredit");
+    case "hide": return t("accounts.operation.hide");
+    case "show": return t("accounts.operation.show");
   }
 }
 
@@ -1392,28 +1514,7 @@ function ClaudeProviderEditor({ state, account, phone = false, inRow = false, op
   );
 }
 
-/**
- * Unified, engine-parameterized Accounts panel. Symmetric for Claude and Codex:
- * account list with every limit window on its row, a separate Make default
- * inside the open row, clear operation state, and the add-account form.
- *
- * `placement` picks the desktop anchor for the caller's surface (mobile always
- * uses the bottom sheet):
- * - `"footer"` (the limits footer): a flyout beside the rail (`sm:left-full`),
- *   bottom-aligned, mirroring the resources CleanupPanel.
- * - `"header"` (the Switchboard header): a dropdown below the trigger
- *   (`sm:top-full`). The header sits at the top of an overflow-hidden modal, so
- *   a bottom-anchored flyout would grow upward out of that shell and clip; the
- *   header placement anchors downward and stays inside the box.
- */
-export function AccountsPanel({
-  state,
-  onClose,
-  placement = "footer",
-  focusAccountId = null,
-  quotaOverride,
-  projectContext,
-}: {
+export type AccountsPanelProps = {
   state: EngineAccountsState;
   onClose: () => void;
   placement?: "footer" | "header";
@@ -1422,7 +1523,33 @@ export function AccountsPanel({
   focusAccountId?: string | null;
   quotaOverride?: { accountId: string; quota: ReconciledQuota; now: number };
   projectContext?: ProjectAccountContext;
-}) {
+  /** Opens an account's burndown chart, where the caller can draw one. */
+  onChart?: (accountId: string) => void;
+};
+
+/**
+ * Unified, engine-parameterized Accounts panel. Symmetric for Claude and Codex:
+ * account list with every limit window on its row, a separate Make default
+ * inside the open row, clear operation state, and the add-account form.
+ *
+ * `placement` picks the desktop anchor for the caller's surface (mobile always
+ * uses the bottom sheet):
+ * - `"footer"` (the sidebar): a flyout beside the rail (`sm:left-full`),
+ *   bottom-aligned, mirroring the resources CleanupPanel.
+ * - `"header"` (the Switchboard header): a dropdown below the trigger
+ *   (`sm:top-full`). The header sits at the top of an overflow-hidden modal, so
+ *   a bottom-anchored flyout would grow upward out of that shell and clip; the
+ *   header placement anchors downward and stays inside the box.
+ */
+export function AccountsPanel(props: AccountsPanelProps) {
+  return (
+    <AccountsPanelShell {...props}>
+      <AccountsPanelBody {...props} />
+    </AccountsPanelShell>
+  );
+}
+
+export function AccountsPanelBody({ state, focusAccountId = null, quotaOverride, projectContext, onChart }: AccountsPanelProps) {
   const { t } = useLocale();
   const { accounts, active, status, notice, mutation, engine } = state;
   const [label, setLabel] = useState("");
@@ -1435,51 +1562,21 @@ export function AccountsPanel({
   const quotaNow = quotaOverride?.now ?? presentationNow;
   // While any Claude account has a live login op, the add/sign-in/retry starters
   // stand down so a second login can't race the supervisor (C10).
-  const loginBusy = engine === "claude" && accounts.some((account) => account.login != null && NONTERMINAL_CLAUDE_LOGIN_PHASES.has(account.login.phase));
+  const loginBusy = engine === "claude" && [...accounts, ...state.inactive ?? []].some((account) => account.login != null && NONTERMINAL_CLAUDE_LOGIN_PHASES.has(account.login.phase));
   // One polite live region per panel (C9). Derived from current state, so the
   // aria-live text changes exactly on the code-ready and signed-in transitions —
   // no effect/setState needed, and mount content is never announced.
-  const announcement = claudeAnnouncement(engine, accounts, t);
+  const announcement = claudeAnnouncement(engine, [...accounts, ...state.inactive ?? []], t);
   /* Accounts an install transfer brought: re-read whenever an account's
      sign-in state here changes, since a sign-in settles its row. */
   const imported = useImportedAccounts(engine, accounts.map((account) => `${account.id}:${account.authPresent ? 1 : 0}`).join(","));
-  const closeRef = useRef<HTMLButtonElement>(null);
-  const dialogRef = useRef<HTMLDivElement>(null);
-  /* The whole dialog stays inside the viewport: it is anchored by one edge
-     (its bottom for the footer flyout and the phone sheet, its top under the
-     header), so its height is bounded by the room on that side, and anything
-     past it scrolls inside the dialog under its own header. */
-  const [maxHeight, setMaxHeight] = useState<number | null>(null);
-  useLayoutEffect(() => {
-    const fit = () => {
-      const node = dialogRef.current;
-      if (!node) return;
-      const rect = node.getBoundingClientRect();
-      const growsDown = placement === "header" && window.matchMedia("(min-width: 640px)").matches;
-      setMaxHeight(Math.max(160, Math.floor(growsDown ? window.innerHeight - rect.top - 8 : rect.bottom - 8)));
-    };
-    fit();
-    window.addEventListener("resize", fit);
-    return () => window.removeEventListener("resize", fit);
-  }, [placement]);
-  const engineName = engineDisplay(engine);
-  // Desktop anchor per caller; both share the mobile bottom sheet. The header
-  // placement drops downward (`sm:top-full`) so an overflow-hidden ancestor
-  // can't clip the panel; the footer keeps the bottom-aligned right-side flyout.
-  const placementClass =
-    placement === "header"
-      ? "sm:absolute sm:top-full sm:left-0 sm:mt-2 sm:bottom-auto sm:translate-x-0"
-      : "sm:absolute sm:bottom-1 sm:left-full sm:ml-2 sm:translate-x-0";
-
-  useEffect(() => {
-    closeRef.current?.focus();
-  }, []);
   // A removal answer lasts until it is closed or the panel is.
   const dismissRemoval = state.dismissRemoval;
   useEffect(() => dismissRemoval, [dismissRemoval]);
 
   // One row is open at a time; a press on a row opens it and selects nothing.
-  const [openId, setOpenId] = useState<string | null>(null);
+  // The sidebar's line names one account, so its row, with the chart, is open already.
+  const [openId, setOpenId] = useState<string | null>(onChart ? focusAccountId : null);
   const phone = useIsMobile();
   const signIn = useAccountSignIn(state);
   const makeDefault = async (account: AccountOption) => {
@@ -1508,47 +1605,11 @@ export function AccountsPanel({
   const surface: RowSurface = {
     state, now: quotaNow, wide: wideLabels, phone, openId, setOpenId, loginBusy, signIn, makeDefault,
     focusId: focusAccountId,
+    onChart,
   };
 
   return (
     <>
-      {/* Mobile-only backdrop that absorbs the outside tap so it closes only the
-          sheet, never the project drawer beneath it (desktop is a flyout). */}
-      <button
-        type="button"
-        aria-hidden
-        tabIndex={-1}
-        aria-label={t("accounts.close")}
-        onClick={(event) => {
-          event.stopPropagation();
-          onClose();
-        }}
-        className={`fixed inset-0 ${Z.modal} cursor-default sm:hidden`}
-      />
-      <div
-        role="dialog"
-        aria-label={t("accounts.titleFor", { engine: engineName })}
-        aria-busy={mutation !== null}
-        onKeyDown={(event) => handleOverlayEscape(event, onClose)}
-        ref={dialogRef}
-        style={maxHeight === null ? undefined : { maxHeight }}
-        className={`fixed bottom-3 left-1/2 ${Z.modal} flex w-[min(400px,calc(100vw-16px))] -translate-x-1/2 flex-col overflow-y-auto rounded-[14px] border border-border bg-card shadow-2 ${placementClass}`}
-      >
-        <header className="sticky top-0 z-[1] flex shrink-0 items-center gap-2 rounded-t-[14px] border-b border-border bg-card px-3 py-2">
-          <span aria-hidden className="h-2 w-2 shrink-0 rounded-full" style={{ backgroundColor: engineTintOf(engine).color }} />
-          <span className="text-[12.5px] font-bold">{t("accounts.titleFor", { engine: engineName })}</span>
-          <LimitsCaption className={`ml-auto ${phone ? "text-[12px]" : "text-[11px]"}`} />
-          <button
-            ref={closeRef}
-            type="button"
-            aria-label={t("accounts.close")}
-            onClick={onClose}
-            className="inline-flex min-h-[44px] min-w-[44px] items-center justify-center rounded-[6px] p-1 text-muted hover:bg-canvas hover:text-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/40 sm:min-h-0 sm:min-w-0"
-          >
-            <X className="h-3.5 w-3.5" aria-hidden />
-          </button>
-        </header>
-
         <p className="sr-only" role="status" aria-live="polite">{announcement}</p>
 
         {projectContext ? <ProjectAccountDetail context={projectContext} /> : null}
@@ -1582,6 +1643,7 @@ export function AccountsPanel({
               {rows.map(({ account, quota }) => (
                 <AccountRow key={account.id} account={account} engine={engine} quota={quota} surface={surface} />
               ))}
+              <InactiveAccountsGroup state={state} phone={phone} loginBusy={loginBusy} signIn={signIn} />
             </div>
             <form onSubmit={onAdd} className="flex items-center gap-2 border-t border-border px-3 py-2">
               <input
@@ -1637,7 +1699,6 @@ export function AccountsPanel({
               </div>
             ) : null}
           </>
-      </div>
     </>
   );
 }
@@ -1853,7 +1914,7 @@ function MobileEngineSection({ state, now, focusAccountId, receipts }: { state: 
   const { t } = useLocale();
   const { engine, accounts, active, notice, status } = state;
   const engineName = engineDisplay(engine);
-  const loginBusy = engine === "claude" && accounts.some((account) => account.login != null && NONTERMINAL_CLAUDE_LOGIN_PHASES.has(account.login.phase));
+  const loginBusy = engine === "claude" && [...accounts, ...state.inactive ?? []].some((account) => account.login != null && NONTERMINAL_CLAUDE_LOGIN_PHASES.has(account.login.phase));
   // One row is open at a time; a press on a row opens it and selects nothing.
   const [openId, setOpenId] = useState<string | null>(null);
   // The account whose burndown chart is open, if any: one at a time, as the footer has it.
@@ -1920,9 +1981,10 @@ function MobileEngineSection({ state, now, focusAccountId, receipts }: { state: 
       />
       {status === "loading" && accounts.length === 0 ? <AccountRowsSkeleton className="px-1 pb-2" /> : null}
       {status !== "loading" && accounts.length === 0 ? <div className="px-3 pb-2 text-label text-muted">{t("mobile2.accounts.noAccounts", { engine: engineName })}</div> : null}
-      {ordered.length > 0 ? (
+      {ordered.length > 0 || (state.inactive?.length ?? 0) > 0 ? (
         <div data-mobile2-accounts-list className="mx-3 mb-1.5 divide-y divide-border/40 overflow-hidden rounded-[12px] bg-card ring-1 ring-inset ring-border">
           {ordered.map((account) => <AccountRow key={account.id} account={account} engine={engine} quota={accountQuota(account, now)} surface={surface} />)}
+          <InactiveAccountsGroup state={state} phone loginBusy={loginBusy} signIn={signIn} />
         </div>
       ) : null}
       {notice?.kind === "error" ? (

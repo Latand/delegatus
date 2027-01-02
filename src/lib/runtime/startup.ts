@@ -10,7 +10,7 @@ import { hasRuntimeSwitchKill } from "@/lib/pipelines/runtimeSwitch";
 import { DeliveryAdmissionRefusedError } from "@/lib/deliveryAdmission";
 import { sessionOriginFor } from "@/lib/agent/pluginAllowlist";
 import { startupSnapshot, startupHostSnapshot, startupStructuredHostEntries, withStartupRowScope, startupHostInScope, startupStructuredHostKeys, startupWorkKeys, withStartupWork, outsideStartupWork, type StartupWorkKeys } from "./startupSnapshot";
-import { readStartupPendingOperationSet, startupPendingOperationSetDigest } from "./deploymentLedger";
+import { readStartupPendingOperationSet, startupPendingOperationSetDigest, type StartupOperationEvidence } from "./deploymentLedger";
 import { startupRowRetries, startupRowReason, startupRowNotice, type StartupRowReason } from "./startupRowRetries";
 import { verifiedCodexSocketOwner } from "./codexSocketTransport";
 import { orphanedHostNoticeContext, unreachableOrphanedHost } from "./orphanedHost";
@@ -18,6 +18,8 @@ import { ORPHAN_FOLLOW_UP_DELAYS_MS, surfaceOrphanedHosts, orphanedHostAlarmKeys
 import { waitForStateLock } from "@/lib/state/lockWait";
 import { FileTransactionBusyError } from "@/lib/state/fileTransaction";
 import { withViewerOperation } from "@/lib/viewerLoopMonitor";
+import { launchedWorkerFromRecords } from "@/lib/agent/launchedWorker";
+import { readOnlyRoleProfile } from "@/lib/agent/readOnlyRole";
 import { operatorDecisionFormsRequired } from "@/lib/orchestrator/operatorDecisionForms";
 import { learnedRulesForLaunchProfile, memoryStartIdentity, roleMemoryProfileForIdentity } from "@/lib/memory/roleLaunch";
 import type { MemoryDeliveryReceipt } from "@/lib/memory/deliveryLedger";
@@ -34,7 +36,7 @@ import { withoutUnsupportedApiCredentials } from "@/lib/environmentIsolation";
 import { accountManager } from "@/lib/accounts/manager";
 import { turnStateFromRecords } from "@/lib/accounts/migration/turnState";
 import { launchProfileEngineReadOnly, type ViewerConversationId } from "@/lib/accounts/migration/contracts";
-import { agentRegistry, conversationIdsResolvingTo, normalizeRegistry, resolveConversationAlias, structuredClaimIdentity, type AgentRegistry, type AgentRegistryEntry, type ProcessIdentity, type RegistryFile, type SpawnReceipt } from "@/lib/agent/registry";
+import { agentRegistry, conversationIdsResolvingTo, normalizeRegistry, resolveConversationAlias, structuredClaimIdentity, type AgentRegistry, type AgentRegistryEntry, type StructuredHostClaimDecision, type ProcessIdentity, type RegistryFile, type SpawnReceipt } from "@/lib/agent/registry";
 import { registryKeysMatching, registryRowsMatching, registryConversationsForEntryKey, hotRegistryRows, registryStartupSelectionProof, registryStartupSelectionUnchanged, registryStartupSnapshotChanges } from "@/lib/agent/sqliteRegistryStore";
 import { readClaudePermissionMode } from "@/lib/agent/claudePermissionMode";
 import { effectiveClaudePermissionMode } from "@/lib/agent/cli";
@@ -67,7 +69,7 @@ import { isRuntimeHostTransportFailure, RuntimeHostUnavailableError, runtimeHost
 import { RUNTIME_RPC_DEADLINE_MS, RUNTIME_STARTUP_READ_DEADLINE_MS } from "./deadlines";
 import { forEachStartupBatch, STRUCTURED_STARTUP_PASS_DEADLINE_MS, StructuredStartupDeadlineError, type StructuredStartupDeadline } from "./startupWork";
 import type { RuntimeSession } from "./contracts";
-import { STARTUP_SESSION_VERSION_BATCH, terminalRetryOperationId, type RuntimeOperationResult, type StartupRuntimeSession } from "./contracts";
+import { STARTUP_SESSION_VERSION_BATCH, terminalRetryOperationId, type RuntimeOperationResult, type RuntimeStartupOperationCursor, type StartupRuntimeSession } from "./contracts";
 import {
   bindStructuredDeliveryQueue,
   completeStructuredDeliveryQueueStartup,
@@ -94,16 +96,20 @@ import { sendReceiptFor } from "./sendSettlement";
 import { structuredContentDigest } from "./structuredContent";
 import { STRUCTURED_DELIVERY_TIMING } from "./structuredDeliveryQueue";
 import { delegatusOriginForRecipient } from "./agentMessageAuthor";
-import { claudeHostLaunchPaths, materializeOwnedStructuredHostAccess, tempOwnerForConversation, recoverPendingStructuredSpawns, structuredHostAccessPolicy, structuredHostCell, prepareDiskCleanerHost } from "./structuredSpawn";
+import { claudeHostLaunchPaths, materializeOwnedStructuredHostAccess, tempOwnerForConversation, recoverPendingStructuredSpawns, structuredHostAccessPolicy, structuredHostCell, prepareDiskCleanerHost, assertReadOnlyRoleSandbox } from "./structuredSpawn";
 import { backgroundWorkAwaitedAtCut, conversationTurnLiveness, engineRecordSince, hostTurnReading, readTranscriptEvidence, restartCutDecision, transcriptCutEvidenceFromRecords, transcriptEvidenceFromRecords, type EngineRecordState, type TranscriptCutEvidence, type TranscriptEventKind, type TurnLivenessDependencies } from "./liveness";
-import { hostTurnRecordIdentity, hostTurnRecordModifiedAt, readHostTurnRecord } from "./eventStore";
-import { holdRestartCutRow, releaseRestartCutRow, setRestartCutHeldRows } from "./restartCutHold";
+import { drainRuntimeEventSyncs, hostTurnRecordIdentity, hostTurnRecordModifiedAt, readHostTurnRecord } from "./eventStore";
+import type { CutIdentity } from "@/lib/selfUpdate/protectedWorkInventory";
+import { holdRestartCutRow, recordRestartCutRecognition, releaseRestartCutRow, setRestartCutHeldRows } from "./restartCutHold";
 import { markStructuredHostStartupProgress, type StructuredHostStartupPhase } from "./startupStatus";
 import { startupDiagnostic } from "../startupDiagnostics";
 import { launchServiceTier } from "./codexTurnProfile";
-import { TELEGRAM_GRANT_REVOKED_BEFORE_LAUNCH } from "./telegramConnectorEnv";
+import { TELEGRAM_GRANT_REVOKED_BEFORE_LAUNCH, type TelegramGrantCheck } from "./telegramConnectorEnv";
+import { carryCutTurn, telegramWithheld, turnHasTeammateInput } from "./telegramAuthority";
 import {
+  interruptionBackgroundDescriptions,
   interruptionContinuationText,
+  ORPHAN_STOP_BOUNDARY,
   interruptionObligationDirectory,
   interruptionObligationStore,
   InterruptionJournalBusyError,
@@ -131,7 +137,9 @@ let retryAdoptedHosts: AdoptedStructuredHost[] = [];
 let deferredAdoptionLogged = false;
 type RecipientStartupAuthority = Required<Pick<import("./structuredRecovery").StructuredRecoveryRequest,
   "admissionGuard" | "authorityGuard" | "acceptSuccessorClaim">> & {
-    refreshForRetry: () => Promise<void>;
+    /** Renews a refused proof once the startup pass has moved on, or at
+        once with `force` while that pass is stuck. */
+    refreshForRetry: (options?: { force?: boolean }) => Promise<void>;
   };
 type StartupPassState = {
   restartCutObservations?: Map<string, { owner: string; at: number; transcript: string; workAt: number | null }>;
@@ -220,11 +228,8 @@ interface DeferredStructuredStartup {
   conversationIds: ReadonlySet<string>;
   fencedReceipts: number;
   /** Rows held for their restart cut evidence, by the stamp last seen. */
-  held: Map<string, RestartCutStamp>;
+  held: Map<string, RestartCutStamp & { cap?: "pending" | "admitted" }>;
   retryHostKeys: ReadonlySet<string>;
-  /** The delay reached its cap with nothing moving, and pending work was
-      admitted to the held rows once. */
-  capAdmitted: boolean;
   message: string;
   delayMs: number;
   /** A row retry may add evidence while this re-probe is already scheduled. */
@@ -1286,6 +1291,9 @@ function interruptionObligationDischarge(
   /* A stage's cut is its controller's to answer with one fresh attempt,
      whoever recorded it: a continuation would resume the attempt it replaces. */
   if (interruptionStageOf(snapshot.memberships, conversationId)) return STAGE_CUT_RESOLUTION;
+  /* This one reports work that was cut; a letter delivered since says nothing
+     about it. */
+  if (obligation.boundary === ORPHAN_STOP_BOUNDARY) return null;
   /* The conversation's deliveries by index, under every id that resolves to
      it; walking every retained delivery per obligation held the event loop
      for most of a second each (#2761). */
@@ -1416,7 +1424,7 @@ function dischargeInterruptionObligations(
  * replay after an unknown outcome, and a successor boot all converge on one
  * reservation; the queue answers a repeat with the delivery it already made.
  */
-async function deliverInterruptionContinuations(
+export async function deliverInterruptionContinuations(
   registry: AgentRegistry,
   client: RuntimeHostClient,
   admit: StartupInterruptionAdmission,
@@ -1487,15 +1495,18 @@ async function deliverInterruptionContinuations(
     const conversation = snapshot.conversations[registry.canonicalConversationId(obligation.conversationId)];
     const generation = conversation?.generations.at(-1);
     if (!conversation || !generation) return;
+    const teammate = carryCutTurn(id => registry.conversation(id as ViewerConversationId), conversation.id, obligation.id);
     const result = await enqueueStructuredMessage({
       path: generation.path,
       conversationId: conversation.id,
       clientMessageId: obligation.id,
-      text: interruptionContinuationText(obligation, checkout?.batch ? path.join(checkout.batch.directory, "tmp") : undefined),
+      text: interruptionContinuationText(obligation, checkout?.batch ? path.join(checkout.batch.directory, "tmp") : undefined,
+        await interruptionBackgroundDescriptions(obligation)),
       ...(checkout && merger ? { operationId: checkoutMergerOperationId(checkout), policy: "queue" as const,
         ...(checkout.admissionProof === "fresh-cut-v1" ? { freshCheckoutCutAdmission: true as const } : {}) } : {}),
       images: [],
-      origin: delegatusOriginForRecipient(snapshot, conversation.id, RECOVERY_NOTICE_ORIGIN.role ?? "runtime-host"),
+      origin: { ...delegatusOriginForRecipient(snapshot, conversation.id, RECOVERY_NOTICE_ORIGIN.role ?? "runtime-host"),
+        ...(teammate ? { teammate: true as const } : {}) },
       admissionGuard: checkoutAuthority,
       recoveryAuthorityGuard: checkoutAuthority,
     }, {
@@ -1669,6 +1680,11 @@ async function rowsTheNudgeNeverAnswers(
   return answered;
 }
 
+function codexTurnInterrupted(conversation: RegistryFile["conversations"][string], entry: AgentRegistryEntry | undefined, running: boolean): boolean {
+  return conversation.turn.state === "busy"
+    || (conversation.turn.state === "unknown" && (Boolean(entry?.structuredHost?.activeTurnRef) || running));
+}
+
 function interruptedCodexContinuationOperationId(sessionId: string, claimEpoch: number): string {
   return `${INTERRUPTED_CODEX_CONTINUATION_OPERATION_PREFIX}-${sessionId}-${claimEpoch}`;
 }
@@ -1695,10 +1711,8 @@ async function interruptedCodexConversations(
        inherited from whoever wrote it last, so it says that just as loudly for
        a turn that ended hours ago (#1281). No current evidence, no nudge. */
     if (unreadableTranscriptHostKeys.has(sessionKeyId(key))) return [];
-    const interrupted = conversation.turn.state === "busy"
-      || (conversation.turn.state === "unknown"
-        && (Boolean(entry?.structuredHost?.activeTurnRef)
-          || runtimeRunningConversationIds.has(resolveConversationAlias(snapshot, conversation.id))));
+    const interrupted = codexTurnInterrupted(conversation, entry,
+      runtimeRunningConversationIds.has(resolveConversationAlias(snapshot, conversation.id)));
     return interrupted && entry?.structuredHost && shouldAdopt(entry)
       ? [[sessionKeyId(key), conversation.id] as const]
       : [];
@@ -1740,7 +1754,8 @@ async function enqueueInterruptedCodexContinuations(
       const entry = startupHostSnapshot(registry, item.key).entries[key];
       if (!entry) throw new Error(`adopted Codex registry row disappeared: ${key}`);
       const operationId = interruptedCodexContinuationOperationId(item.key.sessionId, entry.claimEpoch);
-      const origin = delegatusOriginForRecipient(registry.livenessConversationSnapshot(conversationId), conversationId, RECOVERY_NOTICE_ORIGIN.role ?? "runtime-host");
+      const origin = { ...delegatusOriginForRecipient(registry.livenessConversationSnapshot(conversationId), conversationId, RECOVERY_NOTICE_ORIGIN.role ?? "runtime-host"),
+        ...(turnHasTeammateInput(id => registry.conversation(id as ViewerConversationId), conversationId) ? { teammate: true as const } : {}) };
       const existing = existingByKey.get(key);
       if (existing) {
         if (existing.receipt.status === "failed" || existing.receipt.status === "rejected") {
@@ -2076,6 +2091,12 @@ type RuntimeStartupCheckpoint = {
   generation?: string | null;
   sessions: Map<string, { stamp: string | number | null; evidence: StartupRuntimeSession | null }>;
   effects?: StartupRuntimeEffects;
+  operations?: {
+    generation: string;
+    effectsVersion: string;
+    after: RuntimeStartupOperationCursor | null;
+    receipts: StartupOperationEvidence[];
+  };
 };
 type StartupRuntimeEffects = {
   version: string | undefined;
@@ -2212,6 +2233,13 @@ async function startupRuntimeReadIsCurrent(
   return true;
 }
 
+function pruneStartupSessions(checkpoint: RuntimeStartupCheckpoint, conversationIds: readonly string[]) {
+  const selected = new Set(conversationIds);
+  for (const id of checkpoint.sessions.keys()) {
+    if (!selected.has(id)) checkpoint.sessions.delete(id);
+  }
+}
+
 async function readCheckpointedStartupRuntime(
   client: RuntimeHostClient,
   conversationIds: readonly string[],
@@ -2222,10 +2250,6 @@ async function readCheckpointedStartupRuntime(
   if (checkpoint.generation !== witness.generation) {
     checkpoint.generation = witness.generation;
     checkpoint.sessions.clear();
-  }
-  const selected = new Set(conversationIds);
-  for (const id of checkpoint.sessions.keys()) {
-    if (!selected.has(id)) checkpoint.sessions.delete(id);
   }
   const stamps = new Map<string, string | number | null>();
   if (witness.generation !== null) {
@@ -2320,6 +2344,7 @@ async function readStartupContinuationMessages(
   ids: readonly string[],
   checkpoint: RuntimeStartupCheckpoint,
 ): Promise<StructuredStartupSignals["admittedMessages"]> {
+  pruneStartupSessions(checkpoint, ids);
   for (;;) {
     const witness = await startupRuntimeWitness(client);
     const read = witness && (witness.generation !== null || client.readSession)
@@ -2331,44 +2356,60 @@ async function readStartupContinuationMessages(
   }
 }
 
-async function startupOperations(client: RuntimeHostClient, witness: StartupRuntimeWitness | null) {
-  const pendingOperations: StartupRuntimeRead["recentOperations"] = [];
-  // A preceding host answers without operation pages, and its effect
-  // revision does not move with operation receipts. Its journal is read
-  // directly, and a second read of the same set proves the answer current.
-  let predecessorOperations: string | null = null;
-  if (client.startupSessionEvidence && witness?.generation) {
-    let after = { eventSeq: 0, rowId: 0 };
-    for (;;) {
-      const page = await client.startupSessionEvidence([], { ...startupRuntimeReadOptions(), pendingOperationsAfter: after });
-      if (!page?.pendingOperations && client.startupListenerIdentity && after.eventSeq === 0 && after.rowId === 0) {
-        const operations = readStartupPendingOperationSet();
-        predecessorOperations = startupPendingOperationSetDigest(operations);
-        pendingOperations.push(...operations);
-        break;
-      }
-      if (!page?.pendingOperations) break;
-      pendingOperations.push(...page.pendingOperations);
-      const next = page.pendingOperationsNext;
-      if (!next) break;
-      if (next.eventSeq < after.eventSeq || next.eventSeq === after.eventSeq && next.rowId <= after.rowId) {
-        throw new Error("structured startup operation cursor did not advance");
-      }
-      after = next;
-      assertStartupReadActive();
+async function startupOperations(
+  client: RuntimeHostClient,
+  witness: StartupRuntimeWitness | null,
+  checkpoint: RuntimeStartupCheckpoint,
+) {
+  if (!client.startupSessionEvidence || !witness?.generation) return { pendingOperations: [], predecessorOperations: null };
+  // The host reads the active receipt page and its effect revision in the
+  // same transaction. Session-only writes need not rewind this cursor.
+  const held = checkpoint.operations;
+  const scan: NonNullable<RuntimeStartupCheckpoint["operations"]> =
+    held?.generation === witness.generation && held.effectsVersion === witness.effectsVersion ? held : {
+      generation: witness.generation, effectsVersion: witness.effectsVersion,
+      after: { eventSeq: 0, rowId: 0 }, receipts: [],
+    };
+  while (scan.after) {
+    const after: RuntimeStartupOperationCursor = scan.after;
+    const page = await client.startupSessionEvidence([], { ...startupRuntimeReadOptions(), pendingOperationsAfter: after });
+    if (!page?.pendingOperations) {
+      // A predecessor has no receipt revision. Read its journal directly
+      // and recheck the digest before use, without caching the result.
+      checkpoint.operations = undefined;
+      if (after.rowId !== 0) return null;
+      if (!client.startupListenerIdentity) return { pendingOperations: [], predecessorOperations: null };
+      const pendingOperations = readStartupPendingOperationSet();
+      return { pendingOperations, predecessorOperations: startupPendingOperationSetDigest(pendingOperations) };
     }
+    if (page.generation !== scan.generation || page.effectsVersion !== scan.effectsVersion) {
+      checkpoint.operations = undefined;
+      return null;
+    }
+    const next = page.pendingOperationsNext;
+    if (next && (next.eventSeq < after.eventSeq || next.eventSeq === after.eventSeq && next.rowId <= after.rowId)) {
+      throw new Error("structured startup operation cursor did not advance");
+    }
+    // Keep only the four fields used for selection and validation. Drop
+    // message bodies and other payloads with the page.
+    for (const { operationId, conversationId, kind, status } of page.pendingOperations) {
+      scan.receipts.push({ operationId, conversationId, kind, status });
+    }
+    scan.after = next ?? null;
+    checkpoint.operations = scan;
+    assertStartupReadActive();
   }
-  return { pendingOperations, predecessorOperations };
+  return { pendingOperations: scan.receipts, predecessorOperations: null };
 }
 
 // The active-operation index has one revision for the journal. Compare its
 // small projection per owner so another conversation's send cannot veto a claim.
 function startupWorkDigests(
   effects: StartupRuntimeEffects,
-  operations: StartupRuntimeRead["recentOperations"],
+  operations: readonly StartupOperationEvidence[],
   canonical: (id: string) => string,
 ) {
-  const groups = new Map<string, StartupRuntimeRead["recentOperations"]>();
+  const groups = new Map<string, StartupOperationEvidence[]>();
   for (const receipt of operations) {
     const id = canonical(receipt.conversationId);
     const group = groups.get(id) ?? [];
@@ -2423,8 +2464,16 @@ export async function structuredStartupSignals(
     let read = witness && (witness.generation !== null || client.readSession)
       ? await readCheckpointedStartupRuntime(client, selectedIds, witness, checkpoint, options?.onProgress) : undefined;
     if (read === null) continue;
-    const effects = await readStartupRuntimeEffects(client, witness, checkpoint);
-    const { pendingOperations, predecessorOperations } = await startupOperations(client, witness);
+    // Delivery can advance the queue on every session scan. Adoption rechecks
+    // session stamps per candidate, so only the host generation must still
+    // match when we sample the queue for the effects and receipt pages.
+    const queueWitness = options?.adoption && read && witness?.generation != null
+      ? await startupRuntimeWitness(client) : witness;
+    if (queueWitness?.generation !== witness?.generation) continue;
+    const effects = await readStartupRuntimeEffects(client, queueWitness, checkpoint);
+    const operations = await startupOperations(client, queueWitness, checkpoint);
+    if (!operations) continue;
+    const { pendingOperations, predecessorOperations } = operations;
     const workConversationIds = new Set(effects.pending);
     for (const receipt of pendingOperations) if (receipt.kind !== "kill") workConversationIds.add(receipt.conversationId);
     const alreadySelected = new Set(selectedIds);
@@ -2433,8 +2482,11 @@ export async function structuredStartupSignals(
         .filter(id => !alreadySelected.has(id))
       : [];
     const ids = [...selectedIds, ...workIds];
-    if (read && witness && workIds.length) {
-      read = await readCheckpointedStartupRuntime(client, ids, witness, checkpoint, options?.onProgress);
+    // Only now is the selection complete. The first read on a retry
+    // must keep sessions found through pending work on the previous pass.
+    pruneStartupSessions(checkpoint, ids);
+    if (read && queueWitness && workIds.length) {
+      read = await readCheckpointedStartupRuntime(client, ids, queueWitness, checkpoint, options?.onProgress);
       if (read === null) continue;
     }
     const runtime = read ?? await readStartupRuntime(client, ids);
@@ -2448,7 +2500,7 @@ export async function structuredStartupSignals(
       return proof === undefined || (proof !== null && proof.changes.every(change => change.collection === "memberships"));
     };
     const evidenceIsCurrent = async () =>
-      (!witness || await startupRuntimeReadIsCurrent(client, witness, read?.stamps ?? new Map(), true))
+      (!queueWitness || await startupRuntimeReadIsCurrent(client, queueWitness, read?.stamps ?? new Map(), true))
         && (predecessorOperations === null || startupPendingOperationSetDigest(readStartupPendingOperationSet()) === predecessorOperations)
         && identitiesCurrent();
     // Adoption validates at candidate selection below. Requiring a quiet
@@ -2458,25 +2510,26 @@ export async function structuredStartupSignals(
     const canonical = (id: string) => resolveConversationAlias(selected, id as ViewerConversationId);
     const changedForAdoption = async (candidates: ReadonlySet<string>) => {
       const changed = new Set<string>();
-      if (!witness || !read || witness.generation === null) {
+      if (!queueWitness || !read || queueWitness.generation === null) {
         if (!await evidenceIsCurrent()) return new Set(candidates);
         return changed;
       }
       const keys = [...read.stamps.keys()].filter(id => candidates.has(canonical(id)));
-      let latest = witness;
+      let latest = queueWitness;
       for (let offset = 0; offset < Math.max(1, keys.length); offset += STARTUP_SESSION_VERSION_BATCH) {
         const batch = keys.slice(offset, offset + STARTUP_SESSION_VERSION_BATCH);
         const page = await client.startupSessionEvidence!(batch, startupRuntimeReadOptions());
         assertStartupReadActive();
-        if (!page || page.generation !== witness.generation) return new Set(candidates);
+        if (!page || page.generation !== queueWitness.generation) return new Set(candidates);
         latest = page;
         for (const [index, id] of batch.entries()) {
           if (read.stamps.get(id) !== page.sessions[index]) changed.add(canonical(id));
         }
       }
-      if (latest.effectsVersion !== witness.effectsVersion || predecessorOperations !== null) {
+      if (latest.effectsVersion !== queueWitness.effectsVersion || predecessorOperations !== null) {
         const currentEffects = await readStartupRuntimeEffects(client, latest, checkpoint);
-        const current = await startupOperations(client, latest);
+        const current = await startupOperations(client, latest, checkpoint);
+        if (!current) return new Set([...candidates, ...[...read.stamps.keys()].map(canonical)]);
         const before = startupWorkDigests(effects, pendingOperations, canonical);
         const after = startupWorkDigests(currentEffects, current.pendingOperations, canonical);
         for (const id of new Set([...before.keys(), ...after.keys()])) {
@@ -2500,7 +2553,7 @@ export async function structuredStartupSignals(
       pendingOperationConversationIds,
       pendingCodexContinuationConversationIds: new Set([...effects.continuations].map(canonical)),
       admittedMessages,
-      ...(witness ? { evidenceIsCurrent, changedForAdoption } : {}),
+      ...(queueWitness ? { evidenceIsCurrent, changedForAdoption } : {}),
     };
   }
 }
@@ -2517,6 +2570,11 @@ function startupTurnMaxAgeMs(): number {
   return (Number.isFinite(hours) && hours > 0 ? hours : 6) * 3_600_000;
 }
 
+type AdoptionConversation = Pick<RegistryFile["conversations"][string], "id" | "supersededBy"> & {
+  terminal: boolean;
+  busy: boolean;
+};
+
 export async function structuredStartupAdoptionFilter(
   registry: AgentRegistry,
   signals: StructuredStartupSignals,
@@ -2531,10 +2589,13 @@ export async function structuredStartupAdoptionFilter(
   scope: ReadonlySet<string> | null = null,
 ): Promise<StartupAdoptionFilter> {
   const snapshot = prepared ?? await preparedStartupSnapshot(registry);
-  const conversationsByCurrentEntry = new Map<string, RegistryFile["conversations"][string]>();
+  const conversationsByCurrentEntry = new Map<string, AdoptionConversation>();
   for await (const conversation of startupHostedConversationRows(snapshot)) {
     const generation = conversation.generations.at(-1);
-    if (generation) conversationsByCurrentEntry.set(sessionKeyId({ engine: conversation.engine, sessionId: generation.id }), conversation);
+    if (generation) conversationsByCurrentEntry.set(sessionKeyId({ engine: conversation.engine, sessionId: generation.id }), {
+      id: conversation.id, supersededBy: conversation.supersededBy,
+      terminal: conversation.turn.state === "terminal", busy: conversation.turn.state === "busy",
+    });
   }
   const pendingDeliveryConversationIds = new Set(hotRegistryRows(snapshot, "heldDeliveries").map(([, row]) => row)
     .filter((delivery) => delivery.state === "held"
@@ -2548,7 +2609,8 @@ export async function structuredStartupAdoptionFilter(
     const entry = snapshot.entries[key];
     if (entry?.status !== "live" || !entry.structuredHost || conversation.supersededBy || lastEventByHost.has(key)) continue;
     assertStartupReadActive(key);
-    const evidence = await readTranscriptEvidence(conversation.engine, conversation.generations.at(-1)!.path);
+    const row = snapshot.conversations[conversation.id]!;
+    const evidence = await readTranscriptEvidence(row.engine, row.generations.at(-1)!.path);
     assertStartupReadActive(key);
     lastEventByHost.set(key, evidence.lastEventAt);
   }
@@ -2562,7 +2624,7 @@ export async function structuredStartupAdoptionFilter(
 
 function startupAdoptionPredicate(registry: AgentRegistry, facts: {
   signals: StructuredStartupSignals;
-  conversationsByCurrentEntry: ReadonlyMap<string, RegistryFile["conversations"][string]>;
+  conversationsByCurrentEntry: ReadonlyMap<string, AdoptionConversation>;
   pendingDeliveryConversationIds: ReadonlySet<string>;
   orchestratorRecoveries: ReadonlyMap<string, readonly OrchestratorRestartRecoveryTarget[]>;
   orchestratorSeats: () => OrchestratorSeat[];
@@ -2579,17 +2641,17 @@ function startupAdoptionPredicate(registry: AgentRegistry, facts: {
   const maxAgeMs = startupTurnMaxAgeMs();
   const loggedRefusals = new Set<string>();
   // Every clause that admits a cold host must have a source in StartupWorkKeys.
-  const pendingWork = (entry: AgentRegistryEntry): boolean => {
+  const pendingWork = (entry: AgentRegistryEntry, includeDelivery = true): boolean => {
     const conversation = conversationsByCurrentEntry.get(sessionKeyId(entry.key));
     if (!conversation || conversation.supersededBy) return false;
     if (recordedHostHeld(conversation.id)) return true;
     const conversationId = registry.canonicalConversationId(conversation.id);
     return !deferredStageConversationIds.has(conversationId)
-      && (pendingDeliveryConversationIds.has(conversationId)
+      && ((includeDelivery && pendingDeliveryConversationIds.has(conversationId))
         || signals.pendingOperationConversationIds.has(conversationId)
         || entry.pendingAction === "handoff");
   };
-  return Object.assign((entry: AgentRegistryEntry) => {
+  const eligible = (entry: AgentRegistryEntry, includeDelivery = true) => {
     const conversation = conversationsByCurrentEntry.get(sessionKeyId(entry.key));
     if (!conversation || codexBootAdoptionRetired(entry)) return false;
     if (recordedHostHeld(conversation.id)) return !!entry.structuredHost?.process
@@ -2613,7 +2675,7 @@ function startupAdoptionPredicate(registry: AgentRegistry, facts: {
       return true;
     }
     const conversationId = registry.canonicalConversationId(conversation.id);
-    if (pendingWork(entry)) return true;
+    if (pendingWork(entry, includeDelivery)) return true;
     // An idle current seat still needs its surviving native connection. This
     // reconnects its socket without launching a process or a continuation turn.
     if (entry.key.engine === "codex" && (entry.status === "idle" || entry.status === "live")
@@ -2623,7 +2685,7 @@ function startupAdoptionPredicate(registry: AgentRegistry, facts: {
       && verifiedCodexSocketOwner({ endpoint: entry.structuredHost.endpoint, process: entry.structuredHost.process })) return true;
     if (!settledStageConversationIds.has(conversationId) && entry.structuredHost?.pendingAttention.length
       && entry.structuredHost.process && verifiedCodexSocketOwner({ endpoint: entry.structuredHost.endpoint, process: entry.structuredHost.process })) return true;
-    if (conversation.turn.state === "terminal") return false;
+    if (conversation.terminal) return false;
     /* A stage attempt the pipeline has already settled has no controller
        left to drive it: no verdict will be accepted and no next stage will
        spawn, so re-hosting it on the strength of its turn claim alone starts
@@ -2642,7 +2704,7 @@ function startupAdoptionPredicate(registry: AgentRegistry, facts: {
        below, so unreadable evidence retires nothing either. */
     if (unreadableTranscriptHostKeys.has(sessionKeyId(entry.key))) return false;
     const runtimeHostedRunning = signals.hostedRunningConversationIds.has(conversationId);
-    const unfinishedTurn = conversation.turn.state === "busy"
+    const unfinishedTurn = conversation.busy
       || Boolean(entry.structuredHost?.activeTurnRef)
       || (entry.status === "live" && runtimeHostedRunning);
     /* Runtime snapshots survive host epochs. A stale hosted/running row cannot
@@ -2659,12 +2721,24 @@ function startupAdoptionPredicate(registry: AgentRegistry, facts: {
       loggedRefusals.add(key);
     }
     return false;
-  }, { pendingWork });
+  };
+  // Only selection that depends on a send needs a delivery witness. Independent
+  // work (including a handoff or a severed seat) can still justify adoption.
+  const requiredDelivery = (entry: AgentRegistryEntry, requirePending: boolean) => {
+    const conversation = conversationsByCurrentEntry.get(sessionKeyId(entry.key));
+    if (!conversation || !pendingDeliveryConversationIds.has(registry.canonicalConversationId(conversation.id))) return;
+    if (requirePending ? pendingWork(entry, false) : eligible(entry, false)) return;
+    return conversation.id;
+  };
+  return Object.assign((entry: AgentRegistryEntry) => eligible(entry), { pendingWork, requiredDelivery });
 }
 
 /** The adoption filter, and its answer to whether a row has work waiting on
     it: a held delivery, a pending runtime operation, a handoff. */
-type StartupAdoptionFilter = StructuredHostAdoptionFilter & { pendingWork(entry: AgentRegistryEntry): boolean };
+type StartupAdoptionFilter = StructuredHostAdoptionFilter & {
+  pendingWork(entry: AgentRegistryEntry): boolean;
+  requiredDelivery(entry: AgentRegistryEntry, requirePending: boolean): ViewerConversationId | undefined;
+};
 
 const SETTLED_STAGE_ATTEMPT_STATES = new Set(["passed", "failed", "needs_decision", "skipped"]);
 
@@ -3076,7 +3150,9 @@ export async function pipelineStartupTargetDeferred(registry: AgentRegistry, id:
 }
 
 export interface StructuredStartupDependencies {
-  deploymentHandoff?: { onCut: (cut: InterruptionObligation) => void; close: (complete: boolean) => void };
+  /** The deployment this process succeeds. It is sealed once every row has been
+      asked for its cut; a row still undecided is named on its own. */
+  deploymentHandoff?: { onCut: (cut: InterruptionObligation) => void; onUnresolved: (row: CutIdentity) => void; close: (complete: boolean) => void };
   signal?: AbortSignal;
   /** Release retirement stops at awaited phase boundaries. */
   assertActive?: () => void;
@@ -3121,11 +3197,17 @@ export interface StructuredStartupDependencies {
  * launch's whole wait, and a grant withdrawn inside that wait refuses the
  * start the way it does on every other launch.
  */
-export function startupTelegramGrantCheck(registry: Pick<AgentRegistry, "readOnlySnapshot"> & Partial<Pick<AgentRegistry, "startupHostSnapshot">>, entry: AgentRegistryEntry): (() => void) | undefined {
+export function startupTelegramGrantCheck(registry: Pick<AgentRegistry, "readOnlySnapshot"> & Partial<Pick<AgentRegistry, "startupHostSnapshot" | "conversation">>, entry: AgentRegistryEntry, conversationId?: string, resumesTurn = false): TelegramGrantCheck | undefined {
   if (!entry.launchProfile?.mcpServers.includes("telegram")) return undefined;
+  const lookup = (id: string) => registry.conversation?.(id as ViewerConversationId) ?? null;
   return () => {
     const current = (registry.startupHostSnapshot?.(entry.key) ?? registry.readOnlySnapshot()).entries[sessionKeyId(entry.key)];
     if (!current?.launchProfile?.mcpServers.includes("telegram")) throw new Error(TELEGRAM_GRANT_REVOKED_BEFORE_LAUNCH);
+    /* A turn the generic Codex nudge resumes has no cut record to carry its
+       authority. Once per start: a message sent while this waits is newer. */
+    if (resumesTurn && conversationId) carryCutTurn(lookup, conversationId);
+    resumesTurn = false;
+    if (telegramWithheld(lookup, conversationId)) return "withheld";
   };
 }
 
@@ -3158,6 +3240,7 @@ export async function claudeStartupHostOptions(
   identity?: ReturnType<typeof memoryStartIdentity>,
   tempOwner?: Parameters<typeof materializeOwnedStructuredHostAccess>[3],
 ) {
+  entry = { ...entry, launchProfile: readOnlyRoleProfile(agentRole, "claude", entry.launchProfile) };
   const access = await materializeOwnedStructuredHostAccess(
     structuredHostAccessPolicy(entry.launchProfile),
     { ...withoutUnsupportedApiCredentials(owner?.env ?? startupEnvironment),
@@ -3177,6 +3260,7 @@ export async function claudeStartupHostOptions(
     spawnPolicyBaseSettingsPath: launchPaths?.spawnPolicyBaseSettingsPath ?? null,
     allowSubagents: entry.launchProfile?.allowSubagents ?? false,
     operatorDecisionForms: operatorDecisionFormsRequired(agentRole, entry.artifactPath),
+    startContext: entry.launchProfile?.startContext,
     cleanMemory: entry.launchProfile?.cleanMemory === true,
     appendSystemPrompt: await learnedRulesForLaunchProfile(entry.launchProfile, identity ? { engine: "claude", ...identity, cwd: entry.cwd, home: owner?.home, env: access.env, claudeSettingsPath: launchPaths?.spawnPolicyBaseSettingsPath, providerAccount: Boolean(owner?.claudeProvider) } : undefined, receipt => { memoryDelivery = receipt; }),
     memoryDelivery,
@@ -3365,9 +3449,11 @@ async function prepareStructuredStartupRecipientOnce(
   finally { clearTimeout(timer); signal.removeEventListener("abort",onAbort); }
   check();
   prepared = true;
-  return { refreshForRetry: async () => {
+  return { refreshForRetry: async ({ force = false } = {}) => {
     const next = startupPassState(registry).recipientAttempt;
-    if (next === attempt) return;
+    // A census that never converges never starts a new attempt; the caller
+    // bounds how often it forces a fresh proof for the same recipient.
+    if (next === attempt && !force) return;
     const registration = structuredDeliveryRegistration(registry, key);
     const sameRecipient = () => {
       signal.throwIfAborted(); dependencies.assertActive?.();
@@ -3402,6 +3488,36 @@ async function prepareStructuredStartupRecipientOnce(
   } };
 }
 
+/** What a pass checkpoint holds: each read it kept, by identity. A read
+    replaced by a newer one is a new identity. A resumed membership census
+    keeps its object and advances its cursor in place, so its progress is a
+    read of its own. */
+function startupCheckpointReads(checkpoint: StartupPassCheckpoint): Set<unknown> {
+  const reads = new Set<unknown>();
+  for (const value of checkpoint.restartCuts.values()) reads.add(value);
+  for (const value of checkpoint.transcripts.values()) reads.add(value);
+  for (const runtime of [checkpoint.runtime, checkpoint.continuationSessions]) {
+    if (!runtime) continue;
+    for (const value of runtime.sessions.values()) reads.add(value);
+    if (runtime.operations) {
+      const { generation, effectsVersion, after } = runtime.operations;
+      reads.add(JSON.stringify(["operations", generation, effectsVersion, after]));
+    }
+    if (runtime.effects) reads.add(`effects:${runtime.effects.version ?? ""}:${runtime.effects.afterEventSeq}:${runtime.effects.complete}`);
+  }
+  const census = checkpoint.census;
+  if (census) {
+    reads.add(census);
+    reads.add(`census:${census.completed}:${census.total ?? ""}:${census.value ? "done" : "open"}`);
+  }
+  return reads;
+}
+
+function startupCheckpointAdvanced(before: ReadonlySet<unknown>, checkpoint: StartupPassCheckpoint): boolean {
+  for (const read of startupCheckpointReads(checkpoint)) if (!before.has(read)) return true;
+  return false;
+}
+
 /** Next instrumentation starts adoption in the background for the active Viewer release. */
 export async function adoptStructuredHostsAtStartup(
   dependencies: StructuredStartupDependencies = {},
@@ -3414,7 +3530,7 @@ function startStructuredHostPass(
   resumeDeferred: ReadonlySet<string> | null = null,
   /** The re-probe of rows held for their restart cut evidence reached its
       cap: pending work may adopt them. */
-  admitHeldPendingWork = false,
+  admitHeldPendingWork: ReadonlyMap<string, RestartCutStamp> | null = null,
   rowRetry = false,
 ): Promise<AdoptedStructuredHost[]> {
   dependencies.assertActive?.();
@@ -3422,10 +3538,14 @@ function startStructuredHostPass(
   const state = startupPassState(registry);
   const fullStartup = resumeDeferred === null;
   if (state.pending) {
-    if (rowRetry || (fullStartup && state.pendingScope === "rows")) {
-      return state.pending.catch(() => {}).then(() => startStructuredHostPass(dependencies, resumeDeferred, admitHeldPendingWork, rowRetry));
-    }
-    return state.pending;
+    if (fullStartup && state.pendingScope === "full") return state.pending;
+    // A re-probe owns the deferral's only timer. Wait for the other pass,
+    // then resume only if it left this deferral in place.
+    const probe = resumeDeferred && !rowRetry ? deferredStartup : null;
+    return state.pending.catch(() => {}).then(() => {
+      if (probe && (dependencies.signal?.aborted || deferredStartup !== probe)) return [];
+      return startStructuredHostPass(dependencies, probe ? new Set(probe.hostKeys) : resumeDeferred, admitHeldPendingWork, rowRetry);
+    });
   }
   const current = state;
   current.pendingScope = fullStartup ? "full" : "rows";
@@ -3433,6 +3553,7 @@ function startStructuredHostPass(
   current.recipientDependencies = dependencies;
   // Install before the generation read, which can itself await a host on Windows.
   current.pending = Promise.resolve().then(async () => {
+    dependencies.signal?.throwIfAborted();
     const budget = { signal: dependencies.signal, assertActive: dependencies.assertActive, deadline: performance.now() + STRUCTURED_STARTUP_PASS_DEADLINE_MS };
     const client = dependencies.client === undefined ? runtimeHostClient() : dependencies.client;
     const generation = await client?.startupGeneration?.() ?? null;
@@ -3460,13 +3581,30 @@ function startStructuredHostPass(
         bindStructuredDeliveryQueue([], { registry, client, deferStartupWork: true }));
       assertStartupBudget(budget, "structured startup pass deadline exceeded");
     }
+    const readBefore = checkpoint ? startupCheckpointReads(checkpoint) : null;
     const hosts = await startupReadBudget.run(budget, () => withViewerOperation(isolatedRowRetry ? "runtime.startup-row" : "runtime.startup", async () => {
+      // A successor can adopt queued work outside the retry. Recognize all
+      // unretained rows before that work can enter adoption.
       const retained = replaced ? new Set(current.ready!.map(item => sessionKeyId(item.key))) : null;
       const work: StartupWorkKeys = new Set(resumeDeferred ?? []);
       return withStartupRowScope(registry, isolatedRowRetry ? resumeDeferred : null, () => withStartupWork(work, () =>
-        adoptStructuredHostsPass({ ...dependencies, registry, client }, resumeDeferred, admitHeldPendingWork, isolatedRowRetry, dependencies, checkpoint, work, retained)));
-    }));
-    if (!isolatedRowRetry && !deferredStartup) dependencies.deploymentHandoff?.close(true);
+        adoptStructuredHostsPass({ ...dependencies, registry, client }, replaced ? null : resumeDeferred, admitHeldPendingWork, isolatedRowRetry, dependencies, checkpoint, work, retained)));
+    })).catch((error: unknown) => {
+      /* A pass that ran out of budget keeps what it read in the checkpoint.
+         When this attempt added to it, the next attempt continues from there
+         at the first retry delay, since the pass is making headway. */
+      const rpcDeadline = isRuntimeHostTransportFailure(error)
+        && (error as Error).message === "runtime host request timed out"
+        && performance.now() >= budget.deadline && !budget.signal?.aborted;
+      const deadline = rpcDeadline
+        ? Object.assign(new StructuredStartupDeadlineError("structured startup pass deadline exceeded"), { cause: error })
+        : error;
+      if (deadline instanceof StructuredStartupDeadlineError && checkpoint && readBefore
+        && current.checkpoint === checkpoint && startupCheckpointAdvanced(readBefore, checkpoint)) {
+        throw Object.assign(deadline, { resumable: true });
+      }
+      throw error;
+    });
     if (current.checkpoint === checkpoint) current.checkpoint = undefined;
     current.generation = generation;
     // A scoped retry can finish while the first full startup is backed off.
@@ -3519,7 +3657,7 @@ class StartupRowRetryJob {
         await rowRetries.clear(this.key, retryActive);
         return;
       }
-      await startStructuredHostPass(this.retryDependencies, new Set([this.key]), false, true);
+      await startStructuredHostPass(this.retryDependencies, new Set([this.key]), null, true);
     } catch (error) {
       try {
         releaseActive();
@@ -3546,7 +3684,7 @@ class StartupRowRetryJob {
 async function adoptStructuredHostsPass(
   dependencies: StructuredStartupDependencies,
   resumeDeferred: ReadonlySet<string> | null = null,
-  admitHeldPendingWork = false,
+  admitHeldPendingWork: ReadonlyMap<string, RestartCutStamp> | null = null,
   rowRetry = false,
   retryDependencies = dependencies,
   checkpoint: StartupPassCheckpoint | undefined,
@@ -3761,8 +3899,36 @@ async function adoptStructuredHostsPass(
   }
   /* A queued message's on-demand recovery waits for these rows as well, until
      the re-probe decides them or reaches its cap. */
-  for (const key of heldHostKeys) holdRestartCutRow(key, { admitPendingWork: admitHeldPendingWork });
   const stamps = recognition.stamps;
+  const admitsPendingWork = (entry: AgentRegistryEntry | undefined) => {
+    if (!entry || !admitHeldPendingWork) return false;
+    const key = sessionKeyId(entry.key);
+    const stamp = stamps.get(key);
+    return stamp !== undefined && admitHeldPendingWork.get(key)?.value === stamp.value
+      && currentRestartCutStamp(stamp, entry) === stamp.value;
+  };
+  for (const key of heldHostKeys) holdRestartCutRow(key, { admitPendingWork: admitsPendingWork(recoveryBoundarySnapshot.entries[key]) });
+  const nameUnresolvedRow = (key: string) => {
+    const entry = recoveryBoundarySnapshot.entries[key];
+    const conversation = registryConversationsForEntryKey(recoveryBoundarySnapshot, key).find(row =>
+      !row.supersededBy && row.generations.at(-1)?.id === entry?.key.sessionId);
+    if (!dependencies.deploymentHandoff || !entry || !conversation) return;
+    const conversationId = registry.canonicalConversationId(conversation.id);
+    const stage = interruptionStageOf(recoveryBoundarySnapshot.memberships, conversationId);
+    dependencies.deploymentHandoff.onUnresolved({
+      conversationId, hostKey: key, stage, owner: stage ? "pipeline controller" : "structured startup",
+      process: entry.structuredHost?.process ?? null, claimEpoch: stamps.get(key)?.claimEpoch ?? entry.claimEpoch,
+      turnRef: entry.structuredHost?.activeTurnRef ?? null,
+      // The census reads idle the same way: only an idle row may settle without a cut.
+      watching: conversation.turn.state !== "busy" && !entry.structuredHost?.activeTurnRef,
+    });
+  };
+  /* Every cut this restart made is on file here. What follows (memberships,
+     adoption, delivery receipts, rows left for a re-probe) decides none, so the
+     deployment's handoff is sealed now and only undecided rows stay open. */
+  for (const key of [...heldHostKeys, ...checkout.waiting]) nameUnresolvedRow(key);
+  recordRestartCutRecognition(resumeDeferred, checkout.waiting);
+  if (!resumeDeferred) dependencies.deploymentHandoff?.close(true);
   const self = captureProcessIdentity(process.pid);
   const withdrawMovedProposals = (key: string, stamp: RestartCutStamp): void => {
     withdrawRestartCutProposals(
@@ -3795,7 +3961,8 @@ async function adoptStructuredHostsPass(
     console.error("[structured hosts] restart cut evidence moved after it was decided; holding the row", { key });
     withdrawMovedProposals(key, stamp);
     heldHostKeys.add(key);
-    holdRestartCutRow(key, { admitPendingWork: admitHeldPendingWork });
+    holdRestartCutRow(key);
+    nameUnresolvedRow(key);
     return true;
   };
   const controllerBoundEarly = client !== null;
@@ -4016,7 +4183,7 @@ async function adoptStructuredHostsPass(
         /* The stamp is compared before the claim and again on the claimed
            row, where nothing can write the evidence any more. Once the
            re-probe has reached its cap, pending work takes a held row. */
-        && (!evidenceMoved(entry) || (admitHeldPendingWork && eligible.pendingWork(entry)))
+        && (!evidenceMoved(entry) || (admitsPendingWork(entry) && eligible.pendingWork(entry)))
         && eligible(entry);
     };
     const rows = await startupStructuredHostEntries(adoptionSnapshot, assertActive);
@@ -4080,6 +4247,14 @@ async function adoptStructuredHostsPass(
     interruptedHostKeys.clear();
     for (const obligation of currentInterruptions) if (obligation.state === "owed") interruptedHostKeys.add(obligation.hostKey);
     const adoptionCandidates = rows.filter(entry => entry.structuredHost && shouldAdopt(entry));
+    /* Before any host starts: a continuation runs with the authority of the
+       turn it resumes. A message sent since the cut keeps its own; the cut
+       waits for it, and is asked again if it still owes a continuation. */
+    const lookup = (id: string) => registry.conversation(id as ViewerConversationId);
+    for (const row of new Map(currentInterruptions.map(item => [registry.canonicalConversationId(item.conversationId), item])).values()) {
+      if (row.reason !== "account-guard" && !newerInterruptionMessages(registry, row, registry.livenessConversationSnapshot(row.conversationId), signals.admittedMessages)
+        .some(message => message.pending || message.delivered)) carryCutTurn(lookup, row.conversationId, row.id);
+    }
     /* Nothing is launched that this pass cannot hand to a delivery controller.
        `controllerBoundEarly` is exactly "this pass has a runtime client", and it
        is also the condition on the claim assertion below — so without one, the
@@ -4135,7 +4310,13 @@ async function adoptStructuredHostsPass(
           }
           const latest = startupHostSnapshot(registry, entry.key).entries[sessionKeyId(entry.key)];
           if (!latest || !shouldAdopt(latest)) return null;
-          return registry.claimStructuredHost(entry.key, owner, { allowUnhosted: true, reconnectCodex: socketOwner });
+          const requiredDelivery = eligible.requiredDelivery(latest, evidenceMoved(latest));
+          const decision: StructuredHostClaimDecision = { refusal: null };
+          const claimed = registry.claimStructuredHost(entry.key, owner, {
+            allowUnhosted: true, reconnectCodex: socketOwner, requiredDelivery, decision,
+          });
+          if (decision.refusal === "work-settled") skippedHostKeys.add(sessionKeyId(entry.key));
+          return claimed;
         });
       }, "claiming startup host");
     const codexCandidateCount = adoptionCandidates.filter((entry) => entry.key.engine === "codex").length;
@@ -4216,21 +4397,22 @@ async function adoptStructuredHostsPass(
         const seatMembership = memberships?.find(row => row.kind === "orchestrator" && row.role === memoryRole) ?? null;
         const seatProject = seatMembership?.containerId ?? null;
         const memoryProject = seatProject ?? conversation?.projectOwnership?.project ?? entry.launchProfile?.project;
-        const launchProfile = roleMemoryProfileForIdentity(
+        const launchProfile = readOnlyRoleProfile(conversation?.agentRole, "codex", roleMemoryProfileForIdentity(
           entry.launchProfile,
           memoryRole,
           memoryProject,
           Boolean(seatMembership && seatMembership.containerId === memoryProject),
           storedOperatorRoot(conversation, memberships),
-        ) ?? undefined;
+        )) ?? undefined;
         const owner = resolveCodexOwner(entry);
         const omitSkillsInstructions = launchProfile?.omitSkillsInstructions === true || sessionOriginFor(conversation) === "delegated";
         const stageEnvironment = { ...startupEnvironment, ...await stageGitEnvironment(registry, conversation.id, entry.structuredHostOperationId, entry.cwd) };
         // The surviving process retains its original MCP capability and launch
         // policy. Rotating its token would strand every tool call after adoption.
         if (entry.structuredHost?.process && verifiedCodexSocketOwner({ endpoint: entry.structuredHost.endpoint, process: entry.structuredHost.process })) {
-          return { cwd: entry.cwd, codexHome: owner?.home, memoryCell, omitSkillsInstructions, ...(launchProfile?.ownerRelayHandoffOnly ? { ownerRelayHandoffOnly: true } : {}), env: stageEnvironment,
-            mcpServers: launchProfile?.mcpServers ?? ["viewer"], plugins: launchProfile?.plugins ?? [] };
+          return { cwd: entry.cwd, codexHome: owner?.home, memoryCell, omitSkillsInstructions,
+            startContext: launchProfile?.startContext, cleanMemory: launchProfile?.cleanMemory === true, ...(launchProfile?.ownerRelayHandoffOnly ? { ownerRelayHandoffOnly: true } : {}), env: stageEnvironment,
+            mcpServers: launchProfile?.mcpServers ?? ["viewer"], validateTelegramGrant: startupTelegramGrantCheck(registry, entry, conversation.id), plugins: launchProfile?.plugins ?? [] };
         }
         const capability = (await registry.deliveryWriteOrBusy({ label: "registry.rotateSpawnCapabilityForPath" }, registry.rotateSpawnCapabilityForPath.bind(registry, entry.artifactPath)));
         const access = await materializeOwnedStructuredHostAccess(
@@ -4251,6 +4433,8 @@ async function adoptStructuredHostsPass(
           approvalPolicy: launchProfile?.permissionMode ?? undefined,
           allowSubagents: launchProfile?.allowSubagents ?? false,
           operatorDecisionForms: operatorDecisionFormsRequired(conversation?.agentRole, entry.artifactPath),
+          launchedWorker: launchedWorkerFromRecords(conversation, null, entry.artifactPath),
+          startContext: launchProfile?.startContext,
           cleanMemory: launchProfile?.cleanMemory === true,
           omitSkillsInstructions,
           nativeMemoryEnabled,
@@ -4258,7 +4442,9 @@ async function adoptStructuredHostsPass(
           developerInstructions: await learnedRulesForLaunchProfile(launchProfile, { engine: "codex", ...memoryStartIdentity(registry, conversation.id), cwd: entry.cwd, home: owner?.home, env: access.env, nativeMemoryEnabled }, receipt => { memoryDelivery = receipt; }),
           memoryDelivery,
           mcpServers: launchProfile?.mcpServers ?? ["viewer"],
-          validateTelegramGrant: startupTelegramGrantCheck(registry, entry),
+          validateTelegramGrant: startupTelegramGrantCheck(registry, entry, conversation.id,
+            !interruptionHostKeys.has(sessionKeyId(entry.key)) && !recognition.settled.has(sessionKeyId(entry.key))
+              && codexTurnInterrupted(conversation, entry, signals.hostedRunningConversationIds.has(conversation.id))),
           /* Re-adoption replays the durable grant (issue #687) — a session never
              gains or loses Computer Use by being picked up again at startup. */
           plugins: launchProfile?.plugins ?? [],
@@ -4275,6 +4461,9 @@ async function adoptStructuredHostsPass(
           await prepareDiskCleanerHost({ engine: "codex", receipt: cleanerReceipt, spec: { cwd: entry.cwd, launchProfile }, registry }, access, options, cleanerReceipt);
           assertActive();
         }
+        try { await assertReadOnlyRoleSandbox(access, options); }
+        catch (error) { access.cleanup(); throw error; }
+        assertActive();
         return options;
       },
       startupEnvironment,
@@ -4326,7 +4515,7 @@ async function adoptStructuredHostsPass(
             memoryStartIdentity(registry, conversation.id),
             () => tempOwnerForConversation(registry, conversation.id, sessionKeyId(entry.key), guard.LLV_STAGE_GIT_RECEIPT),
           ),
-          validateTelegramGrant: startupTelegramGrantCheck(registry, entry),
+          validateTelegramGrant: startupTelegramGrantCheck(registry, entry, conversation.id),
         };
         /* A transcript no live account answers for — a retired account's rows,
            say — gets no config dir, so no `--mcp-config` is written and the
@@ -4579,10 +4768,11 @@ async function adoptStructuredHostsPass(
         registry, store, store.list().filter(row => readIds.has(row.id) && eligibleInterruption(row)),
         orchestratorSeats(), latestMessages, pipelineEvidence.settled,
       ));
-      const continuationSnapshot = owedInterruptions.some(obligation => obligation.state === "owed")
-        ? await preparedStartupSnapshot(registry) : undefined;
       const readyInterruptions = owedInterruptions.filter(obligation => {
-        if (obligation.state !== "owed" || !newerInterruptionMessages(registry, obligation, continuationSnapshot!, latestMessages).some(message => message.pending)) return true;
+        if (obligation.state !== "owed") return true;
+        const snapshot = typeof registry.livenessConversationSnapshot === "function"
+          ? registry.livenessConversationSnapshot(obligation.conversationId) : startupSnapshot(registry);
+        if (!newerInterruptionMessages(registry, obligation, snapshot, latestMessages).some(message => message.pending)) return true;
         waitingContinuationHostKeys.add(obligation.hostKey);
         return false;
       });
@@ -4779,13 +4969,20 @@ function rememberDeferredStructuredStartup(
   conversationIds: ReadonlySet<string>,
   fencedReceipts: number,
   held: Map<string, RestartCutStamp>,
-  capAdmitted: boolean,
+  admitted: ReadonlyMap<string, RestartCutStamp> | null,
   retryHostKeys: ReadonlySet<string>,
   preserveExisting = false,
 ): void {
   const previous = deferredStartup;
   const mergePrevious = preserveExisting && previous !== null;
-  const mergedHeld = mergePrevious ? new Map([...previous.held, ...held]) : held;
+  const mergedHeld: DeferredStructuredStartup["held"] = mergePrevious ? new Map([...previous.held, ...held]) : held;
+  // A full pass can replace a waiting cap probe. Only unchanged rows keep
+  // their admission, even when other rows restart the shared backoff.
+  for (const [key, stamp] of mergedHeld) {
+    const prior = previous?.held.get(key);
+    if (admitted?.get(key)?.value === stamp.value) stamp.cap = "admitted";
+    else if (prior?.value === stamp.value) stamp.cap = prior.cap;
+  }
   const mergedConversationIds = mergePrevious
     ? new Set([...previous.conversationIds, ...conversationIds]) : new Set(conversationIds);
   const mergedRetryHostKeys = mergePrevious
@@ -4821,7 +5018,7 @@ function rememberDeferredStructuredStartup(
   const state: DeferredStructuredStartup = mergePrevious ? previous : {
     hostKeys, pipelineHostKeys: mergedPipelineHostKeys, conversationIds: mergedConversationIds, fencedReceipts: mergedFencedReceipts,
     held: mergedHeld, retryHostKeys: mergedRetryHostKeys,
-    capAdmitted: capAdmitted || (sameEvidence && previous?.capAdmitted === true), message, delayMs,
+    message, delayMs,
   };
   if (mergePrevious) {
     state.hostKeys = hostKeys;
@@ -4830,16 +5027,19 @@ function rememberDeferredStructuredStartup(
     state.fencedReceipts = mergedFencedReceipts;
     state.held = mergedHeld;
     state.retryHostKeys = mergedRetryHostKeys;
-    state.capAdmitted = capAdmitted || previous.capAdmitted;
     state.message = message;
   }
   deferredStartup = state;
   /* Past the cap, pending work takes a row that still cannot be decided, on
      demand as well as in a pass. Automatic stage recovery still waits for
      the evidence to be resolved. */
-  if (!mergePrevious) setRestartCutHeldRows(mergedHeld.keys(), { admitPendingWork: state.capAdmitted });
+  if (!mergePrevious) {
+    setRestartCutHeldRows(mergedHeld.keys(), { admitPendingWork: true });
+    for (const [key, stamp] of mergedHeld) if (stamp.cap !== "admitted") holdRestartCutRow(key);
+  }
   if (!sameEvidence) console.error(`[structured hosts] ${message}; re-probing the evidence`, { hosts: hostKeys, nextProbeMs: state.delayMs });
-  if (!mergePrevious || !state.probeScheduled) scheduleDeferredStartupReprobe(dependencies, registry, state);
+  // A merged deferral already has a timer or a re-probe in flight.
+  if (!mergePrevious) scheduleDeferredStartupReprobe(dependencies, registry, state);
 }
 
 const orphanFollowUps = new WeakMap<AgentRegistry, Set<string>>();
@@ -4901,12 +5101,12 @@ function scheduleDeferredStartupReprobe(
   registry: AgentRegistry,
   state: DeferredStructuredStartup,
 ): void {
-  if (state.probeScheduled) return;
+  if (dependencies.signal?.aborted || state.probeScheduled) return;
   state.probeScheduled = true;
   const schedule = scheduleOutsidePass(dependencies);
   schedule(() => {
     /* A later pass replaced this deferral; its own timer carries it. */
-    if (deferredStartup !== state) return;
+    if (dependencies.signal?.aborted || deferredStartup !== state) return;
     state.probeScheduled = false;
     try { dependencies.assertActive?.(); } catch { return; }
     return reprobeDeferredStructuredStartup(dependencies, registry, state);
@@ -4956,7 +5156,7 @@ async function probeHeldRestartCutRows(
     const value = entry ? currentRestartCutStamp(stamp, entry) : "gone";
     if (value === stamp.value) continue;
     moved = true;
-    state.held.set(key, { ...stamp, value });
+    state.held.set(key, { ...stamp, value, cap: undefined });
   }
   const heldPaths = new Set([...state.held.values()].map((stamp) => stamp.path));
   const heldConversationIds = new Set<string>();
@@ -4990,6 +5190,10 @@ async function reprobeDeferredStructuredStartup(
   registry: AgentRegistry,
   state: DeferredStructuredStartup,
 ): Promise<void> {
+  // A full pass can replace this probe during either evidence read. Mark
+  // only the rows due now. A changed stamp loses its pending admission.
+  const atCap = state.delayMs >= DEFERRED_STARTUP_REPROBE_MAX_MS;
+  if (atCap) for (const stamp of state.held.values()) stamp.cap ??= "pending";
   let unchanged = true;
   try {
     if (state.conversationIds.size > 0 || state.fencedReceipts > 0) {
@@ -5012,10 +5216,10 @@ async function reprobeDeferredStructuredStartup(
         error: error instanceof Error ? error.message : String(error),
       });
     }
-    if (deferredStartup !== state) return;
   }
-  const atCap = state.held.size > 0 && !held.moved && state.delayMs >= DEFERRED_STARTUP_REPROBE_MAX_MS;
-  const admitPendingWork = atCap && (!state.capAdmitted || held.queuedDelivery);
+  if (dependencies.signal?.aborted || deferredStartup !== state) return;
+  const admitPendingWork = [...state.held.values()].some(stamp =>
+    stamp.cap === "pending" || (stamp.cap === "admitted" && atCap && held.queuedDelivery));
   if (unchanged && !held.decidable && !admitPendingWork && state.retryHostKeys.size === 0) {
     state.delayMs = held.moved
       ? DEFERRED_STARTUP_REPROBE_INITIAL_MS
@@ -5024,8 +5228,10 @@ async function reprobeDeferredStructuredStartup(
     return;
   }
   try {
-    await startStructuredHostPass(dependencies, new Set(state.hostKeys), atCap);
+    const capped = new Map([...state.held].filter(([, stamp]) => stamp.cap));
+    await startStructuredHostPass(dependencies, new Set(state.hostKeys), capped);
   } catch (error) {
+    if (dependencies.signal?.aborted) return;
     console.error("[structured hosts] deferred adoption pass failed; re-probing", {
       error: error instanceof Error ? error.message : String(error),
     });
@@ -5106,6 +5312,7 @@ export async function releaseStructuredHostsForViewerDemotion(
       failures.push(error);
     }
   }
+  try { await drainRuntimeEventSyncs(); } catch (error) { failures.push(error); }
   if (failures.length) throw new AggregateError(failures, "structured hosts did not all cross the release boundary");
   startupPasses.delete(agentRegistry());
 }

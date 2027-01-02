@@ -73,6 +73,13 @@ export const ORPHANED_HOST_IN_FLIGHT_GRACE_MS = 3 * 60_000;
  */
 export const ORPHANED_HOST_STOP_REFUSED_HOLD_MS = 2 * 60_000;
 
+/**
+ * How long a message waits for a seat's orphaned engine whose turn is proven
+ * over and which holds only background work. Measured from the first durable
+ * observation of that state alone: no later pass, send or restart moves it.
+ */
+export const ORPHANED_SEAT_BACKGROUND_GRACE_MS = 2 * 60_000;
+
 /** What a durable first observation times: the in-flight grace, or a held
     send behind a refused stop. */
 export type OrphanObservationKind = "grace" | "stop-refused";

@@ -1,3 +1,5 @@
+import { OWNER_CHAT_ACTIONS } from "@/lib/externalRelay/ownerChats";
+import { ownerHistoryInputSchema } from "@/lib/externalRelay/ownerHistory";
 import { withTaskDue } from "@/lib/tasks/taskDue.fixture";
 import { expect, test } from "bun:test";
 import { registerPipelineTick } from "@/lib/pipelines/controllerSignal";
@@ -34,6 +36,32 @@ function inertBindings(overrides: Partial<McpToolBindings> = {}): McpToolBinding
     ...overrides,
   } as McpToolBindings;
 }
+
+test("start_project sends one strict target union through the MCP protocol", async () => {
+  const calls: unknown[] = [];
+  const input = {
+    clientRequestId: "project-fixture-new",
+    operatorRequest: "Start the project and its first task.",
+    target: { kind: "new_project", name: "Sample", folder: { mode: "by_name" } },
+    task: { text: "Prepare the first plan", dueAt: "2030-01-15T12:00:00Z" },
+  };
+  await withProtocolClient(inertBindings({ start_project: async args => {
+    calls.push(args);
+    return { operationId: "operation-fixture", accepted: true, state: "partial", phase: "seat", cause: { code: "launch_held_for_update" } };
+  } }), async client => {
+    expect((await client.listTools()).tools.some(tool => tool.name === "start_project")).toBe(true);
+    expect((await client.callTool({ name: "start_project", arguments: input })).structuredContent)
+      .toMatchObject({ accepted: true, operationId: "operation-fixture", state: "partial", cause: { code: "launch_held_for_update" } });
+    for (const arguments_ of [
+      { ...input, target: { ...input.target, project: "other" } },
+      { ...input, target: { ...input.target, folder: { mode: "by_name", root: "foreign" } } },
+      { ...input, accountId: "other" },
+    ]) {
+      expect((await client.callTool({ name: "start_project", arguments: arguments_ })).isError).toBe(true);
+    }
+    expect(calls).toEqual([input]);
+  });
+});
 
 test.each([100, 101])("pipeline_action account id with %i supplementary characters keeps its UTF-16 bound before dispatch", async count => {
   const received: unknown[] = [];
@@ -91,6 +119,11 @@ test("relay_owner_history advertises and dispatches optional message filters thr
     expect(properties).toMatchObject({ since: { type: "string", maxLength: 32 }, sinceMessageId: id, topicId: id,
       order: { enum: ["oldest-first", "newest-first"] }, cursor: { maxLength: 400 } });
     expect(tool.inputSchema.required).toEqual(["action"]);
+    // Every action an implementation accepts is advertised, and nothing else is.
+    const { action, kind } = properties as Record<string, { enum: string[] }>;
+    const implemented = [...ownerHistoryInputSchema.shape.action.options, "media", "owner_tools", ...OWNER_CHAT_ACTIONS];
+    expect([...action!.enum].sort()).toEqual([...implemented].sort());
+    expect([...kind!.enum].sort()).toEqual(["business", "clone_private", "group", "pinned", "searchable"]);
 
     const args = { action: "messages", chat: "-101" };
     const timestamp = { ...args, since: "2026-10-12T09:00:00.123456+03:00", topicId: 1, order: "newest-first" };
@@ -794,6 +827,28 @@ test.each(["other", "constructor", "__proto__", null, 3])("invalid stage runtime
   expect(TOOL_INPUT_SCHEMAS.pipeline_action.safeParse({ clientRequestId: "bad-runtime", pipelineId: "fixture", action: "override-stage", stageId: "build", runtime }).success).toBe(false);
 });
 
+test.each([10, 240, 1440, null])("a cloud limit of %s minutes reaches create, add-stage and override-stage", cloudLimitMinutes => {
+  const stage = { id: "build", kind: "run", runtime: "claude-cloud", prompt: "Implement", next: null, cloudLimitMinutes };
+  const parsed = TOOL_INPUT_SCHEMAS.create_pipeline.parse({ clientRequestId: "limit", task: "Limit fixture", repoDir: "/workspace/project", stages: [stage] });
+  expect((parsed as { stages: { cloudLimitMinutes?: number | null }[] }).stages[0]!.cloudLimitMinutes).toBe(cloudLimitMinutes);
+  for (const request of [{ action: "add-stage", stage }, { action: "override-stage", stageId: "build", cloudLimitMinutes }]) {
+    expect(TOOL_INPUT_SCHEMAS.pipeline_action.safeParse({ clientRequestId: "limit", pipelineId: "fixture", ...request }).success).toBe(true);
+  }
+});
+
+test.each([0, 9, 1441, 10.5, "60", true])("a cloud limit of %s is refused by both MCP schemas with the field named", cloudLimitMinutes => {
+  const stage = { id: "build", kind: "run", runtime: "claude-cloud", prompt: "Implement", next: null, cloudLimitMinutes };
+  for (const [schema, request] of [
+    [TOOL_INPUT_SCHEMAS.create_pipeline, { task: "Limit fixture", repoDir: "/workspace/project", stages: [stage] }],
+    [TOOL_INPUT_SCHEMAS.pipeline_action, { pipelineId: "fixture", action: "add-stage", stage }],
+    [TOOL_INPUT_SCHEMAS.pipeline_action, { pipelineId: "fixture", action: "override-stage", stageId: "build", cloudLimitMinutes }],
+  ] as const) {
+    const parsed = schema.safeParse({ clientRequestId: "bad-limit", ...request });
+    expect(parsed.success).toBe(false);
+    expect(parsed.error!.issues.map(issue => issue.path.at(-1))).toContain("cloudLimitMinutes");
+  }
+});
+
 test("create_pipeline publishes the stage contract in its tool definition", async () => {
   await withProtocolClient(inertBindings(), async (client) => {
     const listed = await client.listTools();
@@ -804,7 +859,7 @@ test("create_pipeline publishes the stage contract in its tool definition", asyn
     const stage = stages?.items?.properties;
 
     expect(Object.keys(stage ?? {}).sort()).toEqual([
-      "access", "account", "agentMemoryMaxBytes", "effort", "engine", "id", "kind", "model", "next", "onFail", "outputs", "prompt", "role", "runtime", "sandbox", "serviceTier",
+      "access", "account", "agentMemoryMaxBytes", "cloudLimitMinutes", "effort", "engine", "id", "kind", "model", "next", "onFail", "outputs", "prompt", "role", "runtime", "sandbox", "serviceTier",
     ]);
     expect(stage?.kind?.enum).toEqual(["run", "review-loop"]);
     expect(stage?.engine?.enum).toEqual(["claude", "codex", "antigravity"]);
@@ -1108,6 +1163,9 @@ test("telegram_bot_send_document publishes its own schema and the text tool's st
     expect(properties.document?.properties?.caption?.maxLength).toBe(1024);
     expect(properties.format?.enum).toEqual(["plain", "html"]);
     for (const option of ["topicId", "replyToMessageId", "silent"]) expect(properties).toHaveProperty(option);
+    /* The operator-ordered secret field is optional and needs a quote when present. */
+    expect(properties.operatorOrder?.required).toEqual(["quote"]);
+    expect(Object.keys(properties.operatorOrder?.properties ?? {}).sort()).toEqual(["quote", "via"]);
 
     const text = listed.tools.find((entry) => entry.name === "telegram_bot_send")!;
     expect(text.inputSchema.properties).not.toHaveProperty("document");

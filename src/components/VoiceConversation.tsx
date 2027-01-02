@@ -40,17 +40,13 @@ export function VoiceConversationButton({
         aria-label={label}
         aria-pressed={active}
         onClick={() => void (active ? stop() : start())}
-        className={`composer-ghost inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-control border focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/40 ${
-          active
-            ? "border-danger/60 bg-danger/10 text-danger hover:bg-danger/20"
-            : "border-border text-muted hover:bg-sunken hover:text-accent"
-        }`}
+        className="fld-icon"
       >
         {busy
-          ? <Loader2 className="h-4 w-4 animate-spin" aria-hidden />
+          ? <Loader2 className="animate-spin" aria-hidden />
           : active
-            ? <Square className="h-3.5 w-3.5 fill-current" aria-hidden />
-            : <AudioLines className="h-4 w-4" aria-hidden />}
+            ? <Square className="fill-current" aria-hidden />
+            : <AudioLines aria-hidden />}
       </button>
     </Hint>
   );

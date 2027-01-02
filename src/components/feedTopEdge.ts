@@ -65,13 +65,30 @@ const FRAME_PX = 16;
    Reading starts one feed row early, so a row between two feed rows (a live
    turn, a deputy) that straddles the edge is still seen. Without feed rows the
    whole list is read. */
-function rowsAtEdge(scroller: HTMLElement, edge: number): HTMLElement[] {
+function rowsAtEdge(scroller: HTMLElement, feed: HTMLElement[], under: HTMLElement | null): HTMLElement[] {
   const rows = Array.from(scroller.querySelectorAll<HTMLElement>(ROW_SELECTOR));
-  const feed = readingRows(scroller);
-  const under = firstRowPastTop(feed, edge + SLIVER_PX);
   const first = feed[Math.max(0, (under ? feed.indexOf(under) : feed.length) - 1)];
   const start = first ? rows.indexOf(first) : 0;
   return start > 0 ? rows.slice(start) : rows;
+}
+
+/* An answer's head stays at the feed's top while its text goes by under it, so
+   that text comes to rest at the head's lower edge. The answer's own row is
+   still aligned to the feed's: `answer` is that row, null while no head
+   covers the edge. */
+function topEdge(scroller: HTMLElement): { bare: number; edge: number; answer: HTMLElement | null; head: HTMLElement | null; rows: HTMLElement[]; pushed?: EdgeCut } {
+  const bare = scroller.getBoundingClientRect().top + scroller.clientTop;
+  const feed = readingRows(scroller);
+  const under = firstRowPastTop(feed, bare + SLIVER_PX) ?? null;
+  const rows = rowsAtEdge(scroller, feed, under);
+  const head = under?.querySelector<HTMLElement>("[data-answer-head]");
+  if (under && head && under.getBoundingClientRect().top < bare - EXACT) {
+    const box = head.getBoundingClientRect();
+    /* The end of its answer pushes the head out: the head is what is cut. */
+    if (box.top < bare - SLIVER_PX && box.bottom > bare + SLIVER_PX) return { bare, edge: box.bottom, answer: under, head, rows, pushed: { hidden: backPx(bare - box.top), shown: Math.ceil(box.bottom - bare - EXACT) } };
+    if (box.top <= bare + SLIVER_PX && box.bottom > bare) return { bare, edge: box.bottom, answer: under, head, rows };
+  }
+  return { bare, edge: bare, answer: null, head: null, rows };
 }
 
 /** The first row crossing the top edge that fits; a zero cut when the edge
@@ -79,12 +96,13 @@ function rowsAtEdge(scroller: HTMLElement, edge: number): HTMLElement[] {
     to align, which leaves the edge to the ink. */
 export function rowEdgeCut(scroller: HTMLElement): EdgeCut | null {
   if (scroller.scrollHeight <= scroller.clientHeight) return null;
-  const bounds = scroller.getBoundingClientRect();
-  const edge = bounds.top + scroller.clientTop;
+  const top = topEdge(scroller);
+  if (top.pushed) return top.pushed;
   const fit = scroller.clientHeight * ROW_FIT;
   /* Crossing rows too tall to align: the rows around the one that fits. */
   const around: number[] = [];
-  for (const row of rowsAtEdge(scroller, edge)) {
+  for (const row of top.rows) {
+    const edge = row === top.answer ? top.bare : top.edge;
     const rect = row.getBoundingClientRect();
     if (rect.bottom <= edge + SLIVER_PX) continue;
     /* The next row starts at the edge or a row gap below it: the edge sits on
@@ -119,12 +137,17 @@ const MAX_BAND_NODES = 2_000;
 
 type Span = { top: number; bottom: number };
 
+/* A control that is a line of the text it stands in, with a press target
+   taller than that line (`data-line-target`): it is read by its words, or the
+   target would hold the text line above it as part of one tall control. */
+const isControl = (element: Element) => element.tagName === "BUTTON" && !element.hasAttribute("data-line-target");
+
 /* Text lines and row-sized controls that intersect the band, from the
    subtrees of `roots` whose boxes reach it. A line is trimmed to the boxes of
    the overflow containers it sits in below the feed itself (a long output
    scrolls inside its own capped box), so text clipped out of sight is never
    counted as crossing the edge. */
-function bandInk(roots: readonly Element[], scroller: Element, low: number, high: number): Span[] {
+function bandInk(roots: readonly Element[], scroller: Element, low: number, high: number, head?: Element | null): Span[] {
   const spans: Span[] = [];
   const range = document.createRange();
   let visited = 0;
@@ -140,7 +163,7 @@ function bandInk(roots: readonly Element[], scroller: Element, low: number, high
     /* `display: contents` has no box of its own; its children still do. */
     const boxed = rect.width > 0 || rect.height > 0;
     if (boxed && !(rect.bottom > low && rect.top < high)) return;
-    if (element.tagName === "BUTTON") {
+    if (isControl(element)) {
       if (rect.height <= MAX_CONTROL_PX) keep(rect.top, rect.bottom, clip);
       return;
     }
@@ -151,6 +174,7 @@ function bandInk(roots: readonly Element[], scroller: Element, low: number, high
     }
     if (inner.bottom <= inner.top) return;
     for (const child of element.childNodes) {
+      if (child === head) continue;
       if (child.nodeType === Node.TEXT_NODE) {
         if (!child.textContent?.trim()) continue;
         range.selectNodeContents(child);
@@ -190,7 +214,7 @@ function bandInk(roots: readonly Element[], scroller: Element, low: number, high
 export function inkEdgeCut(scroller: HTMLElement, probe = true): EdgeCut | null {
   if (scroller.scrollHeight <= scroller.clientHeight || typeof document.elementFromPoint !== "function") return null;
   const bounds = scroller.getBoundingClientRect();
-  const edge = bounds.top + scroller.clientTop;
+  const { edge, head, rows } = topEdge(scroller);
   /* Read the outermost row crossing the edge, the one too tall to align; with
      none, whatever the edge probes hit. */
   let span: Span = { top: -Infinity, bottom: Infinity };
@@ -198,7 +222,7 @@ export function inkEdgeCut(scroller: HTMLElement, probe = true): EdgeCut | null 
   /* Rows that end within a frame above the edge, and the one crossing it:
      the only rows whose controls can reach the edge. */
   const near: HTMLElement[] = [];
-  for (const row of rowsAtEdge(scroller, edge)) {
+  for (const row of rows) {
     const rect = row.getBoundingClientRect();
     if (rect.top >= edge) break;
     if (rect.bottom > edge - FRAME_PX) near.push(row);
@@ -221,11 +245,11 @@ export function inkEdgeCut(scroller: HTMLElement, probe = true): EdgeCut | null 
   const overhangs: Span[] = [];
   for (const control of new Set(near.flatMap((row) => Array.from(row.querySelectorAll("button"))))) {
     const rect = control.getBoundingClientRect();
-    if (rect.height > MAX_CONTROL_PX || rect.top >= edge || rect.bottom <= edge) continue;
+    if (!isControl(control) || head?.contains(control) || rect.height > MAX_CONTROL_PX || rect.top >= edge || rect.bottom <= edge) continue;
     overhangs.push({ top: rect.top, bottom: rect.bottom });
     span = { top: Math.min(span.top, rect.top), bottom: Math.max(span.bottom, rect.bottom) };
   }
-  const ink = [...bandInk(roots, scroller, edge - BAND_PX, edge + BAND_PX), ...overhangs];
+  const ink = [...bandInk(roots, scroller, edge - BAND_PX, edge + BAND_PX, head), ...overhangs];
   /* After a move of `delta` the edge sits at `edge + delta` in today's
      coordinates; half a pixel of overlap is rounding, not a cut. */
   const crosses = (delta: number) => ink.some((line) => line.top < edge + delta - 0.5 && line.bottom > edge + delta + 0.5);
@@ -268,18 +292,24 @@ export function restingDelta(scroller: HTMLElement): number {
    back, into the blank space under the last row, while that blank covers it
    and the tail stays inside the follow band; otherwise forward, by a spacer
    under the last row, so the cut row leaves whole and the next one starts at
-   the edge. A row that fits is shorter than ROW_FIT of the screen, so is the
-   spacer; the newest line always stays in view. */
+   the edge. A taller row gives up only the line the edge slices: the rest of
+   it is worth more than a blank of its height, above all with the keyboard up. */
 const TAIL_BACK_MAX_PX = 40;
+/* One line of the phone's feed. */
+const TAIL_BLANK_MAX_PX = 44;
 
 export type TailPlan = { back: number } | { spacer: number } | null;
 
 /** How a feed pinned to its tail aligns its top edge. `slack` is the blank
     height between the last row and the viewport's bottom. */
 export function tailPlan(scroller: HTMLElement, slack: number): TailPlan {
-  const cut = rowEdgeCut(scroller) ?? inkEdgeCut(scroller);
+  const row = rowEdgeCut(scroller);
+  /* A row that starts just under the edge does not make it clear: the last
+     line of the answer it stands in can still be cut above it. */
+  const starts = row === ON_BOUNDARY;
+  const whole = !starts && row && (row.hidden <= Math.min(slack, TAIL_BACK_MAX_PX) || row.shown <= TAIL_BLANK_MAX_PX);
+  const cut = whole ? row : inkEdgeCut(scroller, !starts);
   if (!cut) return null;
-  if (cut === ON_BOUNDARY) return null;
   if (cut.hidden <= Math.min(slack, TAIL_BACK_MAX_PX)) return { back: cut.hidden };
   return cut.shown > 0 && cut.shown !== Infinity ? { spacer: cut.shown } : null;
 }

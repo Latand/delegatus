@@ -1,6 +1,10 @@
+import { archiveEvidence, currentArchive, readArchive } from "./archiveReader";
+import type { ArchivedLane } from "./archiveList";
 import { issueDeliveryHoldsArchive } from "@/lib/forge/issueDelivery";
 import { loadTasksByIds } from "@/lib/tasks/store";
 import { withdrawPipelineMerge } from "./mergeSuccessor";
+import { retireContinuationPublication } from "./headContinuation";
+import { mergeStageRefusal, MergeStageRefusedError } from "./mergeStageAdmission";
 import { hostTerminationCheckpointCurrent, hostTerminationKey } from "./hostTerminationProof";
 import { settleAttemptAccounting } from "./attemptAccounting";
 import { declaredClassSchema } from "./accounting";
@@ -22,14 +26,16 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import { withViewerOperation } from "@/lib/viewerLoopMonitor";
 import fs from "node:fs";
 import path from "node:path";
-import { pipelineHasPullRequest } from "@/lib/forge/resolve";
+import { indexMergeHolds, pipelineHasPullRequest } from "@/lib/forge/resolve";
 import { deliveryPullRequestRepository } from "@/lib/forge/workLinks";
 import { statePath } from "@/lib/configDir";
 import { canonicalProject, projectAliasSnapshot, projectAliasResolver } from "@/lib/projects/aliases";
 import { canonicalProjectKeys, replaceProjectKeySource } from "@/lib/projects/projectKeyIndex";
 import { FileTransactionBusyError, refuseBusyBeforeAdmission, StoreBusyBeforeAdmissionError } from "@/lib/state/fileTransaction";
 import { jsonArrayRecordBytes, preservedRecordJson, rememberRecordBytes, registryRecordKey, reportRegistryRecord, stringifyRegistryDocument, type RegistryRecordIssue } from "@/lib/state/registryRecords";
-import { initializeStateCollections, stateCollectionsInitialized, pipelineHasIntegrationMetadata, readStateCollectionRevisions, stateEvidenceVersion, pipelineEvidenceRevision, readPipelineRowsForTask, readPipelineRowsForTasks, readPipelineRetentionFacts, readRecipientPipelineEvidence, type PipelineRecipientSelection, readCompactPipelineEvidence, type CompactEvidenceCache, visitStateCollectionsRows, readStateCollectionsRows, StatePatchRowBudgetExceededError, StateSnapshotChangedError, SqliteStateCollection, type StateBoundedTransaction, type StateCollectionSeed, type StateCommitFence } from "@/lib/state/sqliteStateStore";
+import { parseSqliteJson } from "@/lib/sqliteReadAttribution";
+import { openArchivePredicate } from "@/lib/state/pipelineControllerSchedule";
+import { sharedStateReadonlyDatabase, initializeStateCollections, stateCollectionsInitialized, pipelineHasIntegrationMetadata, readStateCollectionRevisions, stateEvidenceVersion, pipelineEvidenceRevision, readPipelineRowsForTask, readPipelineRowsForTasks, readPipelineRetentionFacts, readRecipientPipelineEvidence, type PipelineRecipientSelection, readCompactPipelineEvidence, type CompactEvidenceCache, visitStateCollectionsRows, readStateCollectionsRows, StatePatchRowBudgetExceededError, StateSnapshotChangedError, SqliteStateCollection, projectedOwners, type OwnerProjection, type StateBoundedTransaction, type StateCollectionSeed, type StateCommitFence } from "@/lib/state/sqliteStateStore";
 import type { BoardTask } from "@/lib/tasks/types";
 import { pipelineActivitySettled } from "./types";
 import type { Pipeline, PipelineCreationIntent, PipelineDeliveryTarget, PipelinePublication, PipelineStage } from "./types";
@@ -181,6 +187,11 @@ export async function selectControllerPipelines(kind: import("@/lib/state/pipeli
   return pipelineStore().pipelineControllerSelection(kind, throughOrder, controllerPipelineKeys());
 }
 
+export function selectForgePipelines(kind: import("@/lib/state/pipelineControllerSchedule").ForgeSelection) {
+  return withViewerOperation("forge.auto-merge", () => waitForStateLock("pipelines.controller-read", () =>
+    pipelineStore().forgeSelection(kind, lane => lane.delivery)));
+}
+
 export async function selectProvisioningSlice(throughOrder: number, now: number): Promise<Pipeline[]> {
   return pipelineStore().pipelineControllerSelection("provisioning", throughOrder, controllerPipelineKeys(), { now, limit: 4 });
 }
@@ -208,6 +219,7 @@ export async function controllerAttemptWindow(id: string, after: number, stage: 
   return withViewerOperation("pipelines.controller-read", () => waitForStateLock("pipelines.controller-attempts", () =>
     stateLockAttempt("pipelines.controller-attempts", () => performanceSpans.sync("controller.lane", () => ({
       window: pipelineStore().pipelineAttemptWindow(id, after, 16), current: pipelineStore().pipelineCurrentReferences(id, stage),
+      total: pipelineStore().pipelineAttemptCount(id),
     })))));
 }
 export async function controllerOtherTerminalHosts(id: string, selected: readonly number[]): Promise<boolean> {
@@ -276,8 +288,8 @@ export async function deferPipelineControllerWork(work: import("@/lib/state/pipe
 export async function pipelineControllerReady(now: number, excluded: readonly string[]) {
   return waitForStateLock("pipelines.controller-schedule", () => stateLockAttempt("pipelines.controller-schedule", () => pipelineStore().pipelineTickReady(now, excluded)));
 }
-export async function acknowledgePipelineControllerWork(work: import("@/lib/state/pipelineControllerSchedule").PipelineTickWork, cursor: number, dueAt: number) {
-  return (await waitForStateLock("pipelines.controller-schedule", pipelineStore)).acknowledgePipelineTick(work, cursor, dueAt);
+export async function acknowledgePipelineControllerWork(work: import("@/lib/state/pipelineControllerSchedule").PipelineTickWork, cursor: number, dueAt: number, parked = false) {
+  return (await waitForStateLock("pipelines.controller-schedule", pipelineStore)).acknowledgePipelineTick(work, cursor, dueAt, parked);
 }
 
 export type PipelineStartupOwnership = { id: string; attempts: Array<{ conversationId: string | null; agentPath: string | null; sessionId: string | null; state: string; suspended?: true }>;
@@ -285,6 +297,13 @@ export type PipelineStartupOwnership = { id: string; attempts: Array<{ conversat
 type CompactPipelineEvidence = { key: string; ownership?: PipelineStartupOwnership; issue?: RegistryRecordIssue };
 type PreparedPipelineEvidence = { pipelines: Pipeline[]; ownership?: PipelineStartupOwnership[]; issues: RegistryRecordIssue[]; signature: string };
 let compactEvidence: CompactEvidenceCache<CompactPipelineEvidence> | undefined;
+export function compactPipelineRecord(record: unknown, collection: string): CompactPipelineEvidence {
+  const key = registryRecordKey(record);
+  return performanceSpans.sync("pipeline.validate", () => isPipeline(record))
+    ? { key, ownership: startupOwnership(record as Pipeline) }
+    : { key, issue: pipelineRecordIssue(record, collection) };
+}
+
 function startupOwnership(pipeline: Pipeline): PipelineStartupOwnership {
   const attempts = pipeline.runs.flatMap(run => run.attempts);
   return { id: pipeline.id,
@@ -305,6 +324,11 @@ function evidenceFileIdentity(filename: string): string {
   catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return "missing"; throw error; }
 }
 class PipelineEvidenceChangedError extends PipelineStoreError {}
+
+/** An earlier-finishing list can change while its sibling is still preparing. */
+export function pipelineListSignature(): string {
+  return JSON.stringify([evidenceSignature(), projectAliasSnapshot()]);
+}
 
 function evidenceSignature(): string {
   return performanceSpans.sync("pipeline.identity", readEvidenceSignature);
@@ -357,12 +381,8 @@ async function preparePipelineEvidence(mode: "startup" | "health" | "ownership" 
     const pipelines: Pipeline[] = [];
     const issues: RegistryRecordIssue[] = [];
     if (mode !== "startup") {
-      const prepared = await readCompactPipelineEvidence(stateDatabaseFile(), compactEvidence, (record, collection) => {
-        const key = registryRecordKey(record);
-        return performanceSpans.sync("pipeline.validate", () => isPipeline(record))
-          ? { key, ownership: startupOwnership(record as Pipeline) }
-          : { key, issue: pipelineRecordIssue(record, collection) };
-      }, budget);
+      const prepared = await readCompactPipelineEvidence(filename, compactEvidence, compactPipelineRecord, budget,
+        archiveEvidence<CompactPipelineEvidence>(filename, { kind: "ownership" }, budget), true);
       assertPipelineEvidenceBudget(budget);
       if (prepared) {
         const identities = new Set<string>();
@@ -645,6 +665,7 @@ function reviveLoadedPipeline(pipeline: Pipeline, resolveProject: (project: stri
             providerRecoveryBudget: attempt.providerRecoveryBudget ? { ...attempt.providerRecoveryBudget,
               ...(attempt.providerRecoveryBudget.triedAccounts ? { triedAccounts: [...attempt.providerRecoveryBudget.triedAccounts] } : {}),
               ...(attempt.providerRecoveryBudget.failedAccounts ? { failedAccounts: [...attempt.providerRecoveryBudget.failedAccounts] } : {}) } : undefined,
+            ...(attempt.refusalExitProgress ? { refusalExitProgress: { ...attempt.refusalExitProgress } } : {}),
             providerWait: attempt.providerWait ? { ...attempt.providerWait, condition: { ...attempt.providerWait.condition },
               ...(attempt.providerWait.stageRetry ? { stageRetry: { ...attempt.providerWait.stageRetry } } : {}),
               ...(attempt.providerWait.failedAccounts ? { failedAccounts: [...attempt.providerWait.failedAccounts] } : {}) } : undefined,
@@ -849,11 +870,9 @@ export function pipelineStateCollectionSeeds(): [StateCollectionSeed<unknown>, S
   ];
 }
 
-/** The archive list keeps every lane's structure, ids, states and short
-    values in memory. Role scaffolds, prompts, stage inputs, outputs and report
-    texts are nine tenths of an archived lane and are read from its row when a
-    reader asks for one. */
-const ARCHIVED_PIPELINE_INLINE_TEXT = 512;
+export function decodeArchivedLane(value: unknown) {
+  return decodePipeline(value, "pipelines_archive");
+}
 
 function stores(): { active: SqliteStateCollection<Pipeline>; archive: SqliteStateCollection<Pipeline> } {
   const filename = stateDatabaseFile();
@@ -861,7 +880,6 @@ function stores(): { active: SqliteStateCollection<Pipeline>; archive: SqliteSta
   if (held) return held;
   initializeStateCollections(filename, pipelineStateCollectionSeeds());
   const common = {
-    readCacheKey: JSON.stringify(["pipeline-v1", PIPELINE_ROLE_IDS]),
     schemaVersion: PIPELINES_SCHEMA_VERSION,
     compatibleSchemaVersions: [6],
     busyMessage: "pipeline state is busy",
@@ -889,15 +907,15 @@ function stores(): { active: SqliteStateCollection<Pipeline>; archive: SqliteSta
   const active = new SqliteStateCollection<Pipeline>(filename, {
     ...common,
     collection: "pipelines",
+    readCacheKey: JSON.stringify(["pipeline-v1", PIPELINE_ROLE_IDS]),
     controllerActive: pipelineControllerActive,
     strictDecode: true,
   });
   const archive = new SqliteStateCollection<Pipeline>(filename, {
     ...common,
     collection: "pipelines_archive",
-    decode: (value) => decodePipeline(value, "pipelines_archive"),
+    decode: decodeArchivedLane,
     strictDecode: true,
-    deferTextLongerThan: ARCHIVED_PIPELINE_INLINE_TEXT,
   });
   const created = { active, archive };
   pipelineStores.set(filename, created);
@@ -912,21 +930,31 @@ function archiveStore(): SqliteStateCollection<Pipeline> {
   return stores().archive;
 }
 
+/** A moving registry is read again this often before its reader gives up. */
+const OWNER_READ_ATTEMPTS = 3;
 /** One worktree slice rechecks current owners before every action. Keep only
- * its projection, and only while the database, aliases and revision match. */
+ * its projection: a later read decodes the rows written since, and starts over
+ * when the database file or the project aliases were replaced meanwhile. */
 export function worktreeOwnerReader<R>(project: (row: Pipeline) => R) {
-  let cached: { key: string; owners: R[] } | undefined;
+  let held: { projection: OwnerProjection<R>; owners: R[] } | undefined;
   return () => {
-    const active = pipelineStore();
-    const key = () => JSON.stringify([evidenceFileIdentity(stateDatabaseFile()), active.signature(), projectAliasSnapshot()]);
-    const before = key();
-    if (cached?.key === before) return cached.owners;
-    cached = undefined;
-    const owners = active.projectOwners(project);
-    if (before !== key()) throw new StateSnapshotChangedError();
-    cached = { key: before, owners };
-    return owners;
+    for (let attempt = 1; ; attempt++) {
+      try {
+        const projection = pipelineStore().projectOwners(project, held?.projection);
+        if (projection !== held?.projection) held = { projection, owners: projectedOwners(projection) };
+        return held!.owners;
+      } catch (error) {
+        if (!(error instanceof StateSnapshotChangedError) || attempt >= OWNER_READ_ATTEMPTS) throw error;
+        held = undefined;
+      }
+    }
   };
+}
+
+/** The archived lanes' facts, reading only the rows written since `prior`. The
+ * facts must not depend on project aliases: a change there keeps `prior`. */
+export function projectArchivedOwners<R>(project: (row: Pipeline) => R, prior?: OwnerProjection<R>): Promise<OwnerProjection<R>> {
+  return archiveStore().projectOwnersPaged(project, prior);
 }
 
 /** SQLite revisions, database identity and project aliases validate the shared
@@ -940,8 +968,11 @@ function cachedPipelines(): readonly Pipeline[] {
     Every call still returns independently mutable records via the same revive
     pass `loadPipelines` uses, so a projection overlay can never write into the
     cache. */
-export function loadPipelinesForProjection(): Pipeline[] {
-  return cachedPipelines().map((pipeline) => withDeliveryPublicationDetail(cloneLoadedPipeline(pipeline)));
+export function loadPipelinesForProjection(onSource?: (source: Pipeline) => void): Pipeline[] {
+  return boardPipelines(cachedPipelines()).map((pipeline) => {
+    onSource?.(pipeline);
+    return withDeliveryPublicationDetail(cloneLoadedPipeline(pipeline));
+  });
 }
 
 /** Reuse the lane card's existing publication/detail slot. Never persist this
@@ -968,11 +999,43 @@ export function withDeliveryPublicationDetail(pipeline: Pipeline): Pipeline {
  */
 const pipelineProjectKeys = new WeakMap<readonly Pipeline[], { aliases: string; projects: ReadonlySet<string> }>();
 export function loadPipelinesForList(): readonly Pipeline[] {
-  const pipelines = cachedPipelines();
-  const aliases = JSON.stringify(projectAliasSnapshot().aliases);
+  return registerPipelineProjects(cachedPipelines());
+}
+
+// Keep controller and history walks on their original collections. Only
+// board readers supplement the hot generation with visible unfinished rows.
+const boardGenerations = new WeakMap<readonly Pipeline[], { revision: number; rows: readonly Pipeline[] }>();
+export function loadBoardPipelines(): readonly Pipeline[] {
+  return registerPipelineProjects(boardPipelines(cachedPipelines()));
+}
+
+function boardPipelines(hot: readonly Pipeline[]): readonly Pipeline[] {
+  const archive = archiveStore();
+  const revision = archive.revision();
+  const held = boardGenerations.get(hot);
+  if (held?.revision === revision) return held.rows;
+  const db = sharedStateReadonlyDatabase(archive.filename);
+  const extra: Pipeline[] = [];
+  let active: Set<string> | undefined;
+  for (const row of db.query<{ row_key: string; value_json: string }, []>(
+    `SELECT row_key,value_json FROM state_rows WHERE ${openArchivePredicate}`,
+  ).iterate()) {
+    active ??= new Set(hot.map(lane => lane.id));
+    if (active.has(row.row_key)) continue;
+    const lane = decodePipeline(parseSqliteJson(row.value_json, db), "pipelines_archive");
+    if (lane) extra.push(lane);
+  }
+  const rows = extra.length ? [...hot, ...extra] : hot;
+  boardGenerations.set(hot, { revision, rows });
+  return rows;
+}
+
+function registerPipelineProjects(pipelines: readonly Pipeline[], snapshot = projectAliasSnapshot()): readonly Pipeline[] {
+  const aliases = JSON.stringify(snapshot.aliases);
   let membership = pipelineProjectKeys.get(pipelines);
   if (membership?.aliases !== aliases) {
-    membership = { aliases, projects: canonicalProjectKeys(pipelines.map(pipeline => pipeline.project)) };
+    const canonical = projectAliasResolver(snapshot);
+    membership = { aliases, projects: new Set(pipelines.map(pipeline => canonical(pipeline.project))) };
     pipelineProjectKeys.set(pipelines, membership);
   }
   replaceProjectKeySource("pipelines", membership.projects);
@@ -981,14 +1044,21 @@ export function loadPipelinesForList(): readonly Pipeline[] {
 
 /** Seat startup fills and freezes the shared list with timer opportunities. */
 export async function loadPipelinesForListAsync(): Promise<readonly Pipeline[]> {
-  const rows = await pipelineStore().loadReadonlyAsync();
+  const store = pipelineStore();
+  const authority = JSON.stringify(projectAliasSnapshot());
+  const identity = evidenceFileIdentity(store.filename), revision = store.revision();
+  const rows = await store.loadReadonlyAsync();
   if (!Object.isFrozen(rows)) {
     // Incremental snapshots retain frozen records. Only changed graphs owe
     // work; yielding for every retained row can exhaust a busy seat's budget.
     await forEachCooperatively(rows.filter(row => !Object.isFrozen(row)), row => { deepFreeze(row); }, { batchSize: 1, timeBudgetMs: 8 });
     Object.freeze(rows);
   }
-  return loadPipelinesForList();
+  const snapshot = projectAliasSnapshot();
+  if (JSON.stringify(snapshot) !== authority || store.revision() !== revision || evidenceFileIdentity(store.filename) !== identity) {
+    throw new StateSnapshotChangedError();
+  }
+  return registerPipelineProjects(rows, snapshot);
 }
 
 /** How long a pipeline mutation waits for the registry lease before it refuses
@@ -1306,6 +1376,8 @@ export async function createPipelineWithDelivery(pipeline: Pipeline, target: Pip
       }))) {
       throw new Error("target already owned or has unfinished PR work; Delegatus could not claim the refresh delivery branch");
     }
+    const refusal = mergeStageRefusal(pipeline, target, comparison, () => tx.pipelineLookup({ ...target, active: true }));
+    if (refusal) throw new MergeStageRefusedError(refusal.error);
     assignPipelineDelivery(pipeline, target, comparison, tx.pipelineLookup);
     tx.put(pipeline);
     return pipeline;
@@ -1370,6 +1442,8 @@ export async function takeoverPipelineDelivery(id: string, expectedOwner: string
     pipeline.publicationRecovery = mergePublicationRecovery(old?.publicationRecovery, pipeline.publicationRecovery);
     if (old?.delivery && activeOld) {
       withdrawPipelineMerge(old, `Merge superseded by delivery owner ${pipeline.id}`, new Date().toISOString());
+      const retired = retireContinuationPublication(old, `delivery was taken over by ${pipeline.id} before the push started`);
+      if (retired) deliveryJournal(old, "recovery", retired, conversationId);
       old.delivery.active = false;
       old.delivery.publish = "disabled";
       old.delivery.releasedAt = new Date().toISOString();
@@ -1413,54 +1487,47 @@ export function savePipelines(pipelines: Pipeline[]): void {
     the full record for the closed list and by-id reads. */
 const SETTLED_PIPELINE_ARCHIVE_AFTER_MS = 3 * 24 * 60 * 60 * 1000;
 
-/** Shared archive rows, validated by revision, database identity and decoder
- * authority. Projection consumers must never mutate this frozen graph.
- *
- * Contract of a listed lane. Its structure and every value up to
- * ARCHIVED_PIPELINE_INLINE_TEXT characters are in memory. A longer text (role
- * scaffold, prompt, spec, stage input, output, report text) is read from the
- * lane's row when a reader asks for it: one row read per lane, named
- * `state.deferred-text` in the loop-gap reads, with rows kept decoded up to
- * 32 MB. A reader that walks long text across the whole list therefore reads
- * every archived row once per walk; take `selectArchivedPipelines` or a by-id
- * read for that instead.
- *
- * A lane held across a rewrite of its own row keeps its listed values.
- * `JSON.stringify` of it serializes the current row whole, so a response is
- * one consistent record. A direct read of one of its long texts throws
- * StateSnapshotChangedError, because the listed version's text is gone and a
- * later version's text does not belong to the listed values. Archived rows
- * are written once when a lane settles, so this needs the same lane archived
- * again while a reader holds the list. */
-export function loadArchivedPipelinesForList(): readonly Pipeline[] {
-  const rows = archiveStore().loadReadonly();
-  freezeArchive(rows);
-  return rows;
+/** After lock admission, a stale preparation must defer the mutation. */
+export function loadArchivedPipelinesForList(): readonly ArchivedLane[] {
+  return currentArchive(archiveStore()).lanes;
 }
 
-export async function loadArchivedPipelinesForListAsync(): Promise<readonly Pipeline[]> {
-  const rows = await archiveStore().loadReadonlyAsync();
-  if (!Object.isFrozen(rows)) {
-    await forEachCooperatively(rows.filter(row => !Object.isFrozen(row)), row => { deepFreeze(row); }, { batchSize: 1, timeBudgetMs: 8 });
-    Object.freeze(rows);
+export async function loadArchivedPipelinesForListAsync(): Promise<readonly ArchivedLane[]> {
+  return readArchive(archiveStore());
+}
+
+export function assertPipelineListsReadable() {
+  const archive = currentArchive(archiveStore());
+  const live = readStateCollectionsRows(stateDatabaseFile(), ["pipelines"]).get("pipelines");
+  if (archive.records.size !== archive.lanes.length || !live || !live.every(isPipeline)) {
+    throw new PipelineStoreError("cannot verify pipeline membership for finished work cleanup");
   }
-  return rows;
 }
 
-function freezeArchive(value: unknown): void {
-  if (!value || typeof value !== "object" || Object.isFrozen(value)) return;
-  for (const child of Object.values(value)) freezeArchive(child);
-  Object.freeze(value);
-}
-
-/** Cold records use the same per-record isolation and strict JSON parsing as
-    the active collection. */
+/** Offline diagnostics only. Never populate a shared list cache with bodies. */
 export function loadArchivedPipelines(): Pipeline[] {
-  return archiveStore().snapshot();
+  archiveStore();
+  const rows = readStateCollectionsRows(stateDatabaseFile(), ["pipelines_archive"]).get("pipelines_archive");
+  if (!rows) throw new PipelineStoreError("archive unavailable");
+  return rows.flatMap(row => decodeArchivedLane(row) ?? []);
 }
 
-export function selectArchivedPipelines(select: (pipeline: Pipeline) => boolean, limit: number): Promise<Pipeline[]> {
-  return archiveStore().selectReadonlyAsync(select, limit);
+export async function selectArchivedPipelines(select: (pipeline: ArchivedLane) => boolean, limit: number): Promise<Pipeline[]> {
+  const lanes = await loadArchivedPipelinesForListAsync();
+  const store = archiveStore();
+  const selected: Pipeline[] = [];
+  let start = performance.now();
+  for (const lane of lanes) {
+    if (selected.length >= limit) break;
+    if (select(lane)) {
+      const row = store.get(lane.id);
+      if (!row) throw new StateSnapshotChangedError();
+      selected.push(row);
+    }
+    if (performance.now() - start >= 8) { await yieldToRuntime(); start = performance.now(); }
+  }
+  if (loadArchivedPipelinesForList() !== lanes) throw new StateSnapshotChangedError();
+  return selected;
 }
 
 /** Narrow attention reconciliation to archived owners named by the current
@@ -1500,7 +1567,7 @@ function pipelineSettledForArchive(pipeline: Pipeline, nowMs: number): boolean {
      actionable (running, needs_decision, visible drafts) stays hot. */
   const settledAt = pipeline.closedAt ?? (pipeline.state === "draft" ? pipeline.hiddenAt : null);
   if (!settledAt) return false;
-  const parsed = Date.parse(settledAt);
+  const parsed = Math.max(Date.parse(settledAt), pipeline.mergeReleasedAt ? Date.parse(pipeline.mergeReleasedAt) : 0);
   return Number.isFinite(parsed) && nowMs - parsed > SETTLED_PIPELINE_ARCHIVE_AFTER_MS;
 }
 
@@ -1511,9 +1578,12 @@ export async function archiveSettledPipelines(
   nowMs = Date.now(),
   options: { beforeCommit?: () => void } = {},
 ): Promise<number> {
+  // Retain both the lane that can release the hold and the owner that must resume.
+  const heldBy = indexMergeHolds(await selectForgePipelines("holds"));
   return withViewerOperation("pipelines.controller-read", () => pipelineStore().moveMatchingTo(
     archiveStore(),
-    (pipeline) => pipelineSettledForArchive(pipeline, nowMs),
+    pipeline => pipelineSettledForArchive(pipeline, nowMs)
+      && !((pipeline.state === "completed" || pipeline.delivery?.target.pr || pipeline.merge?.prNumber) && heldBy(pipeline)),
     options,
   ));
 }
@@ -1560,6 +1630,11 @@ export function pipelineRecordReader(pipelineId: string) {
   };
 }
 
+export function findPipelineLaunchOwner(launchId: string): Pipeline | null {
+  const id = pipelineStore().pipelineLaunchOwner(launchId);
+  return id ? findPipelineRecord(id) : null;
+}
+
 /** Full-record read by id: the hot registry first, then the archive. */
 export function findPipelineRecord(pipelineId: string): Pipeline | null {
   return pipelineStore().get(pipelineId) ?? archiveStore().get(pipelineId);
@@ -1570,10 +1645,9 @@ export function findPipelineRecord(pipelineId: string): Pipeline | null {
 export function loadPipelinesForTask(taskId: string): Pipeline[] {
   const filename = stateDatabaseFile();
   // Preserve the store's migration and schema admission for legacy installs.
-  const rows = stateCollectionsInitialized(filename, pipelineStateCollectionSeeds())
-    ? readPipelineRowsForTask(filename, taskId) : null;
-  if (rows === null) return [...loadPipelinesForList(), ...loadArchivedPipelinesForList()]
-    .filter(pipeline => pipeline.taskIds.includes(taskId));
+  if (!stateCollectionsInitialized(filename, pipelineStateCollectionSeeds())) stores();
+  const rows = readPipelineRowsForTask(filename, taskId);
+  if (!rows) throw new PipelineStoreError("task pipeline selection unavailable");
   return rows.flatMap(row => {
     const pipeline = decodePipeline(row);
     return pipeline?.taskIds.includes(taskId) ? [pipeline] : [];

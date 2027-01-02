@@ -2,9 +2,31 @@ import { observeSqlite, parseSqliteJson } from "@/lib/sqliteReadAttribution";
 import type { Database, SQLQueryBindings } from "bun:sqlite";
 import { createHash } from "node:crypto";
 import { canonicalProject, projectAliasSnapshot } from "@/lib/projects/aliases";
+import { isStoredPipeline } from "@/lib/pipelines/storedRecord";
+import { openArchivePredicate } from "@/lib/state/pipelineControllerSchedule";
 import { LIST_ANSWER_BYTES } from "./listAnswers";
 
-type Metadata = { id: string; time: string; project: string; status: string; placement: string; priority: string; hidden: number; text: string; links: string | null };
+// History records admission with isStoredPipeline. Its triggers mark every
+// changed row pending in the same transaction. Only those rows need parsing
+// while the history projection catches up.
+type Admission = { accepted: number | string; shadow: number | string | null };
+function admissionSql(alias: string) {
+  const key = `h.collection=${alias}.collection AND h.row_key=${alias}.row_key`;
+  return `CASE WHEN EXISTS (SELECT 1 FROM history_pending h WHERE ${key}) THEN ${alias}.value_json
+    ELSE EXISTS (SELECT 1 FROM history_inputs h WHERE ${key}) END`;
+}
+const pipelineAdmission = `${admissionSql("state_rows")} AS accepted,
+  CASE WHEN collection='pipelines_archive' THEN (
+    SELECT ${admissionSql("active")} FROM state_rows active
+    WHERE active.collection='pipelines' AND active.row_key=state_rows.row_key
+  ) END AS shadow`;
+function admitted(row: Admission, source: Database) {
+  const valid = (value: Admission["shadow"]) => typeof value === "string"
+    ? isStoredPipeline(parseSqliteJson(value, source)) : value === 1;
+  return valid(row.accepted) && !valid(row.shadow);
+}
+
+type Metadata = Admission & { id: string; time: string; project: string; status: string; placement: string; priority: string; hidden: number; text: string; links: string | null };
 export type Source<T> = { filename: string; read: (id: string) => T | null; database?: Database | null };
 export type BoardScope = { project: string; ids: string[]; query: string; updatedSince: string; queryIds?: string[];
   statuses?: string[]; states?: string[]; placement?: string; priorities?: string[]; openOnly?: boolean; includeClosed?: boolean };
@@ -20,9 +42,9 @@ function sqliteDatabase(): typeof import("bun:sqlite").Database {
   return sqlite.Database;
 }
 
-/** One process-local scalar index per selection. Bootstrap reads only
- * selection fields; later generations replay the indexed SQLite change journal.
- * Full records are fetched by primary key only for the delivered page. */
+/** One process-local scalar index per selection. Bootstrap reads selection
+ * fields and validates pending pipelines. Later generations replay the
+ * indexed SQLite change journal. Page records are fetched by primary key. */
 export class BoardSelection {
   private db: Database;
   private readonly collections: readonly string[];
@@ -31,8 +53,8 @@ export class BoardSelection {
   private indexedProject = "";
   readonly work = { metadataRows: 0, recordReads: 0, rebuilds: 0 };
   constructor(private filename: string, private collection: "tasks" | "pipelines" | "flows",
-    private projects: ProjectSelection = defaultProjects, includeArchivedPipelines = false) {
-    this.collections = collection === "pipelines" && includeArchivedPipelines ? [collection, "pipelines_archive"] : [collection];
+    private projects: ProjectSelection = defaultProjects, private includeSettledArchive = false) {
+    this.collections = collection === "pipelines" ? [collection, "pipelines_archive"] : [collection];
     const Database = sqliteDatabase();
     this.db = observeSqlite(new Database(":memory:"), "board-selection");
     this.db.exec(`CREATE TABLE rows(id TEXT PRIMARY KEY, time TEXT, project TEXT, status TEXT, placement TEXT, priority TEXT, hidden INTEGER, text TEXT);
@@ -46,9 +68,18 @@ export class BoardSelection {
       CREATE INDEX links_pipeline ON links(pipeline);`);
   }
   close() { this.db.close(); }
+  // Keep the archive branch independently indexable for both metadata and
+  // PR references. Both journals still advance the default board index.
+  private sourceTable() {
+    return this.collection === "pipelines" && !this.includeSettledArchive
+      ? `(SELECT collection,row_key,value_json FROM state_rows WHERE collection='pipelines'
+          UNION ALL SELECT collection,row_key,value_json FROM state_rows WHERE ${openArchivePredicate}) AS state_rows`
+      : "state_rows";
+  }
   private metadataSql(projects: readonly string[] = []) {
     const task = this.collection === "tasks";
-    return `SELECT json_extract(value_json,'$.id') AS id,
+    return `SELECT ${this.collection === "pipelines" ? pipelineAdmission : "1 AS accepted, NULL AS shadow"},
+      json_extract(value_json,'$.id') AS id,
       json_extract(value_json,'$.${task ? "updatedAt" : "createdAt"}') AS time,
       json_extract(value_json,'$.project') AS project,
       json_extract(value_json,'$.${task ? "status" : "state"}') AS status,
@@ -57,11 +88,11 @@ export class BoardSelection {
       (json_extract(value_json,'$.${this.collection === "flows" ? "closedAt" : "hiddenAt"}') IS NOT NULL) AS hidden,
       ${this.collection === "flows" ? "''" : `json_extract(value_json,'$.${task ? "text" : "task"}')`} AS text,
       CASE WHEN json_type(value_json,'$.taskIds')='array' THEN json_extract(value_json,'$.taskIds') END AS links
-      FROM state_rows WHERE collection = ? ${task ? "AND row_key GLOB 't:*'" : ""}
+      FROM ${this.sourceTable()} WHERE collection = ? ${task ? "AND row_key GLOB 't:*'" : ""}
       AND json_type(value_json,'$.id')='text'
       AND json_type(value_json,'$.project')='text'
       AND json_type(value_json,'$.${task ? "updatedAt" : "createdAt"}')='text'
-      ${this.collection === "pipelines" ? "AND json_type(value_json,'$.task')='text' AND length(json_extract(value_json,'$.task'))>0 AND json_extract(value_json,'$.state') IN ('draft','provisioning','running','paused','needs_decision','needs_review','completed','closed')" : ""}
+      ${this.collection === "pipelines" ? "AND row_key=json_extract(value_json,'$.id')" : ""}
       ${projects.length ? `AND json_extract(value_json,'$.project') IN (${projects.map(() => "?").join(",")})` : ""}`;
   }
   private remove(id: string) {
@@ -69,20 +100,20 @@ export class BoardSelection {
     this.db.query("DELETE FROM terms WHERE id=?").run(id);
     this.db.query("DELETE FROM links WHERE pipeline=?").run(id);
   }
-  private put(row: Metadata, source: Database) {
+  /** The task links of a row the record reader accepts, or null for a row it
+   * rejects. A rejected active row falls back to the archive in that reader,
+   * so it must never displace an archive candidate with the same id here. */
+  private admit(row: Metadata, source: Database): string[] | null {
     this.work.metadataRows++;
+    if (this.collection !== "pipelines") return [];
+    if (!admitted(row, source) || row.links === null) return null;
+    return parseSqliteJson(row.links, source) as string[];
+  }
+  private put(row: Metadata, taskIds: readonly string[]) {
     this.remove(row.id);
     const text = row.text.toLowerCase();
-    if (this.collection === "pipelines") {
-      // The record reader rejects these retained rows. Remove their old
-      // postings on replay and keep them out of totals, pages and task links.
-      if (row.links === null) return;
-      const taskIds: unknown = parseSqliteJson(row.links, source);
-      if (!Array.isArray(taskIds) || !taskIds.every(task => typeof task === "string")
-        || new Set(taskIds).size !== taskIds.length) return;
-      const addLink = this.db.query("INSERT OR IGNORE INTO links VALUES (?,?)");
-      for (const task of taskIds) addLink.run(task, row.id);
-    }
+    const addLink = this.db.query("INSERT OR IGNORE INTO links VALUES (?,?)");
+    for (const task of taskIds) addLink.run(task, row.id);
     this.db.query("INSERT INTO rows VALUES (?,?,?,?,?,?,?,?)").run(row.id, row.time, row.project, row.status, row.placement, row.priority, row.hidden, text);
     const add = this.db.query("INSERT OR IGNORE INTO terms VALUES (?,?)");
     for (const term of grams(text)) add.run(term, row.id);
@@ -96,7 +127,7 @@ export class BoardSelection {
       const readChanges = source.query<{ row_key: string }, [string, number, number]>(
         "SELECT DISTINCT row_key FROM state_changes WHERE collection=? AND revision>? AND revision<=?"
       );
-      const projectChanged = this.collection === "pipelines" && this.collections.length > 1 && this.indexedProject !== project;
+      const projectChanged = this.includeSettledArchive && this.indexedProject !== project;
       const updates = this.collections.flatMap(collection => {
         const meta = readMeta.get(collection);
         if (!meta) throw new Error(`missing ${collection} collection`);
@@ -112,12 +143,15 @@ export class BoardSelection {
           this.work.rebuilds++;
           this.db.exec("DELETE FROM rows; DELETE FROM terms; DELETE FROM links;");
           // Hot pipelines share one index across project pages and unscoped task links.
-          const indexedScope = this.collection === "pipelines" && this.collections.length === 1 ? "" : project;
+          const indexedScope = this.collection === "pipelines" && !this.includeSettledArchive ? "" : project;
           const projectKeys = indexedScope ? [indexedScope, ...Object.keys(this.projects.aliases()).filter(key => this.projects.canonical(key) === indexedScope)] : [];
           const readRows = source.query<Metadata, SQLQueryBindings[]>(this.metadataSql(projectKeys));
-          // Active rows take precedence, as they do in the by-id reader.
+          // Admitted active rows take precedence, as they do in the by-id reader.
           for (const collection of [...this.collections].reverse()) {
-            for (const row of readRows.iterate(collection, ...projectKeys)) this.put(row, source);
+            for (const row of readRows.iterate(collection, ...projectKeys)) {
+              const taskIds = this.admit(row, source);
+              if (taskIds) this.put(row, taskIds);
+            }
           }
         } else {
           const changedKeys = new Set(updates.flatMap(update => update.changes.map(change => change.row_key)));
@@ -126,18 +160,19 @@ export class BoardSelection {
           // changed id once from the same snapshot across both collections.
           for (const key of changedKeys) {
             if (this.collection === "tasks" && !key.startsWith("t:")) continue;
-            let row: Metadata | null = null;
+            let admitted: { row: Metadata; taskIds: string[] } | null = null;
             for (const collection of this.collections) {
-              row = readRow.get(collection, key);
-              if (row) break;
+              const row = readRow.get(collection, key);
+              const taskIds = row && this.admit(row, source);
+              if (row && taskIds) { admitted = { row, taskIds }; break; }
             }
-            if (row) this.put(row, source);
+            if (admitted) this.put(admitted.row, admitted.taskIds);
             else this.remove(this.collection === "tasks" ? key.slice(2) : key);
           }
         }
       })();
       for (const update of updates) this.revisions.set(update.collection, update.revision);
-      if (this.collections.length > 1) this.indexedProject = project;
+      if (this.includeSettledArchive) this.indexedProject = project;
     } finally { if (!snapshot) source.close(); }
   }
   links(task: string): string[] {
@@ -163,13 +198,16 @@ export class BoardSelection {
     const Database = sqliteDatabase();
     const database = source.database ?? observeSqlite(new Database(this.filename, { readonly: true }), "board-selection");
     try {
-      return database.query<{ project: string; count: number }, []>(`SELECT json_extract(value_json,'$.project') AS project,
-        SUM(CASE WHEN json_extract(value_json,'$.status') IN ('inbox','assigned','blocked') THEN 1 ELSE 0 END) AS count
-        FROM state_rows WHERE collection='tasks' AND row_key GLOB 't:*' GROUP BY project`).all();
+      // Grouping the table itself sorts whole task payloads into temporary
+      // files. Extract the two fields first, so only they reach the sorter.
+      return database.query<{ project: string; count: number }, []>(`WITH task(project,open) AS MATERIALIZED (
+          SELECT json_extract(value_json,'$.project'), json_extract(value_json,'$.status') IN ('inbox','assigned','blocked')
+          FROM state_rows WHERE collection='tasks' AND row_key GLOB 't:*')
+        SELECT project, SUM(CASE WHEN open THEN 1 ELSE 0 END) AS count FROM task GROUP BY project`).all();
     } finally { if (!source.database) database.close(); }
   }
-  /** Read only association fields in the authorized project. Large prompts,
-   * reports and transcripts never enter reference selection. The forge cache
+  /** Project association fields in the authorized project. Pending pipelines
+   * use the same admission check as ordinary selection. The forge cache
    * is joined at read time, so a cache refresh needs no registry revision. */
   referenceRecords<T>(source: Source<T>, project: string, ids?: readonly string[]): T[] {
     if (ids && !ids.length) return [];
@@ -195,12 +233,13 @@ export class BoardSelection {
         WHERE json_extract(attempt.value,'$.report.provenance.pullRequest.number') IS NOT NULL
       ),'[]'))))` : "";
       const collections = this.collections.map(() => "?").join(",");
-      const unshadowed = this.collections.length > 1 ? ` AND (collection = 'pipelines' OR NOT EXISTS (
-        SELECT 1 FROM state_rows AS active WHERE active.collection = 'pipelines' AND active.row_key = state_rows.row_key
-      ))` : "";
-      const rows = database.query<{ value: string }, SQLQueryBindings[]>(`SELECT json_object(${fields}${provenance}) AS value FROM state_rows
-        WHERE collection IN (${collections})${this.collection === "tasks" ? " AND row_key GLOB 't:*'" : ""}${unshadowed}${where}${keys}`)
-        .all(...this.collections, ...projects, ...(ids ?? [])).map(row => parseSqliteJson(row.value, database));
+      const admission = pipeline ? `${pipelineAdmission},` : "";
+      const result = database.query<Admission & { value: string }, SQLQueryBindings[]>(`SELECT ${admission} json_object(${fields}${provenance}) AS value FROM ${this.sourceTable()}
+        WHERE collection IN (${collections})${this.collection === "tasks" ? " AND row_key GLOB 't:*'" : ""}${where}${keys}`);
+      const rows = [];
+      for (const row of result.iterate(...this.collections, ...projects, ...(ids ?? []))) {
+        if (!pipeline || admitted(row, database)) rows.push(parseSqliteJson(row.value, database));
+      }
       if (rows.length <= 4096) {
         this.referenceCache.set(cacheKey, { revision, rows });
         while (this.referenceCache.size > 4) this.referenceCache.delete(this.referenceCache.keys().next().value!);
@@ -283,7 +322,7 @@ export class BoardSelection {
       set("id", scope.queryIds);
       if (!scope.queryIds.length) clauses.push("0");
     } else if (scope.query) {
-      if (scope.project && this.collection === "pipelines" && this.collections.length === 1) {
+      if (scope.project && this.collection === "pipelines" && !this.includeSettledArchive) {
         // The hot index spans projects. Seek the project's rows and aliases
         // before testing titles so unrelated projects add no search work.
         from = "rows INDEXED BY row_project";
@@ -316,9 +355,9 @@ function matches(row: Record<string, any>, scope: BoardScope, collection: string
     && (scope.queryIds !== undefined ? scope.queryIds.includes(row.id) : !scope.query || (task ? row.text : row.task).toLowerCase().includes(scope.query));
 }
 function compare(a: { time: string; id: string }, b: { time: string; id: string }) { return a.time === b.time ? (a.id > b.id ? -1 : a.id === b.id ? 0 : 1) : a.time > b.time ? -1 : 1; }
-export function boardSelection(filename: string, collection: "tasks" | "pipelines" | "flows", includeArchivedPipelines = false) {
-  const key = `${filename}:${collection}:${includeArchivedPipelines}`;
+export function boardSelection(filename: string, collection: "tasks" | "pipelines" | "flows", includeSettledArchive = false) {
+  const key = `${filename}:${collection}:${includeSettledArchive}`;
   let projection = projections.get(key);
-  if (!projection) { projection = new BoardSelection(filename, collection, defaultProjects, includeArchivedPipelines); projections.set(key, projection); }
+  if (!projection) { projection = new BoardSelection(filename, collection, defaultProjects, includeSettledArchive); projections.set(key, projection); }
   return projection;
 }

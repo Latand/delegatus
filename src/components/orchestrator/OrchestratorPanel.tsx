@@ -79,6 +79,7 @@ import { useSeatFile } from "./useSeatFile";
 import { useSeatSurface } from "./useSeatSurface";
 import { DecisionColumn, DecisionStripLine, defaultDecisionTab, useOpenDecisionCount, type DecisionTab } from "@/components/decisions/DecisionColumn";
 import { takeLegatusNeedsRequest, useDecisionSurface, useLegatusNeedsRequest } from "@/components/decisions/decisionSurface";
+import { ALL_DECISIONS } from "@/components/decisions/useOperatorDecisions";
 import { speedBody } from "@/components/ReasoningControls";
 
 /* The report log beside the chat (#2146). It first opened at a 720 px seat
@@ -780,14 +781,8 @@ export function OrchestratorPanel({
       {state.kind === "live" && !rotating && state.recoveryAlarm && !(collapsed && variant === "seat" && placement === "side") ? (
         <SeatRecoveryAlarm
           alarm={state.recoveryAlarm}
-          project={project}
-          onAcknowledged={refresh}
           opening={rotateOpening}
           onReplace={() => replaceFromAlarm(state.conversationId)}
-          onOpenConversation={(from) => {
-            if (windowFile && onOpenWindow) onOpenWindow(windowFile, from, t("composer.placeholderOrchestrator", { project: projectName }));
-            else window.location.hash = "c=" + encodeURIComponent(state.conversationId);
-          }}
         />
       ) : null}
 
@@ -860,6 +855,7 @@ export function OrchestratorPanel({
               rotating={rotating}
               opening={rotateOpening}
               onRotate={() => void openRotate(state.conversationId)}
+              hostControls={file && !rotating ? <ProcessStatusControls file={file} hideChip compact /> : null}
             />
           )}
           {/* The transition banner is how a designation in flight — or one that
@@ -867,7 +863,7 @@ export function OrchestratorPanel({
               the rotate draft open it would say the same thing twice, once with
               a retry and once without, so the draft's own block is the one. */}
           {/* Decisions wait and the column is out of sight: one line says so and opens it. */}
-          {!rotating && file && !(reportsOpen && reportsAvailable) ? <DecisionStripLine count={openDecisionCount} onOpen={() => openDecisions()} /> : null}
+          {!rotating && file && !(reportsOpen && reportsAvailable) ? <DecisionStripLine count={openDecisionCount} onOpen={() => openDecisions()} project={legatus ? ALL_DECISIONS : project} /> : null}
           {/* A pending intent no live launch holds, waiting past its bound: named,
               with what clears it and a way to close it, never only a spinner. */}
           {stuckIntent && !rotating ? (
@@ -932,7 +928,7 @@ export function OrchestratorPanel({
             />
           ) : file && reportsOpen && reportsSplit ? (
             <div className="flex min-h-0 min-w-0 flex-1" data-report-log-layout="beside">
-              <OrchestratorConversation file={file} projectName={projectName} hostControls={false} />
+              <OrchestratorConversation file={file} projectName={projectName} />
               <div
                 className="flex min-h-0 shrink-0 flex-col border-l border-border"
                 style={{ width: `clamp(${REPORT_LOG_MIN_WIDTH}px, 34%, ${REPORT_LOG_MAX_WIDTH}px)` }}
@@ -949,7 +945,6 @@ export function OrchestratorPanel({
             <OrchestratorConversation
               file={file}
               projectName={projectName}
-              hostControls={variant !== "seat"}
               transcriptSlot={reportsOpen && reportsAvailable ? decisionColumn : undefined}
             />
           ) : (

@@ -2,7 +2,7 @@ import { hasActiveGateSandbox, recordGateSandbox, releaseGateSandbox } from "./g
 import { gateTaskDiagnostics } from "./gate-tasks";
 import { spawn, spawnSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
-import { existsSync, lstatSync, mkdirSync, mkdtempSync, openSync, closeSync, readFileSync, realpathSync, statSync, symlinkSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, openSync, closeSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync } from "node:fs";
 import path from "node:path";
 import { decodeXML } from "entities";
 import { SaxesParser } from "saxes";
@@ -11,10 +11,13 @@ import { cacheDirectory, checkInputEnvironment, environmentFingerprint, fileFing
 import { decisiveRefusal } from "../src/lib/pipelines/publication";
 import { registrationFingerprints } from "./test-registration-evidence";
 import { cpuWaitBudget } from "../src/lib/runtime/cpuAdmissionBudget";
+import { OWNED_PROCESS_REPORT } from "../src/lib/testing/ownedProcessReport";
 import { ownedTestCleanupRefusal, singleTestLine } from "./touched-test-output";
-import { claimDescendantTestSlots, DESCENDANT_TEST_ROOT_ENV, DESCENDANT_TEST_SLOTS_ENV, effectiveTestRunnerCap, TEST_RUNNER_CAP_ENV, TEST_RUNNER_PROTOCOL, testRunnerCap, TestRunnerSlots } from "./gate-test-slots";
+import { claimDescendantTestSlots, comparisonFileWorkers, DESCENDANT_TEST_ROOT_ENV, DESCENDANT_TEST_SLOTS_ENV, effectiveTestRunnerCap, nestedComparisonFile, nestedReservation, nestedWorkerLimit, sharesPortableRunner, TEST_RUNNER_CAP_ENV, TEST_RUNNER_PROTOCOL, testRunnerCap, TestRunnerSlots } from "./gate-test-slots";
 
-export interface TestSite { file: string; suite: string; suitePath?: string[]; name: string; kind: "test" | "error"; occurrence?: number; selection?: string; provenance?: string; identity?: string; ambiguous?: boolean; registration?: string; sourceLine?: number; registrationFingerprint?: string }
+export { comparisonFileWorkers, nestedComparisonFile };
+
+export interface TestSite { file: string; suite: string; suitePath?: string[]; name: string; kind: "test" | "error"; occurrence?: number; selection?: string; provenance?: string; comparisonProvenance?: string; identity?: string; ambiguous?: boolean; registration?: string; sourceLine?: number; registrationFingerprint?: string; registrationIdentity?: string; registrationSource?: string }
 export interface TestRun { failures: TestSite[]; passed: TestSite[]; skipped?: TestSite[]; elapsedMs: number; completed: string[]; selections?: Record<string, string>; incomplete?: Record<string, string> }
 const escapedTemporaryRoot = path.join(gateTemporaryRoot(), "delegatus-test-comparison-").replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 const privateTestRoot = new RegExp(`${escapedTemporaryRoot}[a-zA-Z0-9]{6}[/\\\\]test-[a-zA-Z0-9]{6}`, "g");
@@ -29,13 +32,107 @@ const normalizedOwnedIdentities = (text: string) => text
     (_whole, prefix: string, members: string) => prefix + normalizeMembers(members, scopedIdentity))
   .replace(/(owned test children survived teardown: )(.*?)(; guardian=)/g,
     (_whole, prefix: string, members: string, guardian: string) => prefix + normalizeMembers(members, /^\d+$/) + guardian);
-const diagnosticProvenance = (site: TestSite) => normalizedOwnedIdentities(site.provenance ?? "");
+
+type SourceDiff = (file: string) => string;
+
+// Zero-context hunks describe exactly which head lines have no predecessor.
+// A deletion's zero-length range points to the line *before* the gap.
+function baseFrameLine(diff: string, line: number): string {
+  let delta = 0;
+  for (const hunk of diff.matchAll(/^@@ -\d+(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/gm)) {
+    const removed = Number(hunk[1] ?? 1), added = Number(hunk[3] ?? 1);
+    const start = Number(hunk[2]) + (added === 0 ? 1 : 0);
+    if (line < start) break;
+    if (line < start + added) return "<added-" + line + ">";
+    delta += removed - added;
+  }
+  return String(line + delta);
+}
+
+// On GitHub Actions Bun repeats the exception and stack in a workflow
+// annotation after the last frame. Ignore only a trailing copy for comparison.
+function withoutBunAnnotation(provenance: string): string {
+  const start = provenance.lastIndexOf("\n\n::error file=");
+  if (start < 0) return provenance;
+  const annotation = /^::error file=([^\n]+),line=(\d+),col=(\d+),title=/.exec(provenance.slice(start + 2));
+  if (!annotation) return provenance;
+  const diagnostic = provenance.slice(0, start);
+  const [title, ...detail] = diagnostic.split("\n");
+  // The normalized checkout can follow a chain of parent directories.
+  const file = annotation[1]!.replace(/^(?:(?:\.\.\/)*\.\.)?<checkout>\//, "");
+  const location = `<checkout>/${file}:${annotation[2]}:${annotation[3]}`;
+  if (!detail.some(line => line.startsWith("      at ") && (line.endsWith(location) || line.endsWith(location + ")")))) return provenance;
+  // With a single-line message Bun starts the annotation body with the
+  // newline before the stack. A multiline message starts with its second line.
+  const body = provenance.slice(start + 2 + annotation[0].length);
+  const stack = detail.join("%0A");
+  return body === `${title}::${stack}` || body === `${title}::%0A${stack}` ? diagnostic : provenance;
+}
+
+function betweenTestsProvenance(provenance: string, excerpt: string, root: string, sourceDiff: SourceDiff): string {
+  // Bun prints the throw line and caret before the exception. A caller in
+  // another file can share both coordinates. Check the source before deciding
+  // where the stack ends and frame-shaped message text begins.
+  const source = [...excerpt.matchAll(/^[ \t]*(\d+) \| ([^\r\n]*)\r?\n/gm)];
+  const origin = source.at(-1);
+  if (!origin || !/^[ \t]*\^[ \t]*\r?\n$/.test(excerpt.slice(origin.index + origin[0].length))) return provenance;
+  const lines = provenance.split("\n");
+  const frames = [];
+  let match: { file: string; depth: number } | undefined;
+  for (let i = lines.length - 1; i > 0; i--) {
+    const frame = /^(      at (?:.+ \()?<checkout>\/([^\\\r\n]+):)(\d+)(:\d+\)?\r?)$/.exec(lines[i]!);
+    if (!frame) {
+      if (!lines[i]!.startsWith("      at ")) break;
+      continue;
+    }
+    const file = frame[2]!;
+    if (file.split("/").some(part => !part || part === "." || part === "..")) break;
+    const line = Number(frame[3]);
+    frames.push({ i, file, line, prefix: frame[1]!, suffix: frame[4]! });
+    if (frame[3] !== origin[1]) continue;
+    if (match?.file === file) continue;
+    const target = path.join(root, file);
+    if (!lstatSync(target, { throwIfNoEntry: false })?.isFile()
+      || !realpathSync(target).startsWith(realpathSync(root) + path.sep)) return provenance;
+    const contents = readFileSync(target, "utf8").split(/\r?\n/, line);
+    if (!source.every(row => contents[Number(row[1]) - 1] === row[2])) continue;
+    // The printed line is fixed. Recursion can repeat one site, but a second
+    // matching file makes the boundary between message and stack ambiguous.
+    if (match) return provenance;
+    match = { file, depth: frames.length };
+  }
+  if (!match) return provenance;
+  // A recursive call can repeat below the throw on the same line. Only
+  // extend past identical callers to the throw itself. Frame-shaped message
+  // text above it must remain literal.
+  let depth = match.depth;
+  const caller = frames[depth - 1]!;
+  const name = /^      at ([\w$]+) \(/.exec(caller.prefix)?.[1];
+  // Bun reports the one-based column of the callee. A call elsewhere
+  // on the throw line may be in a branch that never ran.
+  const column = Number(/^:(\d+)/.exec(caller.suffix)?.[1]);
+  if (name && [...origin[2]!.matchAll(/([\w$]+)\s*\(/g)].some(call => call.index === column - 1 && call[1] === name)) {
+    for (let j = depth; j < frames.length; j++) {
+      const next = frames[j]!;
+      if (next.i !== frames[j - 1]!.i - 1 || next.prefix !== caller.prefix || next.line !== caller.line) break;
+      if (lines[next.i] === lines[caller.i]) continue;
+      depth = j + 1;
+      break;
+    }
+  }
+  for (const entry of frames.slice(0, depth)) {
+    lines[entry.i] = entry.prefix + baseFrameLine(sourceDiff(entry.file), entry.line) + entry.suffix;
+  }
+  return lines.join("\n");
+}
+
 // Keep the concrete identities in displayed evidence. A head/base comparison
 // of the same survivor failure must not depend on the different PIDs allocated
 // to those two isolated runs.
 const key = (site: TestSite) => JSON.stringify([site.file, site.suitePath ?? site.suite,
   site.identity ?? (site.kind === "error" ? normalizedOwnedIdentities(diagnosticName(site))
-    : diagnosticName(site)), site.kind, site.selection ?? "full", diagnosticProvenance(site)]);
+    : diagnosticName(site)), site.kind, site.selection ?? "full",
+  normalizedOwnedIdentities(site.comparisonProvenance ?? site.provenance ?? "")]);
 const testIdentity = (site: TestSite) => [site.file, site.suitePath ?? site.suite, site.name, site.kind, site.selection ?? "full"];
 const testNameKey = (site: TestSite) => JSON.stringify(testIdentity(site));
 const occurrenceKey = (site: TestSite) => JSON.stringify([...testIdentity(site), site.occurrence ?? 0]);
@@ -45,7 +142,7 @@ const completedSiteKey = (site: TestSite) => site.kind === "test"
   ? testNameKey(site)
   : comparisonKey(site);
 const registrationKey = (site: TestSite) => JSON.stringify([
-  site.registrationFingerprint ? ["parsed", site.registrationFingerprint] : ["line", site.registration],
+  site.registrationFingerprint ? ["parsed", site.registrationFingerprint, site.registrationIdentity] : ["line", site.registration],
   site.occurrence ?? 0,
 ]);
 const duplicateRowKey = (site: TestSite) => JSON.stringify([testNameKey(site), registrationKey(site)]);
@@ -64,37 +161,41 @@ const mergeObservedSites = (first: readonly TestSite[], retry: readonly TestSite
 const digest = (value: string | Buffer) => createHash("sha256").update(value).digest("hex");
 
 const MIN_PHASE_BUDGET_MS = 15 * 60_000;
-const COMPARISON_BUDGET_MS = 40 * 60_000;
+const STANDARD_COMPARISON_MS = 40 * 60_000;
+const MAX_COMPARISON_MS = 150 * 60_000;
+const LARGE_SELECTION_THRESHOLD = 400;
 const FILE_BUDGET_MS = 5 * 60 * 1000;
 const BASELINE_FILE_WORKERS = 3;
-const NESTED_FILE_WORKERS = 2;
+/** Every base sample needs a checkout of its own. A comparison started by hand
+ * in a stage holds one at a time beside the stage's worktree; a publication
+ * step, whose TMPDIR is its own, may hold one per worker. */
+const stageComparison = (env: NodeJS.ProcessEnv) => /[\\/]llv-(?:read-only-)?stage-[A-Za-z0-9]{6}[\\/]tmp[\\/]?$/.test(env.TMPDIR ?? "");
 
-/** Expand larger selections gradually. Head, baseline and confirmations
- * also share the comparison ceiling. */
+/** Resume the same growth rate for large batches, leaving one minimum
+ * phase for the baseline even at the comparison ceiling. */
 export function comparisonPhaseBudgetMs(fileCount: number): number {
-  return Math.min(COMPARISON_BUDGET_MS, MIN_PHASE_BUDGET_MS + Math.ceil(Math.max(0, fileCount - 30) / 4) * 60_000);
+  if (fileCount > LARGE_SELECTION_THRESHOLD) {
+    return Math.min(MAX_COMPARISON_MS - MIN_PHASE_BUDGET_MS,
+      STANDARD_COMPARISON_MS + Math.ceil((fileCount - LARGE_SELECTION_THRESHOLD) / 4) * 60_000);
+  }
+  return Math.min(STANDARD_COMPARISON_MS, MIN_PHASE_BUDGET_MS + Math.ceil(Math.max(0, fileCount - 30) / 4) * 60_000);
 }
 
-export const nestedComparisonFile = (file: string): boolean => {
-  const relative = file.split(path.sep).join("/");
-  if (relative === "scripts/verify-native-codex-runtime.test.ts") return true;
-  return /^scripts\/(?:local-gate(?:-tests)?(?:\.|$)|cloud-checks\.|gate-slot\.|owned-runner\.|compiler-admission\.|check-worker-broker\.|merge-batch\.|privacy-)/.test(relative)
-    || /^src\/lib\/pipelines\/(?:git|parkedPublication|publicationRecovery|stageAttemptPush|stageCommitRepair|stagePublicationRepair)\./.test(relative)
-    || relative === "src/lib/git/agentHistoryGuard.test.ts";
-};
-
-/** Limit fixtures that run their own test runners or repeatedly launch Git
- * and its hooks. Ordinary files can still use the remaining workers. */
-const nestedReservation = (cap: number) => Math.min(3, cap);
-const nestedWorkerLimit = (cap: number) => Math.min(NESTED_FILE_WORKERS, Math.floor(cap / nestedReservation(cap)));
-export function comparisonFileWorkers(files: readonly string[], ceiling: number, sharedPortable = false, runnerCap = ceiling): number {
-  const nested = files.filter(nestedComparisonFile).length;
-  if (nested && sharedPortable) return 1;
-  return Math.min(ceiling, files.length - nested + Math.min(nested, nestedWorkerLimit(runnerCap)));
+/** Charge setup to head so it cannot consume the baseline reserve. */
+export function comparisonDeadlines(start: number, fileCount: number) {
+  const headUntil = start + Math.max(STANDARD_COMPARISON_MS, comparisonPhaseBudgetMs(fileCount));
+  const reserve = fileCount > LARGE_SELECTION_THRESHOLD ? MIN_PHASE_BUDGET_MS : 0;
+  return { headUntil, comparisonDeadline: headUntil + reserve };
 }
 
 export const FLAKY_RERUNS = 3;
 export const FLAKY_BUDGET_MS = 5 * 60 * 1000;
+/** A large batch puts several long files into confirmation at once, and three
+ * paired rounds of them cannot fit the ordinary budget. Give those selections
+ * the time the comparison has left. The comparison deadline still ends it. */
+export function confirmationBudgetMs(fileCount: number, remainingMs: number): number {
+  return fileCount > LARGE_SELECTION_THRESHOLD ? Math.max(FLAKY_BUDGET_MS, remainingMs) : FLAKY_BUDGET_MS;
+}
 export class BudgetExhausted extends Error {
   partial?: TestRun;
 }
@@ -120,6 +221,17 @@ const RUNNER_ERROR = "<runner error> ";
 const isRunnerAbort = (site: TestSite) => site.kind === "error" && site.name.startsWith(RUNNER_ERROR);
 const comparableSite = (site: TestSite) => !site.ambiguous && (!isRunnerAbort(site) || !!site.identity);
 const normalizePaths = (text: string, root: string) => {
+  // Bun reports annotation files relative to the Actions workspace. When
+  // both directories share a parent, that path omits part of the checkout.
+  const workspace = process.env.GITHUB_WORKSPACE;
+  if (workspace && text.includes("::error file=")) {
+    const relative = path.relative(workspace, root);
+    if (relative) {
+      const prefix = "::error file=" + relative + path.sep;
+      text = text.split("\n").map(line => line.startsWith(prefix)
+        ? "::error file=" + root + path.sep + line.slice(prefix.length) : line).join("\n");
+    }
+  }
   const checkout = root.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
   const pattern = new RegExp(`${privateTestRoot.source}|${checkout}|[\\\\<>]`, "g");
   return text.replace(pattern, token => {
@@ -417,7 +529,7 @@ export async function confirmFailures(base: TestRun, head: TestRun,
 
 type TestOutcomes = { failures: TestSite[]; passed: TestSite[]; skipped: TestSite[] };
 
-function indexTestOutcomes(run: TestRun) {
+function indexTestOutcomes(run: Pick<TestRun, "failures" | "passed" | "skipped">) {
   const groups = new Map<string, TestOutcomes>();
   for (const outcome of ["failures", "passed", "skipped"] as const) {
     for (const site of run[outcome] ?? []) {
@@ -434,38 +546,80 @@ function indexTestOutcomes(run: TestRun) {
 const registeredSites = (group: TestOutcomes) => [...group.failures, ...group.passed, ...group.skipped];
 
 function sharedRegistration(group: TestOutcomes | undefined): boolean {
-  if (!group) return false;
-  const sites = registeredSites(group);
+  return group !== undefined && oneSourceLine(registeredSites(group));
+}
+
+function oneSourceLine(sites: TestSite[]) {
   const line = sites[0]?.sourceLine;
   return !!line && sites.every(site => site.sourceLine === line);
 }
 
-function duplicateMatchMode(base: TestOutcomes, head: TestOutcomes): "count" | "registration" | "unmatched" {
-  const baseSites = registeredSites(base), headSites = registeredSites(head);
-  if (baseSites.length <= 1 && headSites.length <= 1 && !base.skipped.length && !head.skipped.length) return "count";
-  if (baseSites.length !== headSites.length || ![...baseSites, ...headSites].every(site => site.registrationFingerprint)) return "unmatched";
-  // A complete JUnit inventory supplies the ordinals. Parsed registration
-  // evidence must agree before any of those ordinals can carry a failure.
-  const inventory = (sites: TestSite[]) => sites.map(registrationKey).sort();
-  return JSON.stringify(inventory(baseSites)) === JSON.stringify(inventory(headSites)) ? "registration" : "unmatched";
+function registrationsByFingerprint(sites: TestSite[]) {
+  const groups = new Map<string, TestSite[]>();
+  for (const site of sites) {
+    const fingerprint = site.registrationFingerprint;
+    if (!fingerprint) return undefined;
+    const group = groups.get(fingerprint);
+    if (group) group.push(site);
+    else groups.set(fingerprint, [site]);
+  }
+  return groups;
 }
 
-/** Complete reports match assertion failures as a multiset of test names. */
+function duplicateRegistrationKeys(baseSites: TestSite[], headSites: TestSite[]) {
+  const keys = new Map<TestSite, string>();
+  const before = registrationsByFingerprint(baseSites), after = registrationsByFingerprint(headSites);
+  if (!before || !after || before.size !== after.size
+    || [...before].some(([fingerprint, rows]) => rows.length !== after.get(fingerprint)?.length)) return keys;
+  for (const [fingerprint, baseRows] of before) {
+    const headRows = after.get(fingerprint)!;
+    const rows = [...baseRows, ...headRows];
+    if (baseRows.length === 1) {
+      const old = baseRows[0]!, next = headRows[0]!;
+      // When the ordinal changes, the same callback can come from editing
+      // both registrations in place. Require the same executed callsite.
+      if ((old.occurrence ?? 0) === (next.occurrence ?? 0) || (old.registrationSource && old.sourceLine
+        && old.registrationSource === next.registrationSource && old.sourceLine === next.sourceLine)) {
+        for (const site of rows) keys.set(site, JSON.stringify(["call", fingerprint]));
+      }
+    } else if (oneSourceLine(baseRows) && oneSourceLine(headRows)) {
+      // Parameterized rows share a callsite. Keep row order within the
+      // unchanged registration, as recorded by the complete JUnit inventory.
+      const ordinals = (sites: TestSite[]) => sites.map(site => site.occurrence ?? 0).sort();
+      if (JSON.stringify(ordinals(baseRows)) === JSON.stringify(ordinals(headRows))) {
+        for (const site of rows) keys.set(site, JSON.stringify(["row", fingerprint, site.occurrence ?? 0]));
+      }
+    } else {
+      // A shared fingerprint across callsites needs evidence from the source
+      // actually run. An ordinal cannot tell those callsites apart.
+      for (const site of rows) if (site.registrationIdentity) keys.set(site, site.registrationIdentity);
+    }
+  }
+  return keys;
+}
+
+/** Complete reports consume failures by name and, for namesakes, registration. */
 export function compareTests(base: TestRun, head: TestRun, onMatch?: (head: TestSite, base: TestSite) => void) {
   const completeBase = new Set(base.completed), completeHead = new Set(head.completed);
   const completePair = (site: TestSite) => completeBase.has(site.file) && completeHead.has(site.file);
   const before = indexTestOutcomes(base), after = indexTestOutcomes(head);
-  const modes = new Map<string, ReturnType<typeof duplicateMatchMode>>();
+  const registrationKeys = new Map<string, Map<TestSite, string> | null>();
   const identity = (site: TestSite) => {
     if (site.kind !== "test" || !completePair(site)) return comparableSite(site) ? comparisonKey(site) : undefined;
     const name = testNameKey(site);
     const baseGroup = before.get(name), headGroup = after.get(name);
     if (!baseGroup || !headGroup) return name;
-    let mode = modes.get(name);
-    if (!mode) { mode = duplicateMatchMode(baseGroup, headGroup); modes.set(name, mode); }
-    if (mode === "count") return name;
-    if (mode === "registration") return JSON.stringify([name, registrationKey(site)]);
-    return undefined;
+    let keys = registrationKeys.get(name);
+    if (keys === undefined) {
+      const baseSites = registeredSites(baseGroup), headSites = registeredSites(headGroup);
+      keys = baseSites.length === 1 && headSites.length === 1
+        && !baseGroup.skipped.length && !headGroup.skipped.length && !baseSites[0]!.ambiguous && !headSites[0]!.ambiguous
+        ? null : duplicateRegistrationKeys(baseSites, headSites);
+      registrationKeys.set(name, keys);
+    }
+    if (keys === null) return name;
+    const registration = keys.get(site);
+    return registration === undefined ? undefined : JSON.stringify([name, registration]);
   };
   const remaining = new Map<string, TestSite[]>();
   for (const site of [...base.failures].reverse()) {
@@ -513,11 +667,14 @@ export function compareTests(base: TestRun, head: TestRun, onMatch?: (head: Test
 /** Bun's JUnit format retains describe ancestry and handles multiline/escaped names.
  * Validate totals; a truncated report must never certify a baseline.
  */
-export function parseReport(xml: string, output: string, file: string, root: string, filtered: boolean | string = false): Omit<TestRun, "elapsedMs" | "completed"> & { cleanupFailure?: string } {
+export function parseReport(xml: string, output: string, file: string, root: string, filtered: boolean | string = false,
+  sourceOrDiff?: string | SourceDiff): Omit<TestRun, "elapsedMs" | "completed"> & { cleanupFailure?: string } {
+  const sourceDiff = typeof sourceOrDiff === "function" ? sourceOrDiff : undefined;
+  const sourceOverride = typeof sourceOrDiff === "string" ? sourceOrDiff : undefined;
   const selection = typeof filtered === "string" ? filtered : filtered ? "filtered" : "full";
   const failures: TestSite[] = [], passed: TestSite[] = [], skippedSites: TestSite[] = [];
   const sourcePath = path.resolve(root, file);
-  const source = existsSync(sourcePath) ? readFileSync(sourcePath, "utf8") : undefined;
+  const source = sourceOverride ?? (existsSync(sourcePath) ? readFileSync(sourcePath, "utf8") : undefined);
   const sourceLines = source?.split(/\r?\n/) ?? [];
   let cleanupFailure: string | undefined;
   let tests = 0, namedFailures = 0, skipped = 0;
@@ -581,14 +738,38 @@ export function parseReport(xml: string, output: string, file: string, root: str
   parser.write(xml).close();
   // Complete reports establish multiplicity. Keep the ambiguous registration
   // marker for incomplete reports and named-case flake confirmations.
-  const duplicates = [...failures, ...passed, ...skippedSites].filter(site =>
-    site.kind === "test" && (testcaseOccurrences.get(JSON.stringify([site.suitePath ?? [], site.name])) ?? 0) > 1);
-  const lines = new Set(duplicates.flatMap(site => site.sourceLine ? [site.sourceLine] : []));
+  const duplicates = [...indexTestOutcomes({ failures, passed, skipped: skippedSites }).values()]
+    .map(registeredSites).filter(sites => sites.length > 1);
+  const lines = new Set(duplicates.flat().flatMap(site => site.sourceLine ? [site.sourceLine] : []));
   const evidence = source === undefined || !lines.size ? undefined : registrationFingerprints(root, sourcePath, source, lines);
-  for (const site of duplicates) {
-    site.ambiguous = true;
-    const parsed = site.sourceLine && evidence?.get(site.sourceLine);
-    if (parsed) site.registrationFingerprint = parsed;
+  const sourceDigest = source === undefined || !evidence?.size ? undefined : digest(source);
+  for (const sites of duplicates) {
+    for (const site of sites) {
+      site.ambiguous = true;
+      const parsed = site.sourceLine && evidence?.get(site.sourceLine);
+      if (parsed) {
+        site.registrationFingerprint = parsed;
+        site.registrationSource = sourceDigest;
+      }
+    }
+    for (const [fingerprint, rows] of registrationsByFingerprint(sites) ?? []) {
+      if (rows.length === 1) {
+        rows[0]!.registrationIdentity = JSON.stringify(["call", fingerprint]);
+      } else if (!oneSourceLine(rows) && sourceDigest) {
+        // Identical calls can be distinguished by their locations only when
+        // both reports ran the same source. Repeated rows on one line still
+        // have no individual identity that can follow them across a reorder.
+        const counts = new Map<number, number>();
+        for (const { sourceLine } of rows) {
+          if (sourceLine) counts.set(sourceLine, (counts.get(sourceLine) ?? 0) + 1);
+        }
+        for (const site of rows) {
+          if (site.sourceLine && counts.get(site.sourceLine) === 1) {
+            site.registrationIdentity = JSON.stringify(["source", fingerprint, sourceDigest, site.sourceLine]);
+          }
+        }
+      }
+    }
   }
   if (!totals || !/^\d+$/.test(totals.tests ?? "") || !/^\d+$/.test(totals.failures ?? "")
     || tests !== Number(totals.tests) || namedFailures !== Number(totals.failures)
@@ -614,8 +795,13 @@ export function parseReport(xml: string, output: string, file: string, root: str
     if (!diagnostic) throw new Error("unidentified error between tests");
     cleanupFailure ??= ownedTestCleanupRefusal(body.slice(diagnostic.index));
     errors++;
+    const provenance = normalizePaths(body.slice(diagnostic.index), root);
+    const comparison = withoutBunAnnotation(provenance);
+    const comparisonProvenance = sourceDiff
+      ? betweenTestsProvenance(comparison, body.slice(0, diagnostic.index), root, sourceDiff)
+      : comparison;
     failures.push({ file, suite: "", name: `<between-tests error> ${normalizePaths(diagnostic[0], root)}`, kind: "error",
-      selection, provenance: normalizePaths(body.slice(diagnostic.index), root) });
+      selection, provenance, comparisonProvenance });
   }
   const reportedErrors = Number([...output.matchAll(/^[ \t]*(\d+) errors?[ \t]*$/gm)].at(-1)?.[1] ?? 0);
   if (errors !== reportedErrors) throw new Error("incomplete between-tests error diagnostics");
@@ -671,6 +857,7 @@ export function testNameFilter(sites: readonly TestSite[]): string[] {
 
 interface TestBudgets { fileMs: number; runMs: number }
 interface FileRunOptions {
+  sourceDiff: SourceDiff;
   now: () => number;
   budgets: TestBudgets;
   comparisonDeadline: number;
@@ -694,7 +881,6 @@ export function confirmedFileCleanup(input: { platform: string; exitCode: number
     && !input.output.includes("no reachable systemd user manager");
 }
 const fileRunnerPath = (env: NodeJS.ProcessEnv) => `${path.dirname(process.execPath)}${path.delimiter}${env.PATH ?? ""}`;
-const sharesPortableRunner = () => process.platform === "linux" && Number(process.env.LLV_PORTABLE_TEST_RUNNER_PID) > 0;
 async function runFiles(root: string, files: readonly string[], sandbox: string, inherited: NodeJS.ProcessEnv, label: string, options: FileRunOptions): Promise<TestRun> {
   const started = performance.now(), failures: TestSite[] = [], passed: TestSite[] = [], completed: string[] = [];
   const { now, budgets } = options;
@@ -786,7 +972,7 @@ async function runFiles(root: string, files: readonly string[], sandbox: string,
       let parsed: ReturnType<typeof parseReport> | undefined;
       let reportProblem = xml === undefined ? "missing JUnit report" : "";
       if (xml !== undefined) {
-        try { parsed = parseReport(xml, output, file, workingRoot); }
+        try { parsed = parseReport(xml, output, file, workingRoot, false, workingRoot === root ? options.sourceDiff : undefined); }
         catch (error) { reportProblem = error instanceof Error ? error.message : String(error); }
       }
       cleanupFailure = parsed ? parsed.cleanupFailure : ownedTestCleanupRefusal(output);
@@ -827,7 +1013,8 @@ async function runFiles(root: string, files: readonly string[], sandbox: string,
         // through the strict comparison. A missing report with no terminal
         // cause can be retried, even if the child exited with zero.
         const noTerminalDetail = output.split("\n").every(line =>
-          !line.trim() || /^bun test v/.test(line) || line.trim() === `${file}:` || line.trim() === `./${file}:`);
+          !line.trim() || /^bun test v/.test(line) || line.trim() === `${file}:` || line.trim() === `./${file}:`
+          || (env.GITHUB_ACTIONS === "true" && line === `::group::${file}:`));
         const partialStatus = /^\s*(?:\(pass\)|\(fail\)|\(skip\)|✓|✔|✗|×) .+/m.test(output);
         const missingSummary = xml === undefined && !concrete && [0, 1].includes(exitCode)
           && !result.signalCode && (noTerminalDetail || observed.length > 0 || partialStatus);
@@ -856,6 +1043,10 @@ async function runFiles(root: string, files: readonly string[], sandbox: string,
       const cause = error instanceof Error ? error.message : String(error);
       if (cleanupFailure) {
         options.log(singleTestLine(`touched-tests: ${label}: ${file}: ${cleanupFailure}`));
+        // The refusal carries PIDs only. Name what they were, while the log
+        // of the run that owned them still exists.
+        const named = new Set(normalizePaths(`${runner}\n${output}`, workingRoot).split("\n").filter(line => line.startsWith(OWNED_PROCESS_REPORT)));
+        for (const line of [...named].slice(0, 20)) options.log(singleTestLine(`touched-tests: ${label}: ${file}: ${line}`));
         throw new Error(`${label}: ${singleTestLine(file)}: owned cleanup refused\nNEW ${singleTestLine(file)}: <ownership error> ${singleTestLine(cleanupFailure)}`);
       }
       failures.push({ file, suite: "", kind: "error", name: `${RUNNER_ERROR}runner did not finish (${result.signalCode ?? exitCode}): ${normalizePaths(cause, workingRoot)}`
@@ -1080,7 +1271,7 @@ export async function touchedTests(root: string, baseRef: string, selected: read
   const budget = cpuWaitBudget(options.env ?? process.env);
   const inherited = budget.env;
   const now = () => performance.now() - budget.elapsed();
-  const comparisonDeadline = now() + COMPARISON_BUDGET_MS;
+  const comparisonStart = now();
   const logTiming = () => {
     const wall = performance.now() - started, wait = budget.elapsed();
     log(`touched-tests: timing ${wall.toFixed(0)}ms wall; ${wait.toFixed(0)}ms CPU admission; ${Math.max(0, wall - wait).toFixed(0)}ms execution`);
@@ -1099,8 +1290,21 @@ export async function touchedTests(root: string, baseRef: string, selected: read
     const files = [...new Set(selected.map(file => path.relative(root, path.resolve(root, file))))].sort();
     if (!files.length) throw new Error("refusing an empty test list");
     for (const file of files) if (file.startsWith("../") || path.isAbsolute(file) || !/\.test\.[cm]?[jt]sx?$/.test(file) || file.includes(".browser.test.") || !statSync(path.join(root, file)).isFile()) throw new Error(`missing or invalid test path: ${file}`);
+    const { headUntil, comparisonDeadline } = comparisonDeadlines(comparisonStart, files.length);
     const budgets = options.budgets ?? { fileMs: FILE_BUDGET_MS, runMs: comparisonPhaseBudgetMs(files.length) };
-    const runOptions = { now, budgets, comparisonDeadline, log, slots, runnerCap, workers: Math.min(runnerCap, BASELINE_FILE_WORKERS) };
+    // All head samples run the working tree, including retries. Only read
+    // diffs for files named by between-tests frames and retain just the hunks.
+    const hunks = new Map<string, string>();
+    const sourceDiff = (file: string) => {
+      if (!hunks.has(file)) {
+        const diff = git("--literal-pathspecs", "diff", "--no-ext-diff", "--no-textconv", "--no-renames",
+          "--no-color", "--ignore-space-at-eol", "--unified=0", "--inter-hunk-context=0", base, "--", file);
+        hunks.set(file, diff.match(/^@@ .*? @@/gm)?.join("\n") ?? "");
+      }
+      return hunks.get(file)!;
+    };
+    const runOptions = { sourceDiff, now, budgets, comparisonDeadline, log, slots, runnerCap, workers: Math.min(runnerCap, BASELINE_FILE_WORKERS) };
+    const baseWorkers = stageComparison(request) ? 1 : BASELINE_FILE_WORKERS;
     // Let each side of a pair use at least one slot when the cap permits overlap.
     const pairedOptions = { ...runOptions, workers: Math.max(1, Math.min(runnerCap - 1, BASELINE_FILE_WORKERS)) };
     // A single file already gets whole-step reuse after passing; partial
@@ -1108,7 +1312,8 @@ export async function touchedTests(root: string, baseRef: string, selected: read
     const cleanupIdentity = files.length > 1 ? serviceCleanupIdentity(root, env) : undefined;
     const checkpointEnvironment = cleanupIdentity ? headCheckpointEnvironment(root, sandbox, inherited) : undefined;
     const inputs = checkpointEnvironment ? gateInputSnapshot(root, base,
-      [{ name: "touched tests", command: ["bun", "scripts/local-gate-tests.ts", "--base", base, ...files] }], checkpointEnvironment.env) : undefined;
+      [{ name: "touched tests", command: ["bun", "scripts/local-gate-tests.ts", "--base", base, ...files] }],
+      checkpointEnvironment.env, { reuseFileDigests: true }) : undefined;
     const initial = inputs?.snapshot();
     const headCache = initial ? headFileCache(root) : undefined;
     // A green file already ran to completion under its individual limit.
@@ -1148,7 +1353,8 @@ export async function touchedTests(root: string, baseRef: string, selected: read
     let freshHead: TestRun;
     let headDeadline: BudgetExhausted | undefined;
     try {
-      freshHead = await runFiles(root, pending, sandbox, inherited, "head", { ...runOptions, workers, reserveFileBudget, allowIncomplete: true,
+      freshHead = await runFiles(root, pending, sandbox, inherited, "head", { ...runOptions, comparisonDeadline: headUntil,
+        workers, reserveFileBudget, allowIncomplete: true,
         onFile: headCache ? (run, cleanup) => {
           if (!cleanup.headCheckpoint || !isGreenHeadFile(run)) return;
           if (sameHeadInputs()) headCache.write(headKey(run.completed[0]!), run);
@@ -1243,10 +1449,14 @@ export async function touchedTests(root: string, baseRef: string, selected: read
         installed = sourceDependencies;
       }
     } catch { log("touched-tests: baseline reuse disabled: tool inputs could not be fingerprinted"); }
-    const verifyBaselineDependencies = () => {
+    // The sample has been read: its checkout goes now, so a comparison holds
+    // one per running base worker however many files and rounds it samples.
+    const finishBaselineSample = (_file: string, target: string) => {
       if (baselineDependenciesShared && (!installed || installedFingerprint(root) !== installed)) {
         throw new Error("baseline dependency tree changed during a sample; comparison refused");
       }
+      try { rmSync(path.dirname(target), { recursive: true, force: true }); }
+      catch { /* a sealed directory goes with the comparison's sandbox */ }
     };
     const environment = environmentFingerprint(inherited);
     const context = [9, base, remote, Bun.version, process.platform, process.arch, fileFingerprint(process.execPath), graph.fingerprint, installed, tools, environment, budgets.fileMs, runnerCap];
@@ -1281,8 +1491,8 @@ export async function touchedTests(root: string, baseRef: string, selected: read
     let baselineDeadline: BudgetExhausted | undefined;
     try {
       if (freshFiles.length) fresh = await runFiles(root, freshFiles, sandbox, inherited, "baseline", {
-        ...runOptions, allowIncomplete: true, rootForFile: file => prepareBaseline(Infinity, file),
-        afterFile: verifyBaselineDependencies, onFile: recordBaseline,
+        ...runOptions, workers: Math.min(runOptions.workers, baseWorkers), allowIncomplete: true, rootForFile: file => prepareBaseline(Infinity, file),
+        afterFile: finishBaselineSample, onFile: recordBaseline,
       });
     } catch (error) {
       if (!(error instanceof BudgetExhausted)) throw error;
@@ -1308,8 +1518,8 @@ export async function touchedTests(root: string, baseRef: string, selected: read
       for (const file of repeatBase) cache.remove(cacheKey(file));
       const sides = await Promise.allSettled([
         runFiles(root, repeatFiles, sandbox, inherited, "head file retry", retryOptions),
-        runFiles(root, repeatBase, sandbox, inherited, "baseline file retry", { ...retryOptions,
-          rootForFile: file => prepareBaseline(retryDeadline, file), afterFile: verifyBaselineDependencies }),
+        runFiles(root, repeatBase, sandbox, inherited, "baseline file retry", { ...retryOptions, workers: Math.min(retryOptions.workers, baseWorkers),
+          rootForFile: file => prepareBaseline(retryDeadline, file), afterFile: finishBaselineSample }),
       ]);
       const read = (side: PromiseSettledResult<TestRun>) => {
         if (side.status === "fulfilled") return side.value;
@@ -1334,7 +1544,9 @@ export async function touchedTests(root: string, baseRef: string, selected: read
         && !baseline.failures.some(site => site.file === file)));
       head.failures = head.failures.filter(site => site.kind === "error" || !unjudged.has(site.file));
     }
-    const deadline = now() + FLAKY_BUDGET_MS;
+    const confirmationStart = now();
+    const confirmationMs = confirmationBudgetMs(files.length, Math.floor(comparisonDeadline - confirmationStart));
+    const deadline = confirmationStart + confirmationMs;
     let reruns = 0;
     // Old head failures whose baseline was cut short still need evidence.
     // New files and files with a completed sample or an observed refusal can
@@ -1352,11 +1564,11 @@ export async function touchedTests(root: string, baseRef: string, selected: read
       try {
         return await runFiles(root, retryFiles, sandbox, inherited,
           `${side} rerun`, { ...pairedOptions, confirmationDeadline: deadline,
-            ...(side === "base" ? { rootForFile: file => prepareBaseline(deadline, file), afterFile: verifyBaselineDependencies } : {}) });
+            ...(side === "base" ? { workers: Math.min(pairedOptions.workers, baseWorkers), rootForFile: file => prepareBaseline(deadline, file), afterFile: finishBaselineSample } : {}) });
       } finally { if (side === "head") verifySourceInputs(); }
     });
     verifySourceInputs();
-    if (reruns) log(`touched-tests: paired whole-file confirmation ${reruns} round${reruns === 1 ? "" : "s"} (maximum ${FLAKY_RERUNS}; shared budget ${FLAKY_BUDGET_MS}ms)`);
+    if (reruns) log(`touched-tests: paired whole-file confirmation ${reruns} round${reruns === 1 ? "" : "s"} (maximum ${FLAKY_RERUNS}; shared budget ${confirmationMs}ms)`);
     for (const [label, sites] of [["NEW", comparison.introduced], ["PRE-EXISTING", comparison.preexisting], ["FLAKY", comparison.flaky], ["FIXED", comparison.fixed], ["REMOVED/SKIPPED", comparison.absent]] as const) {
       for (const site of sites) {
         const evidence = label === "PRE-EXISTING" ? " (base: FAIL; head: FAIL; non-blocking note)" : "";

@@ -42,7 +42,7 @@ async function mount() {
   document.body.append(host);
   const root = createRoot(host);
   mounted = { root, host };
-  await act(async () => root.render(<TelegramFooterRow density="line" />));
+  await act(async () => root.render(<TelegramFooterRow />));
   await until(() => botReads() >= 1);
   await until(() => (host.textContent ?? "").length > 0);
   return host;

@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
 
-import { agentRegistry, RegistryWriterBusyError } from "@/lib/agent/registry";
+import { agentRegistry, isRegistryWriterBusyError } from "@/lib/agent/registry";
 import { directOperatorActivityAuthority } from "@/lib/agent/operatorAuthority";
 import { VIEWER_SPAWN_CAPABILITY_HEADER } from "@/lib/agent/spawnPolicy";
 import { AttentionRequestError, readBoundedJson } from "@/lib/attention/validation";
@@ -8,7 +8,8 @@ import { seatUnconfirmedMessages } from "@/lib/monitor/seatRecoveryAlarmRead";
 import { peekSeatTickState } from "@/lib/monitor/seatTickState";
 import { canonicalProject } from "@/lib/projects/aliases";
 import { isLegatusProject } from "@/lib/projects/serviceProject";
-import { projectTitle } from "@/lib/displayNames";
+import { operatorLocale } from "@/lib/operator/settings";
+import { projectLabelOf } from "@/lib/projects/projectName";
 import { orchestratorSeatFor } from "@/lib/orchestrator/seats";
 import { parseOperatorState } from "@/lib/runtime/operatorMessageState";
 import { operatorMessageDelivery } from "@/lib/runtime/operatorMessageDelivery";
@@ -37,7 +38,7 @@ async function workspaceGET(req: NextRequest) {
   const active = orchestratorSeatFor(project).active;
   const view = active?.conversationId ? seatUnconfirmedMessages({
     project, state: peekSeatTickState(project), seat: active, registry: agentRegistry(),
-    projectName: projectTitle(project) ?? project, now: Date.now(),
+    projectName: projectLabelOf(project, operatorLocale() ?? "en"), now: Date.now(),
   }) : null;
   /* No standing alarm for the designated seat: nothing to review, and nothing disclosed. */
   if (!view) return NextResponse.json({ error: "no unconfirmed messages are recorded for this seat" }, { status: 404, headers });
@@ -86,7 +87,7 @@ async function workspacePOST(req: NextRequest) {
     return NextResponse.json(result, { headers });
   } catch (error) {
     if (error instanceof AttentionRequestError) return NextResponse.json({ error: error.message, code: error.code }, { status: error.status, headers });
-    if (error instanceof RegistryWriterBusyError) return NextResponse.json({ error: error.message }, { status: 503, headers });
+    if (isRegistryWriterBusyError(error)) return NextResponse.json({ error: error.message }, { status: 503, headers });
     throw error;
   }
 }

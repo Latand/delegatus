@@ -1,10 +1,19 @@
 import type { Pipeline } from "./types";
+import type { CommitDestination } from "@/lib/git/stageAttemptGuard";
 import { FORGE_PUSH_MINT_MARKER } from "../../../bin/forge-app-token.mjs";
 import { publicationFailurePhase, publicationPrivacyRefusal, publicationRemoteRefusalLine } from "./publicationHistory";
 
 const RUNNER_DEADLINE = /^NEW .*<runner error> runner did not finish \(124\)$/;
 export const PUBLICATION_MEMORY_DEFERRAL = "publication memory admission deferred before checks started";
 export const PUBLICATION_CLOUD_FALLBACK = "pre-push: Cloud unavailable after confirmation; running the same checks locally once";
+export const STEP_ADMISSION_EXPIRED = "pre-push: no verdict from local CPU admission";
+
+/** Match the admission helper's terminal diagnostic to its exit status. */
+export function admissionExpiryCode(line: string): number | undefined {
+  if (line === "gate-slot: publication CPU admission expired before checks started") return 76;
+  if (line === "gate-slot: no verdict: legacy heavy-command ownership is unverified; retry after the older gate drains or upgrade its wrapper. This check did not start.") return 75;
+  if (/^gate-slot: CPU admission queue lock deadline exceeded after \d+ ms; checks did not start$/.test(line)) return 1;
+}
 
 export function decisiveRefusal(line: string, allowFrozenInstall = false): boolean {
   // A comparator that has already matched a failure against the base prints
@@ -16,7 +25,7 @@ export function decisiveRefusal(line: string, allowFrozenInstall = false): boole
     && !(allowFrozenInstall && member[1] === "frozen install");
   return line.startsWith("(fail) ") || (line.startsWith("NEW ") && !RUNNER_DEADLINE.test(line)) || !!otherCheckFailed
     || publicationPrivacyRefusal(line)
-    || /surviving owned processes:|stop them before pushing again|(?:budget|portable) cleanup failed:|owned test child guardian(?:: surviving owned processes:| could not end an owned process)|owned runner guardian exceeded cleanup deadline/.test(line);
+    || /surviving owned processes:|stop them before pushing again|(?:budget|portable) cleanup failed:|owned test child guardian(?:: surviving owned processes:|: ledger ends with an unfinished line| could not end an owned process)|owned runner guardian exceeded cleanup deadline/.test(line);
 }
 
 export function publicationTransportLine(output: string): string | undefined {
@@ -48,6 +57,11 @@ export function pipelinePublishesRemoteBranch(pipeline: Pick<Pipeline, "publicat
     || (pipeline.publication === undefined && pipeline.delivery?.disposition === "owner" && !!pipeline.delivery.target.remote);
 }
 
+/** Where this lane sends its commits, for the choice of their author. */
+export function pipelineCommitDestination(pipeline: Pick<Pipeline, "publication" | "delivery">): CommitDestination {
+  return pipelinePublishesRemoteBranch(pipeline) ? pipeline.delivery?.target.remote || undefined : null;
+}
+
 export const MISSING_DELIVERY_REMOTE = "this lane publishes its branch (publication remote-branch), but its delivery target has no remote. Add a remote to the repository and run pipeline_action set-delivery-remote, or close the lane.";
 export const LOCAL_DELIVERY_PUBLISH_REFUSAL = "this lane's delivery target has no remote, so there is nothing to publish to; add a remote and run set-delivery-remote";
 
@@ -56,7 +70,7 @@ export const LOCAL_DELIVERY_PUBLISH_REFUSAL = "this lane's delivery target has n
  * A test assertion, another failed check or failed cleanup always wins. */
 export function publicationDeadlineKind(output: string): "execution" | "admission" | "memory" | null {
   let deadline = false, cloudDispatched = false;
-  let admission = false, admissionExpired = false, localChecksStarted = false, memoryDeferred = false;
+  let admission = false, admissionExpired = false, stepExpired = false, localChecksStarted = false, memoryDeferred = false;
   for (const raw of output.split("\n")) {
     const line = raw.trim();
     const member = /^pre-push: ([^;:]{1,60}): failed \(([^)]*)\)/.exec(line);
@@ -68,9 +82,11 @@ export function publicationDeadlineKind(output: string): "execution" | "admissio
     else if (phase === "CPU admission for publication checks") admission = true;
     else if (phase && phase !== "privacy" && !phase.startsWith("branch is ")) localChecksStarted = true;
     if (member) localChecksStarted = true;
-    if (line === "gate-slot: publication CPU admission expired before checks started" ||
-      line === "gate-slot: no verdict: legacy heavy-command ownership is unverified; retry after the older gate drains or upgrade its wrapper. This check did not start.") admissionExpired = true;
-    if (/^gate-slot: CPU admission queue lock deadline exceeded after \d+ ms; checks did not start$/.test(line)) admissionExpired = true;
+    if (admissionExpiryCode(line) !== undefined) admissionExpired = true;
+    // Routed plans announce a phase before each local slot wait. Only the
+    // dispatcher can confirm that this particular step never started.
+    if (line === STEP_ADMISSION_EXPIRED && admissionExpired) stepExpired = true;
+    if (stepExpired && (line.endsWith("; gate failed") || line === "admitted checks exited 1")) return null;
     if (/^pre-push: Cloud checks refused \[timeout\]: Cloud (?:check|session) deadline expired; remote cleanup confirmed\b/.test(line)) deadline = true;
     if (/^command timed out after \d+ms/.test(line)
       || line === "pre-push: no verdict from privacy admission"
@@ -92,7 +108,7 @@ export function publicationDeadlineKind(output: string): "execution" | "admissio
       || RUNNER_DEADLINE.test(line)) deadline = true;
   }
   if (memoryDeferred) return "memory";
-  if (admission && admissionExpired && !cloudDispatched && !localChecksStarted) return "admission";
+  if (admission && admissionExpired && !cloudDispatched && (!localChecksStarted || stepExpired)) return "admission";
   return deadline ? "execution" : null;
 }
 

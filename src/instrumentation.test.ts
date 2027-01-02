@@ -29,6 +29,7 @@ import {
 } from "@/lib/pipelines/controller";
 import { StructuredRuntimeRequirementError } from "@/lib/proc/darwinIdentity";
 import { RuntimeHostUnavailableError } from "@/lib/runtime/client";
+import { StructuredStartupDeadlineError } from "@/lib/runtime/startupWork";
 import { didStructuredHostStartupFail, markStructuredHostStartupReady } from "@/lib/runtime/startupStatus";
 import { registerNodeViewerRuntime } from "./instrumentation";
 
@@ -552,16 +553,50 @@ test("switching account migration off keeps the held-delivery drain and loads no
       return { startAccountMigrationController: async () => { started.push("account"); } };
     },
     loadHeldDeliveryDrain: async () => ({ startHeldDeliveryDrain: async () => { started.push("held-delivery-drain"); } }),
+    loadAccountQuotaObserver: async () => ({ startAccountQuotaObserver: () => { started.push("quota-observer"); } }),
   };
   await startCurrentReleaseControllers({ LLV_ACCOUNT_CONTROLLER_DISABLED: "1" }, loaders);
   await new Promise(resolve => setTimeout(resolve, 20));
-  expect(started).toEqual(["pipelines", "held-delivery-drain"]);
+  expect(started).toEqual(["pipelines", "held-delivery-drain", "quota-observer"]);
 
-  // With the controller on, its own pass drains and the separate drain stays off.
+  // With the controller on, its own pass drains and starts the quota sidecar itself.
   started.length = 0;
   await startCurrentReleaseControllers({}, loaders);
   await new Promise(resolve => setTimeout(resolve, 20));
   expect(started).toEqual(["pipelines", "account-loaded", "account"]);
+});
+
+test("switching account migration off keeps every account's usage readings on their cadence", async () => {
+  /* 2026-12-15 to 12-19: the switch was set to stop automatic account
+     switching and it also stopped the quota sidecar, the only loop that read
+     every account. Each Claude account's limits history then ended; only the
+     account the footer read was sampled, until it too stopped answering. */
+  const started: string[] = [];
+  const loaders = {
+    loadFlowPipelineController: async () => ({ startFlowPipelineController: () => {} }),
+    loadAccountMigrationController: async () => ({ startAccountMigrationController: async () => { started.push("account"); } }),
+    loadAccountQuotaObserver: async () => ({ startAccountQuotaObserver: () => { started.push("quota-observer"); } }),
+  };
+  await startCurrentReleaseControllers({ LLV_ACCOUNT_CONTROLLER_DISABLED: "1" }, loaders);
+  await new Promise(resolve => setTimeout(resolve, 20));
+  expect(started).toEqual(["quota-observer"]);
+
+  // A capture or performance harness that asks for no provider probes gets none.
+  started.length = 0;
+  await startCurrentReleaseControllers({ LLV_ACCOUNT_CONTROLLER_DISABLED: "1", LLV_ACCOUNT_QUOTA_DISABLED: "1" }, loaders);
+  await new Promise(resolve => setTimeout(resolve, 20));
+  expect(started).toEqual([]);
+
+  // A failed observer load leaves the rest of startup running.
+  const failing = { ...loaders, loadAccountQuotaObserver: async () => { throw new Error("observer module unavailable"); } };
+  const logged = spyOn(console, "error").mockImplementation(() => {});
+  try {
+    started.length = 0;
+    await startCurrentReleaseControllers({ LLV_ACCOUNT_CONTROLLER_DISABLED: "1" }, failing);
+    await new Promise(resolve => setTimeout(resolve, 20));
+    expect(started).toEqual([]);
+    expect(logged.mock.calls.some(call => String(call[0]).includes("[account quota] observer start failed"))).toBeTrue();
+  } finally { logged.mockRestore(); }
 });
 
 test("the seat tick starts with the release that owns traffic — one clock, one process", async () => {
@@ -1019,6 +1054,37 @@ test("startup failures back off into minutes and every attempt logs only safe fi
   ]));
   expect(JSON.stringify(logged)).not.toContain(privateDiagnostic);
   expect(Math.max(...attemptTimes.map((start) => attemptTimes.filter((at) => at >= start && at < start + 60_000).length))).toBe(4);
+});
+
+test("a pass deadline that advanced its checkpoint retries at the first delay; one that read nothing backs off", async () => {
+  const scheduled: Array<{ callback: () => void; delayMs: number }> = [];
+  const logged: unknown[][] = [];
+  const deadline = (resumable: boolean) => Object.assign(new StructuredStartupDeadlineError("structured startup read deadline exceeded"),
+    resumable ? { resumable: true } : {});
+  const outcomes = [deadline(true), deadline(true), deadline(false), deadline(false), deadline(true), null];
+  try {
+    await runStructuredHostStartup(async () => {
+      const outcome = outcomes.shift();
+      if (outcome) throw outcome;
+    }, (...args) => { logged.push(args); }, {
+      random: () => 0.5,
+      schedule: (callback, delayMs) => { scheduled.push({ callback, delayMs }); return {}; },
+    });
+    const delays: number[] = [];
+    while (scheduled.length) {
+      const next = scheduled.shift()!;
+      delays.push(next.delayMs);
+      next.callback();
+      await Promise.resolve();
+      await Promise.resolve();
+    }
+    expect(delays).toEqual([5_000, 5_000, 5_000, 10_000, 5_000]);
+    expect(logged.map(([, fields]) => (fields as { resumesFromCheckpoint?: boolean }).resumesFromCheckpoint ?? false))
+      .toEqual([true, true, false, false, true, false]);
+    expect(logged.at(-1)).toEqual(["[structured hosts] startup adoption recovered", { attempts: 6 }]);
+  } finally {
+    markStructuredHostStartupReady();
+  }
 });
 
 test("startup ignores duplicate retry callbacks during adoption and after ready", async () => {

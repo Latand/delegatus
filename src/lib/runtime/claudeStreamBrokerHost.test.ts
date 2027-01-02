@@ -1,3 +1,4 @@
+import { defineVisualReplayCases } from "@/components/feed/visual/replayCases";
 import { once } from "node:events";
 import { idleWindowFixture } from "./fixtures/idleEventWindow";
 import { readNativeTiming } from "./attemptTiming";
@@ -5,6 +6,7 @@ import { splitAttemptTime } from "@/lib/pipelines/accounting";
 import { readHostExit, withHostStopOrigin } from "./hostExit";
 import { SOURCE_STATES, chooseSource, sourceTurnsEnginesOff } from "@/lib/memory/fixtures/source";
 import { agentPublicationIdentityEnv } from "@/lib/git/agentPublicationIdentity";
+import { packageCacheDefaults } from "@/lib/packageCacheEnv";
 import { fakeAgentMemory, fakeHostMemory } from "./fixtures/agentMemory";
 import { EventEmitter } from "node:events";
 import crypto from "node:crypto";
@@ -71,6 +73,37 @@ import { FIXTURE_CONVERSATION, FIXTURE_SESSION, fixtureRecords, fixtureRegistry 
 import { cachedAgentObservation, clearAgentObservations } from "@/lib/agentState/projectionCache";
 import { entryRevision, readAgentProjection, subjectId } from "@/lib/agentState/store";
 import { stopFixtureIdentity } from "@/lib/testing/fixtureProcess";
+
+test.skipIf(process.platform === "win32")("Claude starts from the detected home install outside PATH and respects explicit overrides", async () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "claude-home-"));
+  const installed = path.join(home, ".local", "bin", "claude");
+  const original = { LLV_CLAUDE_BINARY: process.env.LLV_CLAUDE_BINARY, LLV_DOCKER_NSENTER_SHIMS: process.env.LLV_DOCKER_NSENTER_SHIMS };
+  const homedir = spyOn(os, "homedir").mockReturnValue(home);
+  try {
+    delete process.env.LLV_CLAUDE_BINARY;
+    delete process.env.LLV_DOCKER_NSENTER_SHIMS;
+    fs.mkdirSync(path.dirname(installed), { recursive: true });
+    fs.writeFileSync(installed, "#!/bin/sh\nexit 1\n", { mode: 0o700 });
+    for (const binary of [undefined, "explicit-claude"]) {
+      let launched = "";
+      const start = fakeSpawn(new FakeClaude(new RecordingDeliveryLedger()), {});
+      const host = await ClaudeStreamBrokerHost.start({
+        cwd: home, binary, eventStore: new MemoryEventStore(), readTranscript: () => [],
+        readAuthStatus: () => ({ loggedIn: true, authMethod: "claude.ai", subscriptionType: "max" }),
+        spawnProcess(command, args, options) { launched = command; return start(command, args, options); },
+      });
+      try { expect(launched).toBe(binary ?? installed); }
+      finally { await host.release(); }
+    }
+  } finally {
+    homedir.mockRestore();
+    for (const [key, value] of Object.entries(original)) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
 
 /* #1905: the config and state root a spawned agent runs under, plus the `gh`
    configuration pinned for it because it no longer inherits XDG_CONFIG_HOME.
@@ -213,6 +246,8 @@ function agentSandboxEnv(home?: string): Record<string, string> {
     XDG_CONFIG_HOME: config,
     LLV_STATE_DIR: path.join(config, "agent-log-viewer", "state"),
     GH_CONFIG_DIR: path.join(os.homedir(), ".config", "gh"),
+    // These launches name no cache and no HOME, so the machine's defaults apply.
+    ...packageCacheDefaults({ NODE_ENV: "test" }),
   };
 }
 
@@ -277,7 +312,12 @@ class FakeClaude extends EventEmitter {
   readonly stdin = new PassThrough();
   readonly stdout = new PassThrough();
   readonly stderr = new PassThrough();
-  readonly pid = 5150;
+  // Above Linux PID_MAX_LIMIT (4194304) and macOS's 99999, so no kernel can
+  // allocate it. Tests that keep the host's default /proc probes and
+  // process.kill then never read, or signal, a real process that happens to
+  // hold the fixture PID; with 5150 a live runner process and its child made
+  // release retain the writer claim as unreaped survivors.
+  readonly pid = 4195150;
   readonly signals: NodeJS.Signals[] = [];
   readonly inputs: Array<Record<string, unknown>> = [];
   readonly userFrameWritten: Promise<Record<string, unknown>>;
@@ -363,6 +403,44 @@ for (const resume of [false, true]) {
       expect(args[args.indexOf("--tools") + 1]).toBe("Read");
       expect(args[args.indexOf("--allowedTools") + 1]).toBe("Read(./**),mcp__viewer__send_message_to_orchestrator");
       expect(args).toContain("--restricted");
+    } finally {
+      await host?.release();
+      fs.rmSync(directory, { recursive: true, force: true });
+    }
+  });
+}
+
+for (const resume of [false, true]) for (const home of ["named", "default"] as const) {
+  test(`Claude holds a read-only role to its scratch directory and reads the ${home} account home's instructions on ${resume ? "resume" : "start"}`, async () => {
+    const directory = fs.mkdtempSync(path.join(os.tmpdir(), "llv-claude-read-only-role-"));
+    const accountHome = path.join(directory, home === "named" ? "account" : ".claude");
+    const captured: { args?: string[]; options?: SpawnOptionsWithoutStdio } = {};
+    const sessionId = ["00000000", "0000", "4000", "8000", "000000000019"].join("-");
+    const options = {
+      sessionId, cwd: directory, readOnly: true, permissionMode: "bypassPermissions", tools: ["Bash"], mcpServers: ["viewer"],
+      readOnlyRole: { writable: ["/state/scratch/role"] },
+      env: { NODE_ENV: "test" as const, HOME: directory, PATH: process.env.PATH },
+      ...(home === "named" ? { claudeConfigDir: accountHome } : {}),
+      eventStore: new MemoryEventStore(), readTranscript: () => [],
+      readAuthStatus: () => ({ loggedIn: true, authMethod: "claude.ai", subscriptionType: "max" }),
+      spawnProcess: fakeSpawn(new FakeClaude(new RecordingDeliveryLedger()), captured),
+    };
+    let host: ClaudeStreamBrokerHost | undefined;
+    try {
+      host = resume ? await ClaudeStreamBrokerHost.adopt(sessionId, options) : await ClaudeStreamBrokerHost.start(options);
+      const args = captured.args!;
+      for (const flag of ["--permission-mode", "--setting-sources", "--tools", "--allowedTools"]) {
+        expect(args.filter(arg => arg === flag)).toHaveLength(1);
+      }
+      expect(args[args.indexOf("--permission-mode") + 1]).toBe("dontAsk");
+      expect(args[args.indexOf("--setting-sources") + 1]).toBe("");
+      const added = args.slice(args.indexOf("--add-dir") + 1);
+      expect(added.slice(0, added.findIndex(arg => arg.startsWith("--")))).toEqual([directory, accountHome, "/state/scratch/role"]);
+      const allowed = args[args.indexOf("--allowedTools") + 1]!.split(",");
+      expect(allowed).toContain("mcp__viewer");
+      expect(allowed.filter(rule => rule.startsWith("Edit"))).toEqual(["Edit(//state/scratch/role/**)"]);
+      expect(args[args.indexOf("--disallowedTools") + 1]!.split(",")).not.toContain("Write");
+      expect(captured.options?.env?.CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD).toBe("1");
     } finally {
       await host?.release();
       fs.rmSync(directory, { recursive: true, force: true });
@@ -546,7 +624,8 @@ test("Claude refuses fresh and adopted launches with missing or empty Viewer too
       const store = new MemoryEventStore();
       const options: ClaudeStreamBrokerHostOptions = { cwd: home, claudeConfigDir: home, eventStore: store,
         deliveryLedger: new RecordingDeliveryLedger(), readTranscript: () => [],
-        readAuthStatus: () => ({ loggedIn: true, authMethod: "claude.ai", subscriptionType: "max" }), spawnProcess: fakeSpawn(child, {}) };
+        readAuthStatus: () => ({ loggedIn: true, authMethod: "claude.ai", subscriptionType: "max" }), spawnProcess: fakeSpawn(child, {}),
+        viewerMcpRetryMs: 20 };
       let host: ClaudeStreamBrokerHost | null = null;
       const error = await (resume ? ClaudeStreamBrokerHost.adopt("00000000-0000-0000-0000-000000000000", options)
         : ClaudeStreamBrokerHost.start({ ...options, sessionId: "00000000-0000-0000-0000-000000000000" }))
@@ -558,6 +637,63 @@ test("Claude refuses fresh and adopted launches with missing or empty Viewer too
       } finally { if (host) await (host as ClaudeStreamBrokerHost).release(); }
     }
   } finally { fs.rmSync(home, { recursive: true, force: true }); }
+});
+
+/* A Viewer too busy to answer within the CLI's 5 s version probe. The fake
+   behaves as Claude Code 2.1.354 does with the settings file it was handed:
+   with the probe on, a probe timeout followed by a refused `initialize` is
+   reported as the probe's; with it off, `initialize` waits and the CLI reports
+   what the server did, `failed` included while it is still retrying. The last
+   status repeats. A launch that must end before a bound has that bound at
+   60 s, past the test's own limit. */
+const viewerRefusal = "Error POSTing to endpoint: The Viewer MCP tool service is not available yet; retry the call.";
+const viewerPending = { name: "viewer", status: "pending" };
+const viewerRefused = { name: "viewer", status: "failed", error: viewerRefusal };
+const viewerConnected = { name: "viewer", status: "connected", tools: [{ name: "stage_report" }] };
+test.each([
+  { viewer: "answers late", statuses: [viewerPending, viewerPending, viewerConnected], retryMs: 60_000, deadlineMs: 60_000, failure: null, asks: 3 },
+  { viewer: "refuses once, then connects", statuses: [viewerRefused, viewerConnected], retryMs: 60_000, deadlineMs: 60_000, failure: null, asks: 2 },
+  { viewer: "keeps refusing", statuses: [viewerRefused], retryMs: 300, deadlineMs: 60_000, failure: viewerRefusal, asks: null },
+  { viewer: "refuses until the launch deadline", statuses: [viewerRefused], retryMs: 60_000, deadlineMs: 1_500, failure: viewerRefusal, asks: null },
+  { viewer: "refuses, then stays pending", statuses: [viewerRefused, viewerPending], retryMs: 300, deadlineMs: 1_500, failure: viewerRefusal, asks: null },
+  { viewer: "never answers", statuses: [viewerPending], retryMs: 60_000, deadlineMs: 1_500, failure: /tool discovery timed out/, asks: null },
+  { viewer: "needs authentication", statuses: [{ name: "viewer", status: "needs-auth" }], retryMs: 60_000, deadlineMs: 60_000, failure: "viewer server is needs-auth", asks: 1 },
+])("a Claude launch against a Viewer that $viewer starts one CLI and reports the Viewer's own outcome", async ({ statuses, retryMs, deadlineMs, failure, asks }) => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "claude-mcp-slow-"));
+  const child = new FakeClaude(new RecordingDeliveryLedger());
+  const captured: { args?: string[] } = {};
+  let spawns = 0, asked = 0;
+  child.stdin.prependListener("data", chunk => {
+    if (JSON.parse(String(chunk)).request?.subtype !== "mcp_status") return;
+    const settings = JSON.parse(fs.readFileSync(captured.args![captured.args!.indexOf("--settings") + 1]!, "utf8"));
+    const probes = settings.env.MCP_PROTOCOL_NEGOTIATION !== "legacy";
+    child.viewerStatus = probes ? [{ name: "viewer", status: "failed", error: "Version negotiation probe timed out after 5000ms" }]
+      : [statuses[Math.min(asked++, statuses.length - 1)]];
+  });
+  const spawn = fakeSpawn(child, captured);
+  let host: ClaudeStreamBrokerHost | null = null;
+  try {
+    const launch = ClaudeStreamBrokerHost.start({ cwd: home, claudeConfigDir: home, sessionId: "00000000-0000-0000-0000-000000000000",
+      signalProcess: (_pid, signal) => { child.kill(signal as NodeJS.Signals); }, env: { NODE_ENV: "test" },
+      eventStore: new MemoryEventStore(), deliveryLedger: new RecordingDeliveryLedger(), readTranscript: () => [],
+      readAuthStatus: () => ({ loggedIn: true, authMethod: "claude.ai", subscriptionType: "max" }),
+      requestTimeoutMs: deadlineMs, viewerMcpRetryMs: retryMs,
+      spawnProcess: (...args) => { spawns++; return spawn(...args); } });
+    if (failure) {
+      await expect(launch).rejects.toThrow(failure);
+      expect(child.signals).toContain("SIGTERM");
+    } else {
+      host = await launch;
+      expect((await host.health()).status).toBe("idle");
+    }
+    expect(spawns).toBe(1);
+    if (asks) expect(asked).toBe(asks);
+    else expect(asked).toBeGreaterThan(1);
+    expect(child.inputs.some(input => input.type === "user")).toBe(false);
+  } finally {
+    await (host as ClaudeStreamBrokerHost | null)?.release();
+    fs.rmSync(home, { recursive: true, force: true });
+  }
 });
 
 test("ledger replay retains the first UUID allocation and accepts its legacy upgrade and a later distinct echo", () => {
@@ -956,6 +1092,9 @@ describe("ClaudeStreamBrokerHost", () => {
   test.each([
     { cursor: 0, gap: false },
     { cursor: 3, gap: false },
+    // The 16.12 handoff: the registry cursor ran ahead of the durable tail,
+    // and a background notification during discovery was sequenced from it.
+    { cursor: 9, gap: false },
     { cursor: 3, gap: true },
   ])("validates the ledger before background events during Viewer discovery %j", async ({ cursor, gap }) => {
     const home = fs.mkdtempSync(path.join(os.tmpdir(), "claude-resume-events-"));
@@ -989,7 +1128,10 @@ describe("ClaudeStreamBrokerHost", () => {
         readAuthStatus: () => ({ loggedIn: true, authMethod: "claude.ai", subscriptionType: "max" }),
       });
       if (gap) {
-        await expect(adopting).rejects.toThrow("sequence gap after 1");
+        // Every later start reads the same file: the refusal says which
+        // session cannot come back, from which ledger, and that it was kept.
+        await expect(adopting).rejects.toThrow(`Claude session ${sessionId} cannot start: its runtime event ledger `
+          + `(events/${encodeURIComponent(sessionId)}.jsonl) is unreadable and was left unchanged: runtime event ledger sequence gap after 1`);
         expect(fs.readFileSync(filename)).toEqual(before);
         expect(recovered).toEqual([]);
         expect(child.signals.length).toBeGreaterThan(0);
@@ -1538,14 +1680,14 @@ describe("ClaudeStreamBrokerHost", () => {
     const conversationId = "conversation-earlier-proof";
     const killSpy = spyOn(process, "kill").mockImplementation(() => true);
     const extra = {
-      deliveryLedger: deliveries, processIdentity: () => "5150:fixture",
+      deliveryLedger: deliveries, processIdentity: () => "4195150:fixture",
       readAuthStatus: () => ({ loggedIn: true, authMethod: "claude.ai", subscriptionType: "max", version: "2.1.325" }),
     };
     const hosts: ClaudeStreamBrokerHost[] = [];
     try {
       const entry = { id: "earlier-input", text: "fixture earlier input" };
       const native = { version: 1 as const, sessionId, writerId: crypto.randomUUID(),
-        process: { pid: 5150, startIdentity: "5150:fixture" }, inputUuid: crypto.randomUUID(), intent: "may-have-written" as const };
+        process: { pid: 4195150, startIdentity: "4195150:fixture" }, inputUuid: crypto.randomUUID(), intent: "may-have-written" as const };
       const resultUuid = crypto.randomUUID();
       await deliveries.recordNativeIntent(sessionId, entry, "turn-started", native);
       await deliveries.recordNativeConsumed(sessionId, { ...native, canonicalUuid: native.inputUuid, entryId: entry.id,
@@ -1643,7 +1785,7 @@ describe("ClaudeStreamBrokerHost", () => {
     const events = new FileRuntimeEventStore(path.join(home, "events"));
     const killSpy = spyOn(process, "kill").mockImplementation(() => true);
     const extra: Partial<ClaudeStreamBrokerHostOptions> = native ? {
-      deliveryLedger: new FileClaudeDeliveryLedger(path.join(home, "deliveries")), processIdentity: () => "5150:fixture",
+      deliveryLedger: new FileClaudeDeliveryLedger(path.join(home, "deliveries")), processIdentity: () => "4195150:fixture",
       readAuthStatus: () => ({ loggedIn: true, authMethod: "claude.ai", subscriptionType: "max", version: "2.1.325" }),
     } : {};
     const hosts: ClaudeStreamBrokerHost[] = [];
@@ -1687,14 +1829,14 @@ describe("ClaudeStreamBrokerHost", () => {
     const deliveries = new FileClaudeDeliveryLedger(path.join(home, "deliveries"));
     const killSpy = spyOn(process, "kill").mockImplementation(() => true);
     const extra = {
-      deliveryLedger: deliveries, processIdentity: () => "5150:fixture",
+      deliveryLedger: deliveries, processIdentity: () => "4195150:fixture",
       readAuthStatus: () => ({ loggedIn: true, authMethod: "claude.ai", subscriptionType: "max", version: "2.1.325" }),
     };
     const hosts: ClaudeStreamBrokerHost[] = [];
     try {
       const entry = { id: "older-input", text: "fixture older input" };
       const native = { version: 1 as const, sessionId, writerId: crypto.randomUUID(),
-        process: { pid: 5150, startIdentity: "5150:fixture" }, inputUuid: crypto.randomUUID(), intent: "may-have-written" as const };
+        process: { pid: 4195150, startIdentity: "4195150:fixture" }, inputUuid: crypto.randomUUID(), intent: "may-have-written" as const };
       const olderResult = crypto.randomUUID();
       const newerResult = crypto.randomUUID();
       await deliveries.recordNativeIntent(sessionId, entry, "turn-started", native);
@@ -1737,14 +1879,14 @@ describe("ClaudeStreamBrokerHost", () => {
     const deliveries = new FileClaudeDeliveryLedger(path.join(home, "deliveries"));
     const killSpy = spyOn(process, "kill").mockImplementation(() => true);
     const extra = {
-      deliveryLedger: deliveries, processIdentity: () => "5150:fixture",
+      deliveryLedger: deliveries, processIdentity: () => "4195150:fixture",
       readAuthStatus: () => ({ loggedIn: true, authMethod: "claude.ai", subscriptionType: "max", version: "2.1.325" }),
     };
     const hosts: ClaudeStreamBrokerHost[] = [];
     try {
       const entry = { id: "owner-input", text: "fixture owner input" };
       const native = { version: 1 as const, sessionId, writerId: crypto.randomUUID(),
-        process: { pid: 5150, startIdentity: "5150:fixture" }, inputUuid: crypto.randomUUID(), intent: "may-have-written" as const };
+        process: { pid: 4195150, startIdentity: "4195150:fixture" }, inputUuid: crypto.randomUUID(), intent: "may-have-written" as const };
       const earlierResult = crypto.randomUUID();
       const ownResult = crypto.randomUUID();
       await deliveries.recordNativeIntent(sessionId, entry, "turn-started", native);
@@ -1935,7 +2077,7 @@ describe("ClaudeStreamBrokerHost", () => {
     try {
       const entry = { id: "held-input", text: "fixture held input" };
       const native = { version: 1 as const, sessionId, writerId: crypto.randomUUID(),
-        process: { pid: 5150, startIdentity: "5150:fixture" }, inputUuid: crypto.randomUUID(), intent: "may-have-written" as const };
+        process: { pid: 4195150, startIdentity: "4195150:fixture" }, inputUuid: crypto.randomUUID(), intent: "may-have-written" as const };
       await deliveries.recordNativeIntent(sessionId, entry, "turn-started", native);
       await deliveries.recordNativeConsumed(sessionId, { ...native, canonicalUuid: native.inputUuid, entryId: entry.id,
         contentDigest: normalizeQueueEntry(entry).contentDigest, turnId: entry.id });
@@ -1947,7 +2089,7 @@ describe("ClaudeStreamBrokerHost", () => {
         frames.emitJson({ type: "assistant", session_id: sessionId, message: { role: "assistant", content: [{ type: "text", text: "other work" }] } });
         if (finishes) frames.emitJson({ type: "result", subtype: "success", session_id: sessionId, result: "done" });
       }, {
-        deliveryLedger: deliveries, processIdentity: () => "5150:fixture",
+        deliveryLedger: deliveries, processIdentity: () => "4195150:fixture",
         readAuthStatus: () => ({ loggedIn: true, authMethod: "claude.ai", subscriptionType: "max", version: "2.1.325" }),
       });
       host = await adopting;
@@ -2019,7 +2161,7 @@ describe("ClaudeStreamBrokerHost", () => {
   });
 
   const nativeExtra = (deliveries: FileClaudeDeliveryLedger, version = "2.1.325"): Partial<ClaudeStreamBrokerHostOptions> => ({
-    deliveryLedger: deliveries, processIdentity: () => "5150:fixture",
+    deliveryLedger: deliveries, processIdentity: () => "4195150:fixture",
     readAuthStatus: () => ({ loggedIn: true, authMethod: "claude.ai", subscriptionType: "max", version }),
   });
   const fixtureUuid = (index: number) => [8, 4, 4, 4, 12].map(size => index.toString(16).padStart(size, "0")).join("-");
@@ -2027,7 +2169,7 @@ describe("ClaudeStreamBrokerHost", () => {
   async function seedConfirmedResult(deliveries: FileClaudeDeliveryLedger, sessionId: string, entryId: string) {
     const entry = { id: entryId, text: "fixture earlier input" };
     const native = { version: 1 as const, sessionId, writerId: fixtureUuid(1),
-      process: { pid: 5150, startIdentity: "5150:fixture" }, inputUuid: fixtureUuid(2), intent: "may-have-written" as const };
+      process: { pid: 4195150, startIdentity: "4195150:fixture" }, inputUuid: fixtureUuid(2), intent: "may-have-written" as const };
     const resultUuid = fixtureUuid(3);
     await deliveries.recordNativeIntent(sessionId, entry, "turn-started", native);
     await deliveries.recordNativeConsumed(sessionId, { ...native, canonicalUuid: native.inputUuid, entryId: entry.id,
@@ -2092,15 +2234,17 @@ describe("ClaudeStreamBrokerHost", () => {
     const append = events.append.bind(events);
     const write = fs.writeSync.bind(fs);
     const refused = mode === "write failure" || mode === "sync failure";
-    const sync = fs.fsyncSync.bind(fs);
+    await events.pendingSync(sessionId);
+    const sync = fs.fsync.bind(fs);
     let refuseSync: number | undefined;
-    const syncs = spyOn(fs, "fsyncSync").mockImplementation(fd => {
+    const syncs = spyOn(fs, "fsync").mockImplementation(((fd, done) => {
       if (fd === refuseSync) {
         refuseSync = undefined;
-        throw new Error("fixture sync refused");
+        queueMicrotask(() => done(new Error("fixture sync refused")));
+        return;
       }
-      sync(fd);
-    });
+      sync(fd, done);
+    }) as typeof fs.fsync);
     const writes = spyOn(fs, "writeSync").mockImplementation(((...args: unknown[]) => {
       if (refused && String(args[1]).includes('"task_id":"second"')) {
         if (mode === "write failure") throw new Error("fixture write refused");
@@ -3333,12 +3477,12 @@ describe("ClaudeStreamBrokerHost", () => {
     ])("a refused release keeps held text and its dispatch fence, then completes the live turn whole ($refusal)", async ({ pending }) => {
       let unresolved = !pending;
       let admit: (recorded: boolean) => void = () => {};
-      const root = { pid: 5150, startIdentity: "5150:fixture" };
+      const root = { pid: 4195150, startIdentity: "4195150:fixture" };
       const clock = pending ? holdClock(30) : null;
       const fixture = await heldFixture((frames, ids) => {
         frames.emitJson(streamStart(ids.sessionId, ids.live));
         frames.emitJson(streamText(ids.sessionId, "world"));
-      }, { heldStreamMs: clock?.heldStreamMs ?? 60_000, captureProcessTree: () => ({ identities: [root], unresolved: unresolved ? [5151] : [] }) }, true);
+      }, { heldStreamMs: clock?.heldStreamMs ?? 60_000, captureProcessTree: () => ({ identities: [root], unresolved: unresolved ? [4195151] : [] }) }, true);
       try {
         const { child, host, home, sessionId, ids } = fixture;
         host.setTerminationCapture(() => pending ? new Promise<boolean>(resolve => { admit = resolve; }) : Promise.resolve(true));
@@ -3399,14 +3543,14 @@ describe("ClaudeStreamBrokerHost", () => {
     test.each([0, 45])("a release that succeeds after a refusal respects the original deadline (elapsed %i ms)", async elapsed => {
       const clock = holdClock(30);
       let unresolved = true;
-      const root = { pid: 5150, startIdentity: "5150:fixture" };
+      const root = { pid: 4195150, startIdentity: "4195150:fixture" };
       let fixture: Awaited<ReturnType<typeof heldFixture>> | undefined;
       try {
         fixture = await heldFixture((frames, ids) => {
           frames.emitJson(streamStart(ids.sessionId, ids.live));
           frames.emitJson(streamText(ids.sessionId, "world"));
           frames.emitJson(noteFrame(ids.sessionId, "held-note-1"));
-        }, { heldStreamMs: clock.heldStreamMs, captureProcessTree: () => ({ identities: [root], unresolved: unresolved ? [5151] : [] }) }, true);
+        }, { heldStreamMs: clock.heldStreamMs, captureProcessTree: () => ({ identities: [root], unresolved: unresolved ? [4195151] : [] }) }, true);
         const { host, home, sessionId } = fixture;
         host.setTerminationCapture(async () => true);
         const refusal = host.release();
@@ -3655,7 +3799,7 @@ describe("ClaudeStreamBrokerHost", () => {
     const permissionFrame = (ids: ProofIds) => ({ type: "control_request", request_id: ids.permission, request: { subtype: "can_use_tool", tool_name: "Bash", input: { command: "true" } } });
 
     type ProofFixture = Awaited<ReturnType<typeof proofFixture>>;
-    const captureFixtureTree = () => ({ identities: [{ pid: 5150, startIdentity: "5150:fixture" }], unresolved: [] });
+    const captureFixtureTree = () => ({ identities: [{ pid: 4195150, startIdentity: "4195150:fixture" }], unresolved: [] });
     /** Every durable record after the seeded prefix in ledger order, user echoes and resolved requests included; adjacent deltas of one owner read as one. */
     const chronicle = (fixture: ProofFixture) => reread(fixture.home, fixture.sessionId).slice(3).flatMap(event => {
       if (event.kind === "turn-started") return ["start"];
@@ -3906,7 +4050,7 @@ describe("ClaudeStreamBrokerHost", () => {
     /** A stream and its closing frame held while a stop is admitted, followed by a replay of its message and an unrelated turn. */
     const pendingStop = async (record = false) => {
       let admit: (recorded: boolean) => void = () => {};
-      const root = { pid: 5150, startIdentity: "5150:fixture" };
+      const root = { pid: 4195150, startIdentity: "4195150:fixture" };
       const fixture = await proofFixture((frames, ids) => {
         frames.emitJson(streamStart(ids.sessionId, ids.messageM));
         frames.emitJson(streamText(ids.sessionId, "old"));
@@ -4040,7 +4184,7 @@ describe("ClaudeStreamBrokerHost", () => {
     test("a deadline that passes while a stop is admitted is applied at the refusal without another frame", async () => {
       const clock = holdClock(40);
       let admit: (recorded: boolean) => void = () => {};
-      const root = { pid: 5150, startIdentity: "5150:fixture" };
+      const root = { pid: 4195150, startIdentity: "4195150:fixture" };
       let fixture: ProofFixture | undefined;
       try {
         fixture = await proofFixture((frames, ids) => {
@@ -4603,7 +4747,7 @@ describe("ClaudeStreamBrokerHost", () => {
       let admit: (recorded: boolean) => void = () => {};
       const attempts: Promise<void>[] = [];
       const settled: Array<Error | null> = [];
-      const root = { pid: 5150, startIdentity: "5150:fixture" };
+      const root = { pid: 4195150, startIdentity: "4195150:fixture" };
       const fixture = await proofFixture((frames, ids) => {
         frames.emitJson(streamStart(ids.sessionId, ids.messageB));
         frames.emitJson(streamText(ids.sessionId, "world"));
@@ -4653,7 +4797,7 @@ describe("ClaudeStreamBrokerHost", () => {
       let admit: (recorded: boolean) => void = () => {};
       const attempts: Promise<void>[] = [];
       const settled: Array<Error | null> = [];
-      const root = { pid: 5150, startIdentity: "5150:fixture" };
+      const root = { pid: 4195150, startIdentity: "4195150:fixture" };
       const fixture = await proofFixture((frames, ids) => {
         frames.emitJson(streamStart(ids.sessionId, ids.messageB));
         frames.emitJson(streamText(ids.sessionId, "world"));
@@ -5036,7 +5180,7 @@ describe("ClaudeStreamBrokerHost", () => {
     try {
       const entry = { id: "held-newer-input", text: "fixture held newer input" };
       const native = { version: 1 as const, sessionId, writerId: crypto.randomUUID(),
-        process: { pid: 5150, startIdentity: "5150:fixture" }, inputUuid: crypto.randomUUID(), intent: "may-have-written" as const };
+        process: { pid: 4195150, startIdentity: "4195150:fixture" }, inputUuid: crypto.randomUUID(), intent: "may-have-written" as const };
       await deliveries.recordNativeIntent(sessionId, entry, "turn-started", native);
       await deliveries.recordNativeConsumed(sessionId, { ...native, canonicalUuid: native.inputUuid, entryId: entry.id,
         contentDigest: normalizeQueueEntry(entry).contentDigest, turnId: entry.id });
@@ -5245,7 +5389,9 @@ describe("ClaudeStreamBrokerHost", () => {
       });
       const settingsArg = captured.args![captured.args!.indexOf("--settings") + 1]!;
       const settings = JSON.parse(accountSettings ? fs.readFileSync(settingsArg, "utf8") : settingsArg);
-      expect(settings.env).toEqual(agentPublicationIdentityEnv({ LLV_PUBLICATION_NAME: "Build Agent", LLV_PUBLICATION_EMAIL: email }));
+      expect(settings.env).toEqual({ ...agentPublicationIdentityEnv({ LLV_PUBLICATION_NAME: "Build Agent", LLV_PUBLICATION_EMAIL: email }),
+        // Only a launch with a settings file is given MCP servers.
+        ...(accountSettings ? { MCP_PROTOCOL_NEGOTIATION: "legacy" } : {}) });
     } finally { await host.release(); fs.rmSync(configDir, { recursive: true, force: true }); }
   });
 
@@ -5381,7 +5527,7 @@ describe("ClaudeStreamBrokerHost", () => {
       readTranscript: () => [],
       spawnProcess: (_command, args, options) => {
         const marker = args.indexOf("--session-id");
-        return spawn(Bun.which("bun") ?? "bun", [fixture], {
+        return spawn(Bun.which("bun") ?? "bun", [fixture, "--hold-first-result"], {
           ...options,
           env: { ...options.env, LLV_FIXTURE_SESSION_ID: args[marker + 1] ?? "" } as NodeJS.ProcessEnv,
           stdio: ["pipe", "pipe", "pipe"],
@@ -5390,34 +5536,37 @@ describe("ClaudeStreamBrokerHost", () => {
     });
 
     const firstContent = structuredContent("spawn frame", [IMAGE_REF]);
-    const first = await host.send({ id: "fixture-spawn", ...firstContent });
-    expect(first).toEqual({ outcome: "turn-started", turnId: "fixture-spawn" });
-    const secondContent = structuredContent("follow-up frame", [IMAGE_REF]);
-    const second = await host.send({ id: "fixture-follow-up", ...secondContent });
-    expect(second).toEqual({ outcome: "queued-next-turn", turnId: "fixture-follow-up" });
-    await waitUntilIdle(host);
-    const imageOnly = structuredContent("", [IMAGE_REF]);
-    expect(await host.send({ id: "fixture-image-only", ...imageOnly })).toEqual({
-      outcome: "turn-started",
-      turnId: "fixture-image-only",
-    });
-    await waitUntilIdle(host);
-    expect((await host.health()).activeFlags).toContain("structured-image-v1");
-    const eventCursor = (await host.health()).eventCursor;
-    const attached = host.attach(0)[Symbol.asyncIterator]();
-    const attachedEvents: RuntimeEvent[] = [];
-    while ((attachedEvents.at(-1)?.seq ?? 0) < eventCursor) attachedEvents.push(await nextEvent(attached));
-    const encodedImage = IMAGE_BYTES.toString("base64");
-    const attachedJson = JSON.stringify(attachedEvents);
-    expect(attachedJson).not.toContain(encodedImage);
-    expect(attachedJson).toContain(IMAGE_REF.sha256);
-    expect(attachedJson).toContain(firstContent.contentDigest);
-    expect(attachedJson).toContain("spawn frame");
-    const eventLedger = fs.readFileSync(path.join(eventDirectory, `${encodeURIComponent(host.identity.sessionId)}.jsonl`), "utf8");
-    expect(eventLedger).not.toContain(encodedImage);
-    expect(eventLedger).toContain(IMAGE_REF.sha256);
     const sessionId = host.identity.sessionId;
-    await host.release();
+    try {
+      const first = await host.send({ id: "fixture-spawn", ...firstContent });
+      expect(first).toEqual({ outcome: "turn-started", turnId: "fixture-spawn" });
+      const secondContent = structuredContent("follow-up frame", [IMAGE_REF]);
+      const second = await host.send({ id: "fixture-follow-up", ...secondContent });
+      expect(second).toEqual({ outcome: "queued-next-turn", turnId: "fixture-follow-up" });
+      await waitUntilIdle(host);
+      const imageOnly = structuredContent("", [IMAGE_REF]);
+      expect(await host.send({ id: "fixture-image-only", ...imageOnly })).toEqual({
+        outcome: "turn-started",
+        turnId: "fixture-image-only",
+      });
+      await waitUntilIdle(host);
+      expect((await host.health()).activeFlags).toContain("structured-image-v1");
+      const eventCursor = (await host.health()).eventCursor;
+      const attached = host.attach(0)[Symbol.asyncIterator]();
+      const attachedEvents: RuntimeEvent[] = [];
+      while ((attachedEvents.at(-1)?.seq ?? 0) < eventCursor) attachedEvents.push(await nextEvent(attached));
+      const encodedImage = IMAGE_BYTES.toString("base64");
+      const attachedJson = JSON.stringify(attachedEvents);
+      expect(attachedJson).not.toContain(encodedImage);
+      expect(attachedJson).toContain(IMAGE_REF.sha256);
+      expect(attachedJson).toContain(firstContent.contentDigest);
+      expect(attachedJson).toContain("spawn frame");
+      const eventLedger = fs.readFileSync(path.join(eventDirectory, `${encodeURIComponent(sessionId)}.jsonl`), "utf8");
+      expect(eventLedger).not.toContain(encodedImage);
+      expect(eventLedger).toContain(IMAGE_REF.sha256);
+    } finally {
+      await host.release();
+    }
 
     const restartedChild = new FakeClaude(new RecordingDeliveryLedger());
     const restarted = await ClaudeStreamBrokerHost.adopt(sessionId, {
@@ -5429,12 +5578,15 @@ describe("ClaudeStreamBrokerHost", () => {
       readTranscript: () => [],
       spawnProcess: fakeSpawn(restartedChild, {}),
     });
-    expect(await restarted.send({ id: "fixture-spawn", ...firstContent })).toEqual({
-      outcome: "turn-started",
-      turnId: "fixture-spawn",
-    });
-    expect(restartedChild.inputs).toHaveLength(0);
-    await restarted.release();
+    try {
+      expect(await restarted.send({ id: "fixture-spawn", ...firstContent })).toEqual({
+        outcome: "turn-started",
+        turnId: "fixture-spawn",
+      });
+      expect(restartedChild.inputs).toHaveLength(0);
+    } finally {
+      await restarted.release();
+    }
   });
 
   test("real stream-json child accepts the admitted encoded image aggregate", async () => {
@@ -5465,12 +5617,15 @@ describe("ClaudeStreamBrokerHost", () => {
       },
     });
 
-    expect(await host.send({ id: "fixture-near-limit", ...structuredContent("near limit", imageRefs) })).toEqual({
-      outcome: "turn-started",
-      turnId: "fixture-near-limit",
-    });
-    await waitUntilIdle(host);
-    await host.release();
+    try {
+      expect(await host.send({ id: "fixture-near-limit", ...structuredContent("near limit", imageRefs) })).toEqual({
+        outcome: "turn-started",
+        turnId: "fixture-near-limit",
+      });
+      await waitUntilIdle(host);
+    } finally {
+      await host.release();
+    }
   }, 20_000);
 
   test("arbitrary child output above the admitted aggregate envelope remains bounded", async () => {
@@ -5601,7 +5756,7 @@ describe("ClaudeStreamBrokerHost", () => {
     const adoptedMcpPath = adoptedCapture.args![adoptedCapture.args!.indexOf("--mcp-config") + 1]!;
     const adoptedMcp = JSON.parse(fs.readFileSync(adoptedMcpPath, "utf8"));
     expect(freshSettings.theme).toBe("shared-dark");
-    expect(freshSettings.env).toEqual({ SHARED_SETTING: "kept", ...agentPublicationIdentityEnv({}) });
+    expect(freshSettings.env).toEqual({ SHARED_SETTING: "kept", MCP_PROTOCOL_NEGOTIATION: "legacy", ...agentPublicationIdentityEnv({}) });
     expect(freshSettings.hooks.PreToolUse.map((group) => group.matcher)).toEqual(["Read", "Bash", "Task|Agent|Workflow|TeamCreate|TeamDelete|SendMessage"]);
     // Each hosted generation has its own FIFO hook receipt queue. Native
     // settings and policy remain identical across fresh/adopted launches.
@@ -7176,7 +7331,7 @@ describe("ClaudeStreamBrokerHost", () => {
       claimEpoch: 3,
       structuredHost: {
         kind: "claude-broker",
-        endpoint: "stdio:5150",
+        endpoint: "stdio:4195150",
         eventCursor: 5,
         protocolVersion: "2.1.197",
         writerClaimEpoch: 3,
@@ -7227,7 +7382,7 @@ describe("ClaudeStreamBrokerHost", () => {
       claimEpoch: 4,
       structuredHost: {
         kind: "claude-broker",
-        endpoint: "stdio:5150",
+        endpoint: "stdio:4195150",
         writerClaimEpoch: 4,
       },
     });
@@ -7417,8 +7572,8 @@ describe("ClaudeStreamBrokerHost", () => {
       status: "idle",
       claimOwner: expect.any(String),
       structuredHost: {
-        endpoint: "stdio:5150",
-        process: { pid: 5150 },
+        endpoint: "stdio:4195150",
+        process: { pid: 4195150 },
         writerClaimEpoch: 3,
       },
     });
@@ -8243,7 +8398,7 @@ describe("ClaudeStreamBrokerHost", () => {
     test(`a promise-based termination capture is awaited and revalidated (${outcome})`, async () => {
       const ledger = new RecordingDeliveryLedger();
       const child = new FakeClaude(ledger);
-      let identity = "5150:owned";
+      let identity = "4195150:owned";
       let extraDescendant = false;
       const root = { pid: child.pid, startIdentity: identity };
       const host = await ClaudeStreamBrokerHost.start({
@@ -8251,7 +8406,7 @@ describe("ClaudeStreamBrokerHost", () => {
         readAuthStatus: () => ({ loggedIn: true, authMethod: "claude.ai", subscriptionType: "max" }),
         readTranscript: () => [], spawnProcess: fakeSpawn(child, {}),
         processIdentity: () => identity, signalProcess: (_pid, signal) => { child.kill(signal); },
-        captureProcessTree: () => ({ identities: extraDescendant ? [root, { pid: 5151, startIdentity: "5151:new" }] : [root], unresolved: [] }),
+        captureProcessTree: () => ({ identities: extraDescendant ? [root, { pid: 4195151, startIdentity: "4195151:new" }] : [root], unresolved: [] }),
       });
       let enter!: () => void, finish!: (ok: boolean) => void;
       const entered = new Promise<void>(resolve => { enter = resolve; });
@@ -8268,7 +8423,7 @@ describe("ClaudeStreamBrokerHost", () => {
         await entered;
         expect(child.signals).toEqual([]);
         expect(child.stdin.writableEnded).toBe(false);
-        if (outcome === "replaced") identity = "5150:replacement";
+        if (outcome === "replaced") identity = "4195150:replacement";
         if (outcome === "new descendant") extraDescendant = true;
         finish(outcome !== "refused");
         if (outcome === "accepted") expect(await stopped).toBe(true);
@@ -8280,7 +8435,7 @@ describe("ClaudeStreamBrokerHost", () => {
           expect(child.signals).toEqual([]);
         }
       } finally {
-        identity = "5150:owned";
+        identity = "4195150:owned";
         host.setTerminationCapture(null);
         await host.release();
       }
@@ -8290,7 +8445,7 @@ describe("ClaudeStreamBrokerHost", () => {
   test("an identity-bound release refuses a recycled child before signalling", async () => {
     const ledger = new RecordingDeliveryLedger();
     const child = new FakeClaude(ledger);
-    let processIdentity = "5150:owned";
+    let processIdentity = "4195150:owned";
     const host = await ClaudeStreamBrokerHost.start({
       cwd: "/repo",
       deliveryLedger: ledger,
@@ -8300,12 +8455,12 @@ describe("ClaudeStreamBrokerHost", () => {
       spawnProcess: fakeSpawn(child, {}),
       processIdentity: () => processIdentity,
     });
-    processIdentity = "5150:replacement";
+    processIdentity = "4195150:replacement";
 
-    expect(await host.releaseIfOwned({ pid: child.pid, startIdentity: "5150:owned" })).toBeFalse();
+    expect(await host.releaseIfOwned({ pid: child.pid, startIdentity: "4195150:owned" })).toBeFalse();
     expect(child.signals).toEqual([]);
 
-    processIdentity = "5150:owned";
+    processIdentity = "4195150:owned";
     await host.release();
   });
 
@@ -8334,8 +8489,8 @@ describe("ClaudeStreamBrokerHost", () => {
       host: null,
       structuredHost: {
         kind: "claude-broker",
-        endpoint: "stdio:5150",
-        process: { pid: 5150, startIdentity: null },
+        endpoint: "stdio:4195150",
+        process: { pid: 4195150, startIdentity: null },
         eventCursor: 1,
         protocolVersion: null,
         writerClaimEpoch: 1,
@@ -8355,7 +8510,7 @@ describe("ClaudeStreamBrokerHost", () => {
       event: { type: "content_block_delta", delta: { text: "fails append" } },
     });
     await Bun.sleep(0);
-    expect(await host.health()).toMatchObject({ status: "dead", pid: 5150 });
+    expect(await host.health()).toMatchObject({ status: "dead", pid: 4195150 });
     await expect(host.release()).rejects.toThrow("Claude child could not be reaped");
 
     child.emit("close", 0, "SIGKILL");
@@ -8378,7 +8533,7 @@ describe("ClaudeStreamBrokerHost", () => {
     const child = new FakeClaude(ledger, true, true);
     const killed = Promise.withResolvers<void>();
     const signalTargets: number[] = [];
-    const startIdentity = "5150:owned";
+    const startIdentity = "4195150:owned";
     const host = await ClaudeStreamBrokerHost.start({
       sessionId: "00000000-0000-0000-0000-000000000000",
       cwd: "/repo",
@@ -8409,8 +8564,8 @@ describe("ClaudeStreamBrokerHost", () => {
       host: null,
       structuredHost: {
         kind: "claude-broker",
-        endpoint: "stdio:5150",
-        process: { pid: 5150, startIdentity: null },
+        endpoint: "stdio:4195150",
+        process: { pid: 4195150, startIdentity: null },
         eventCursor: 1,
         protocolVersion: null,
         writerClaimEpoch: 1,
@@ -8479,8 +8634,8 @@ describe("ClaudeStreamBrokerHost", () => {
       host: null,
       structuredHost: {
         kind: "claude-broker",
-        endpoint: "stdio:5150",
-        process: { pid: 5150, startIdentity: null },
+        endpoint: "stdio:4195150",
+        process: { pid: 4195150, startIdentity: null },
         eventCursor: 1,
         protocolVersion: null,
         writerClaimEpoch: 1,
@@ -9637,8 +9792,8 @@ describe("native evidence with admission contained", () => {
     const options: ClaudeStreamBrokerHostOptions = { cwd: directory, sessionId, nativeQueuedSend: false, deliveryLedger: ledger, eventStore: store,
       readTranscript: () => [], env: { NODE_ENV: "test" },
       readAuthStatus: () => ({ loggedIn: true, authMethod: "claude.ai", subscriptionType: "max", version: "2.1.325" }),
-      processIdentity: () => "5150:fixture", signalProcess: (_pid, signal) => { child.kill(signal); },
-      captureProcessTree: () => ({ identities: [{ pid: child.pid, startIdentity: "5150:fixture" }], unresolved: [] }),
+      processIdentity: () => "4195150:fixture", signalProcess: (_pid, signal) => { child.kill(signal); },
+      captureProcessTree: () => ({ identities: [{ pid: child.pid, startIdentity: "4195150:fixture" }], unresolved: [] }),
       spawnProcess: fakeSpawn(child, {}),
     };
     change?.(options, ledger, child);
@@ -9715,6 +9870,33 @@ describe("native evidence with admission contained", () => {
     void dispatched.catch(() => {});
     return { dispatched, receipt };
   }
+
+  async function cleanupAdmission(host: Pick<ClaudeStreamBrokerHost, "release">, directory: string, spies: { mockRestore(): void }[]) {
+    try { await host.release(); }
+    finally {
+      for (const spy of spies) spy.mockRestore();
+      fs.rmSync(nativeFile(), { force: true });
+      fs.rmSync(directory, { recursive: true, force: true });
+    }
+  }
+
+  test("admission cleanup preserves release rejection and leaves the next fixture clean", async () => {
+    const directory = fs.mkdtempSync(path.join(os.tmpdir(), "claude-native-cleanup-"));
+    const failure = new Error("release refused");
+    let restored = false;
+    fs.mkdirSync(path.dirname(nativeFile()), { recursive: true });
+    fs.writeFileSync(nativeFile(), "", { flag: "wx" });
+    try {
+      await expect(cleanupAdmission({ release: async () => { throw failure; } }, directory,
+        [{ mockRestore() { restored = true; } }])).rejects.toBe(failure);
+      expect(restored).toBeTrue();
+      expect(fs.existsSync(nativeFile())).toBeFalse();
+      expect(fs.existsSync(directory)).toBeFalse();
+    } finally {
+      fs.rmSync(nativeFile(), { force: true });
+      fs.rmSync(directory, { recursive: true, force: true });
+    }
+  });
 
   // Hold real persistence at each suspension point. The actual 500 ms timer
   // and stdout rejection handler acknowledge expiry; there is no sleep budget.
@@ -9793,7 +9975,7 @@ describe("native evidence with admission contained", () => {
       });
       try {
         if (seam.startsWith("load-")) {
-          const native = { version: 1 as const, sessionId, writerId: resultUuid(60), process: { pid: 5150, startIdentity: "5150:fixture" },
+          const native = { version: 1 as const, sessionId, writerId: resultUuid(60), process: { pid: 4195150, startIdentity: "4195150:fixture" },
             inputUuid: resultUuid(61), intent: "may-have-written" as const };
           const previous = { id: "previous", text: "fixture previous input" };
           await ledger.recordNativeIntent(sessionId, previous, "turn-started", native);
@@ -9849,8 +10031,7 @@ describe("native evidence with admission contained", () => {
         expect(users(child)).toHaveLength(3);
       } finally {
         hold.release(); armed = false;
-        await host.release(); onFailure.mockRestore(); consuming.mockRestore(); append.mockRestore(); open.mockRestore(); mkdir.mockRestore();
-        fs.rmSync(nativeFile(), { force: true }); fs.rmSync(directory, { recursive: true, force: true });
+        await cleanupAdmission(host, directory, [onFailure, consuming, append, open, mkdir]);
       }
     });
   }
@@ -9958,7 +10139,7 @@ describe("native evidence with admission contained", () => {
     const directory = fs.mkdtempSync(path.join(os.tmpdir(), "claude-native-validation-"));
     const ledger = new FileClaudeDeliveryLedger(directory);
     const entry = { id: "incumbent", text: "fixture validated echo" };
-    const native = { version: 1 as const, sessionId, writerId: resultUuid(90), process: { pid: 5150, startIdentity: "5150:fixture" },
+    const native = { version: 1 as const, sessionId, writerId: resultUuid(90), process: { pid: 4195150, startIdentity: "4195150:fixture" },
       inputUuid: resultUuid(91), intent: "may-have-written" as const };
     let grants = 0;
     const grant = () => { grants++; };
@@ -10091,7 +10272,7 @@ describe("native evidence with admission contained", () => {
       expect(fs.existsSync(nativeFile())).toBe(false);
       const ledger = new FileClaudeDeliveryLedger();
       const entry = { id: "incumbent", text: "fixture historical input" };
-      const native = { version: 1 as const, sessionId, writerId: resultUuid(80), process: { pid: 5150, startIdentity: "5150:fixture" },
+      const native = { version: 1 as const, sessionId, writerId: resultUuid(80), process: { pid: 4195150, startIdentity: "4195150:fixture" },
         inputUuid: resultUuid(81), intent: "may-have-written" as const };
       let host: ClaudeStreamBrokerHost | undefined;
       try {
@@ -10130,9 +10311,14 @@ describe("native evidence with admission contained", () => {
     { option: true, setting: "invalid", version: "2.1.325", enabled: false },
     { option: undefined, setting: undefined, version: "2.1.334", enabled: true },
     { option: true, setting: "0", version: "2.1.334", enabled: false },
+    { option: undefined, setting: undefined, version: "2.1.354", enabled: true },
+    { option: undefined, setting: undefined, version: "2.1.358", enabled: true },
+    { option: true, setting: "1", version: "2.1.357", enabled: false },
     { option: true, setting: "1", version: "2.1.332", enabled: false },
     { option: true, setting: "1", version: "2.1.335", enabled: false },
     { option: true, setting: "1", version: "2.1.337", enabled: false },
+    { option: true, setting: "1", version: "2.1.353", enabled: false },
+    { option: true, setting: "1", version: "2.1.355", enabled: false },
     { option: true, setting: "1", version: "2.1.324", enabled: false },
     { option: true, setting: "1", version: undefined, enabled: false },
   ])("native admission uses the verified version and fail-closed kill switch: %j", async ({ option, setting, version, enabled }) => {
@@ -10173,7 +10359,12 @@ describe("native evidence with admission contained", () => {
       } else {
         await until(() => store.load(sessionId).some(event => event.kind === "turn-ended" && event.turnId === "incumbent"));
         expect(outcome).toBeNull();
+        // The turn it waited behind has ended: one last window, then uncertain.
         confirmation.expire();
+        await Bun.sleep(5);
+        expect(outcome).toBeNull();
+        expect(timers.forEntry(follower.id).delay).toBe(10 * 60_000);
+        timers.forEntry(follower.id).expire();
         await expect(sent).rejects.toThrow("Claude delivery confirmation timed out");
         expect(ledger.load(sessionId).find(row => row.entry.id === follower.id)?.delivered).toBe(false);
       }
@@ -10732,7 +10923,7 @@ describe("native evidence with admission contained", () => {
     let entered = false, alive = true;
     const { host, child, ledger, store } = await openNative(directory, (options, file, process) => {
       options.shutdownGraceMs = 5_000;
-      options.processIdentity = () => alive ? "5150:fixture" : null;
+      options.processIdentity = () => alive ? "4195150:fixture" : null;
       const confirm = file.confirmNativeResult.bind(file);
       file.confirmNativeResult = async (...args) => { entered = true; await proofGate; return confirm(...args); };
       options.signalProcess = () => { result(process, users(process).map(frame => frame.uuid), 1);
@@ -10779,7 +10970,7 @@ describe("native evidence with admission contained", () => {
     const directory = fs.mkdtempSync(path.join(os.tmpdir(), "claude-native-close-claim-"));
     let current = true, alive = true;
     const { host, child, ledger, store } = await openNative(directory, options => {
-      options.processIdentity = () => alive ? "5150:fixture" : null;
+      options.processIdentity = () => alive ? "4195150:fixture" : null;
     });
     host.setWriterFence(() => current);
     try {
@@ -11056,3 +11247,41 @@ describe("native evidence with admission contained", () => {
   });
 
 });
+
+/* docs/investigations/intelligent-ui.md, cases 6, 8 and 9: one turn streamed in
+   Claude's own shape (content-block events with their indices, one assistant
+   record per block) through this host's parser. */
+{
+  let turns = 0;
+  defineVisualReplayCases("claude", async (parts) => {
+    const turn = ++turns;
+    const sessionId = ["00000000", "0000", "4000", "8000", String(410000000000 + turn)].join("-");
+    const store = new MemoryEventStore();
+    const ledger = new RecordingDeliveryLedger();
+    const child = new FakeClaude(ledger);
+    const host = await ClaudeStreamBrokerHost.start({
+      cwd: "/repo", sessionId, eventStore: store, deliveryLedger: ledger, readTranscript: () => [],
+      readAuthStatus: () => ({ loggedIn: true, authMethod: "claude.ai", subscriptionType: "max" }),
+      signalProcess: () => { throw new Error("fixture has no process group"); },
+      processIdentity: () => "fixture-identity", spawnProcess: fakeSpawn(child, {}),
+    });
+    const stream = (event: unknown) => child.emitJson({ type: "stream_event", session_id: sessionId, parent_tool_use_id: null, event });
+    const lines: string[] = [];
+    try {
+      const messageId = `msg_visual_replay_${turn}`;
+      stream({ type: "message_start", message: { role: "assistant", id: messageId } });
+      parts.forEach((deltas, index) => {
+        stream({ type: "content_block_start", index, content_block: { type: "text", text: "" } });
+        for (const text of deltas) stream({ type: "content_block_delta", index, delta: { type: "text_delta", text } });
+        stream({ type: "content_block_stop", index });
+        const record = { type: "assistant", session_id: sessionId, uuid: `visual-replay-${turn}-${index}`,
+          message: { role: "assistant", id: messageId, content: [{ type: "text", text: deltas.join("") }] } };
+        child.emitJson(record);
+        lines.push(JSON.stringify({ ...record, timestamp: "2026-11-30T16:40:00.000Z" }));
+      });
+      stream({ type: "message_stop" });
+      child.emitJson({ type: "result", subtype: "success", session_id: sessionId, is_error: false, uuid: `visual-replay-result-${turn}`, num_turns: 1 });
+      return { events: store.load(sessionId), lines };
+    } finally { await host.release(); }
+  });
+}

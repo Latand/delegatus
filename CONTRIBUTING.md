@@ -369,7 +369,18 @@ The publisher and direct hook share `src/lib/pipelines/gateBudget.ts`.
 Changes to `src/lib/pipelines/engine.ts` and its `engine.*.ts` siblings,
 `src/lib/pipelines/git.ts` or `src/lib/pipelines/parkedPublication.test.ts`
 reserve 25 minutes for the push and 24 for its hook. Other changes retain 15
-and 14 minutes. The publisher applies this rule
+and 14 minutes. These are lower bounds. `scripts/gate-budget.ts` estimates the
+branch's own gate plan and raises the budget up to 45 minutes: it adds up the
+steps of each lane, takes the longest lane and leaves half as much again for
+load and a base sample. A test file counts with the wall time the comparator
+printed for it in an earlier push of this repository (kept 14 days under
+`delegatus-gate/test-durations` in the Git common directory), and with a fixed
+30 or 45 seconds when no usable time exists. A time counts only for a push that
+runs the step where it was measured, on this machine or on the test machine. A
+run with failures can raise a file's time and never lowers it. `bun scripts/local-gate.ts
+push-budget` prints the estimate. When the checks cannot fit the cap, the hook
+prints a `plan size` line before its first check and the publisher records it
+in the lane's journal. The publisher applies this rule
 to repositories using `scripts/local-gate-tests.ts`; other repositories keep
 their existing 15-minute limit. An unreadable diff in an opted-in repository
 reserves the larger bounded window. All checks still owe a verdict, and an
@@ -510,7 +521,7 @@ roots and preserve nested service CPU placement and admission accounting.
 A caller that kills the
 push at a limit of its own hands the hook a Unix-millisecond deadline in
 `LLV_GATE_PUSH_DEADLINE`; the controller's publication sets it a minute before
-the selected 15- or 25-minute push limit. With a supplied deadline, the fetch
+the selected push limit. With a supplied deadline, the fetch
 of `origin/main`, a cold-cache Bun or Codex install and every step use it.
 A direct hook derives the same default after planning when no caller supplied
 one; its initial fetch and planning precede that default. CPU queue waits extend it,
@@ -530,7 +541,14 @@ Bun and Codex fixtures are cached under
 `${XDG_CACHE_HOME:-$HOME/.cache}/delegatus-gate`. Dependency or allowlist changes
 also run the shared supply-chain check; CI audits weekly and by dispatch.
 
-Run heavy commands through `scripts/gate-slot.sh`. Individual Bun test and
+Run `dg-run` directly. The same applies to
+`bun scripts/stage-checkout.ts --job [<commit>] -- dg-run …`,
+`bun scripts/dg-run-step.ts` and `bun scripts/local-gate.ts check-step types`.
+The last command chooses the runner and requests local admission when needed.
+Use `scripts/gate-slot.sh` for local heavy commands, including shell scripts
+that combine them with remote work.
+
+Individual Bun test and
 TypeScript workers also share a machine-wide FIFO permit pool, including both
 sides of touched-test comparisons and nested owned runners. Its capacity is
 online logical CPUs minus `DELEGATUS_GATE_CPU_HEADROOM` (or
@@ -614,7 +632,7 @@ See `docs/design/cpu-placement.md#release-build-admission-and-deadlines`.
 The hook labels CPU admission for publication checks and prints its measured
 queue wait, excluded from the execution budget.
 
-For a command whose admission or execution can outlast a foreground tool call,
+For a local command whose admission or execution can outlast a foreground tool call,
 start one recording in the engine's background-command facility:
 
 ```sh

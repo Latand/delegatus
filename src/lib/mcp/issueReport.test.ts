@@ -68,7 +68,9 @@ beforeEach(async () => {
   previousState = process.env.LLV_STATE_DIR;
   previousCapability = process.env[VIEWER_SPAWN_CAPABILITY_ENV];
   process.env.LLV_STATE_DIR = privacyState;
-  setAgentRegistryForTests(new AgentRegistry(path.join(privacyState, "agent-registry.json"), undefined, undefined, { sqliteMode: "sqlite" }));
+  const registry = new AgentRegistry(path.join(privacyState, "agent-registry.json"), undefined, undefined, { sqliteMode: "sqlite" });
+  setAgentRegistryForTests(registry);
+  legatusCaller.conversationId = registry.ensureConversation("codex", path.join(privacyState, "report-seat.jsonl"), null).id;
   sandbox = path.join(privacyState, "issue-reports"); fs.mkdirSync(sandbox);
   /* The seat's own capability; the fake Viewer below names the caller itself. */
   process.env[VIEWER_SPAWN_CAPABILITY_ENV] = "a".repeat(43);
@@ -705,7 +707,9 @@ test.each(["unreadable", "ambiguous"] as const)("%s seat lineage cannot transfer
   await h.call(OTHER_SEAT_CALLER, { action: "show", digest });
   if (kind === "unreadable") writeStoredSeatRecord("{broken");
   else designate("repo-foreign", OTHER_SEAT);
-  expect(await h.call(OTHER_SEAT_CALLER, { action: "publish", digest })).toMatchObject({ ok: false, details: { reason: "no_form" } });
+  // Unreadable, the record cannot say who holds the seat either: the write waits before any form is looked for (#5490).
+  expect(await h.call(OTHER_SEAT_CALLER, { action: "publish", digest })).toMatchObject(kind === "unreadable"
+    ? { ok: false, code: "orchestrator_seat_authority_unavailable", retryable: true } : { ok: false, details: { reason: "no_form" } });
   expect(h.published).toEqual([]);
 });
 
@@ -1173,6 +1177,7 @@ test.each(["declined digest", "hints only", "conflict before decision", "conflic
       await h.call(REPORTER, { action: "preview", ...REPORT, privacyJudgment: { ...JUDGMENT, disposition: "operator-review" } });
       await previewed(h);
       expect(readIssueReportPreview(digest, sandbox)?.privacyJudgment?.disposition).toBe("operator-review");
+      expect(pendingSeatAgenda(project, 10).some(item => item.ref === reviewId)).toBe(false);
     }
     if (change === "legacy eviction") {
       await h.decides(reviewId, NO);

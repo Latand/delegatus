@@ -12,6 +12,7 @@ import { VIEWER_SPAWN_CAPABILITY_HEADER } from "@/lib/agent/spawnPolicy";
 import { runAsMcpHttpCaller } from "@/lib/mcp/callerContext";
 import { viewerMcpBindings } from "@/lib/mcp/bindings";
 import { createMcpToolService, MemoryMcpReceiptStore, type McpToolResult } from "@/lib/mcp/server";
+import { recordTurnInput } from "@/lib/runtime/telegramAuthority";
 import { appendTeamEvent, recordMessageAuthor } from "@/lib/team/events";
 import { MEMBER_COOKIE, mintSession } from "@/lib/team/sessions";
 import { resetTeamStoreForTests, teamStore, teamStoreFile } from "@/lib/team/store";
@@ -24,10 +25,11 @@ import { proposeRequesterOperation, requesterCodeMatch, redactRequesterCodes } f
 import { requesterBrowserAuthority } from "./requesterEnrolmentHttp";
 import { requesterProposalId, type RequesterMcpInput, type RequesterView } from "./requesterEnrolmentContract";
 import { requestSchema } from "./protocol";
+import { relayCloneConversationAllowed } from "./routeGuard";
 import { contextRequest } from "./request.fixture";
 import { runClaimedRequest } from "./runner";
 import { procBackend } from "@/lib/proc";
-import { hasRequesterRelayCustody, liveOwnerRelayConversation } from "./ownerAuthority";
+import { hasRequesterRelayCustody, liveOwnerRelayConversation, ownerRelayTurnOpen } from "./ownerAuthority";
 import { externalRelayFile, readRelayStore, updateRelayStore, updateRunLedger, type PairedRelay, type RelayTargetSettings, type RunRecord } from "./store";
 import { trustedRequesterAuditFile } from "./trustedRequesterStore";
 import type { RelayRunEntry } from "./trustedRequesters";
@@ -38,15 +40,15 @@ const project = "fixture-project";
 const base = "http://localhost";
 const device = { surface: "desktop", browser: "chrome" } as const;
 
-function fixture(id: string) {
+function fixture(id: string, route: string | null = project) {
   setSystemTime(epoch);
   const target: RelayTargetSettings = { id: "clone", name: "Fixture clone", answered_by: "install", fallback: "none",
-    enabled: true, engine: "codex", model: "auto", effort: null, project, concurrency: 1, hardCapMinutes: 1 };
+    enabled: true, engine: "codex", model: "auto", effort: null, project: route, concurrency: 1, hardCapMinutes: 1 };
   const origin = knownRelay("celestia")!.origin;
   const relay: PairedRelay = { id, origin, name: "Fixture relay", api_base: base, credential: "fixture-transport",
     description: "", owner: { namespace: "telegram", id: "101", display_name: "Owner", handle: null },
     pairedAt: at, paused: false, limits: { max_response_bytes: 1048576, max_wait_s: 25, max_answer_chars: 4000 },
-    targets: [target, { ...target, id: "other" }, { ...target, id: "unassigned", project: null }] };
+    targets: [target, { ...target, id: "other" }] };
   updateRelayStore(store => ({ ...store, relays: [relay] }));
   const team = teamStore();
   for (const role of ["owner", "member"] as const) team.insertMember({
@@ -60,7 +62,7 @@ function fixture(id: string) {
   const owner = browser("owner");
   const scope = { relay: id, target: target.id };
   const start = { ...scope, action: "start_enrolment", label: "Build reviewer" };
-  function command(operation: object, revision = 0, headers: Record<string, string> = owner, projectOverride: string | null = project) {
+  function command(operation: object, revision = 0, headers: Record<string, string> = owner, projectOverride: string | null = route) {
     return POST(req({ operation, revision, project: projectOverride, confirmed: true }, headers));
   }
   const view = (headers: Record<string, string> = owner) => GET(req(undefined, headers, `?relay=${id}&target=${target.id}`));
@@ -109,16 +111,17 @@ function matchRequesterCode(relay: PairedRelay, request: ReturnType<typeof claim
 }
 
 afterEach(() => {
+  delete process.env.LLV_ROOT_CONVERSATION_ID;
   setSystemTime();
   resetTeamStoreForTests();
   for (const file of [teamStoreFile(), teamStoreFile() + "-wal", teamStoreFile() + "-shm", trustedRequesterAuditFile(), externalRelayFile("runs")])
     fs.rmSync(file, { force: true });
 });
 
-test("runner binds the verified trigger before profile choice and keeps code and grant data off wire and disk", async () => {
-  const f = fixture("lifecycle");
+test.each([project, null])("runner binds the verified trigger before profile choice and keeps code and grant data off wire and disk (project %s)", async project => {
+  const f = fixture(`lifecycle-${project ?? "empty"}`, project);
   expect(await (await f.view()).json()).toMatchObject({ entries: [], pending: null, revision: 0 });
-  expect((await f.command({ ...f.start, target: "unassigned" }, 0, f.owner, null)).status).toBe(400);
+  expect((await f.command(f.start, 0, f.owner, project === null ? "other" : null)).status).toBe(409);
   const started = await f.command(f.start);
   expect(started.headers.get("Cache-Control")).toBe("no-store");
   const { issued } = await started.json();
@@ -133,18 +136,20 @@ test("runner binds the verified trigger before profile choice and keeps code and
   expect((await f.command(finish)).status).toBe(409);
   const call = spyOn(client, "relayCall").mockResolvedValue({ status: 200, body: {} } as never);
   try {
-    const incoming = claim(`@clone ${code} @person`, "first_message");
+    const message = `first_${f.relay.id}`;
+    const withdrawn = `withdrawn_${f.relay.id}`;
+    const incoming = claim(`@clone ${code} @person`, message);
     const onLaunch = () => { throw new Error("unexpected agent launch"); };
     call.mockRejectedValueOnce(new ExternalRelayError("lease_lost", 409));
-    expect(await runClaimedRequest(f.relay, claim(code, "withdrawn"), undefined, { leaseWorker: false })).toBeNull();
+    expect(await runClaimedRequest(f.relay, claim(code, withdrawn), undefined, { leaseWorker: false })).toBeNull();
     expect((await (await f.view()).json()).pending).toMatchObject({ status: "waiting", candidate: null });
-    expect(call.mock.calls.map(call => call[1])).toEqual(["/requests/withdrawn/heartbeat"]);
+    expect(call.mock.calls.map(call => call[1])).toEqual([`/requests/${withdrawn}/heartbeat`]);
     call.mockClear();
     expect(await runClaimedRequest(f.relay, incoming, undefined, { leaseWorker: false, ownerPorts: { launch: onLaunch, observe: onLaunch, stop: onLaunch } }))
-      .toMatchObject({ outcome: "answered", answer: { action: "reply", text: "Code received. The owner will confirm.", reply_to: "first_message" } });
-    expect(call.mock.calls.map(call => call[1])).toEqual(["/requests/first_message/heartbeat", "/requests/first_message/complete"]);
+      .toMatchObject({ outcome: "answered", answer: { action: "reply", text: "Code received. The owner will confirm.", reply_to: message } });
+    expect(call.mock.calls.map(call => call[1])).toEqual([`/requests/${message}/heartbeat`, `/requests/${message}/complete`]);
     expect(JSON.stringify(call.mock.calls).includes(code)).toBe(false);
-    expect(readAnswerRecord(f.relay.id, f.target.id, "first_message")).toBeNull();
+    expect(readAnswerRecord(f.relay.id, f.target.id, message)).toBeNull();
     expect(elevatedRequesterFor(f.relay, f.target, incoming, [f.relay])).toBeNull();
     const candidate = await (await f.view()).json();
     expect(candidate.pending).toEqual({ id: waiting.pending!.id, status: "candidate", label: "Build reviewer",
@@ -174,8 +179,8 @@ test("runner binds the verified trigger before profile choice and keeps code and
   } finally { call.mockRestore(); }
 });
 
-test("a fresh second message contests the candidate and the deadline refuses binding at exactly ten minutes", async () => {
-  const f = fixture("reuse");
+test.each([project, null])("a fresh second message contests the candidate and the deadline refuses binding at exactly ten minutes (project %s)", async project => {
+  const f = fixture(`reuse-${project ?? "empty"}`, project);
   const code = (await (await f.command(f.start)).json()).issued.code;
   const expected = "This code was already used; ask the owner for a new one.";
   expect(await matchRequesterCode(f.relay, claim(code, "first"), epoch + 1000)).toMatchObject({ message: "first" });
@@ -283,8 +288,8 @@ test("solo operator can withdraw a carried grant and bearer credentials confer n
   expect(await (await readOverMcp(operator.token)).json()).toMatchObject({ revision: 1, entries: [] });
 });
 
-test("browser scope rejects nonowners, internal services, bearer-only and cross-origin requests", async () => {
-  const f = fixture("browser");
+test.each([project, null])("browser scope rejects nonowners, internal services, bearer-only and cross-origin requests (project %s)", async project => {
+  const f = fixture(`browser-${project ?? "empty"}`, project);
   const session = f.browser("owner").cookie.slice(MEMBER_COOKIE.length + 1);
   for (const headers of [{}, f.browser("member"), internalServiceHeaders("mcp"), { ...f.owner, ...internalServiceHeaders("mcp") },
     { authorization: `Bearer ${session}`, "x-llv-operator-token": session }, { ...f.owner, origin: "https://foreign.example" }]) {
@@ -297,8 +302,8 @@ test("browser scope rejects nonowners, internal services, bearer-only and cross-
   expect((await f.view({ cookie: `llv_operator=${soloBrowserSession()}` })).status).toBe(403);
 });
 
-test("MCP checks the registry origin and proposes single-use browser approval without the code", async () => {
-  const f = fixture("mcp");
+test.each([project, null])("MCP checks the registry origin and proposes single-use browser approval without the code (project %s)", async project => {
+  const f = fixture(`mcp-${project ?? "empty"}`, project);
   function capability(member: "owner" | "member") {
     const root = rootCapability(member);
     appendTeamEvent(teamStore(), { actor: { kind: "member", memberId: member },
@@ -357,8 +362,11 @@ test("MCP checks the registry origin and proposes single-use browser approval wi
     .toEqual({ operation: { ...args, action: "decline" }, targetName: f.target.name, project, label: f.start.label, status: "candidate", candidate });
   expect((await GET(req(undefined, f.browser("owner"), `?proposal=${approve}`))).status).toBe(403);
   expect((await POST(req({ proposalId: approve, confirmed: true }, f.browser("owner")))).status).toBe(403);
-  expect((await f.command({ ...args, action: "confirm" })).status).toBe(200);
-  expect((await POST(req({ proposalId: approve, confirmed: true }, f.owner))).status).toBe(409);
+  expect((await POST(req({ proposalId: approve, confirmed: true }, f.owner))).status).toBe(200);
+  expect((await (await f.view()).json()).entries).toMatchObject([{ tier: "requester", project, active: true }]);
+  expect(JSON.parse(fs.readFileSync(trustedRequesterAuditFile(), "utf8").trim().split("\n").at(-1)!))
+    .toMatchObject({ action: "confirm", project, surface: "mcp", proposingConversation: owner.conversation, revisionAfter: 1 });
+  expect((await POST(req({ proposalId: confirmationId(declined), confirmed: true }, f.owner))).status).toBe(409);
   const remove = await call(owner.token, { ...args, action: "remove" });
   expect(remove).toMatchObject({ ok: true });
   const removeId = confirmationId(remove);
@@ -368,6 +376,22 @@ test("MCP checks the registry origin and proposes single-use browser approval wi
   recordMessageAuthor({ actor: { kind: "member", memberId: "member" }, conversationId: owner.conversation,
     clientMessageId: "member-turn", text: "Fixture member input" });
   expect(await call(owner.token, list)).toMatchObject({ ok: false });
+});
+
+test("neither owner relay grant answers a teammate's turn while the owner's next message waits", async () => {
+  const f = fixture("mixed-turn");
+  const root = rootCapability("mixed-turn");
+  appendTeamEvent(teamStore(), { actor: { kind: "member", memberId: "owner" },
+    action: "agent.started", subject: { kind: "conversation", id: root.conversation, title: null } });
+  process.env.LLV_ROOT_CONVERSATION_ID = root.conversation;
+  const granted = async () => [
+    (await proposal(req({ ...f.scope, action: "list" }, { ...internalServiceHeaders("mcp"), [VIEWER_SPAWN_CAPABILITY_HEADER]: root.token }))).status,
+    relayCloneConversationAllowed(root.conversation)];
+  expect(await granted()).toEqual([200, true]);
+  for (const member of ["member", "owner"]) teamStore().admitConversationMember(root.conversation, member);
+  expect(await granted()).toEqual([403, false]);
+  recordTurnInput(id => agentRegistry().conversation(id as `conversation_${string}`), root.conversation, { kind: "operator" }, true, false);
+  expect(await granted()).toEqual([200, true]);
 });
 
 test("an unreadable audit line never blocks removal, and the view keeps the readable history", async () => {
@@ -437,8 +461,13 @@ test("MCP refuses a root conversation that holds an owner relay run or trusted r
     conversationId: root.conversation, ownerTurn: { clientAttemptId: `relay-owner-${requestId}`, ...(entry ? { entry } : {}) },
   });
   expect(await call(list)).toMatchObject({ ok: true });
+  const leaseEnded = run("lease_ended_run");
+  leaseEnded.ownerTurn!.leaseLoss = { at, delivery: null };
   const cases: [string, RunRecord, () => boolean][] = [
     ["owner run", run("live_owner_run"), () => liveOwnerRelayConversation(root.conversation)],
+    ["owner run after a lost lease", leaseEnded, () => ownerRelayTurnOpen(root.conversation)],
+    ["requester without project", run("unassigned_custody", { id: "unassigned-entry", kind: "requester", tier: "requester", project: null, label: "Fixture requester" }),
+      () => hasRequesterRelayCustody(root.conversation)],
     ["requester custody", run("requester_custody", { id: "custody-entry", kind: "requester", tier: "requester", project, label: "Fixture requester" }),
       () => hasRequesterRelayCustody(root.conversation)],
   ];

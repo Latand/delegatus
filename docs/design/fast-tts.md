@@ -4,6 +4,11 @@ Source: operator request, 2026-09-30, personal conversation relayed into this ta
 
 # Fast speech from the conversation header
 
+> Since 2026-12-22 the conversation's rows are drawn by the timeline feed
+> ([conversation-rewrite](conversation-rewrite/README.md), `src/components/feed/timeline/`).
+> `FeedItem`, `ToolCard`, `CmdGroupCard`, `McpCallCard`, `LiveTurnRows` and
+> `TurnStatusBar` below are the parts it replaced.
+
 Design and observations dated 2026-09-30. Source inspected at `c49d27a33391f70b9d87b4c8f1a62a8b98058e8d`. This stage writes the design only. Defects below are implementation work; their listing satisfies this stage's audit contract. Implementation, candidate measurements, screenshots of the new control, CI, publication and deployment each need their own evidence.
 
 Build this because the operator explicitly requests it. Use the existing Soniox HTTP endpoint with streamed PCM playback, one short first chunk, bounded prefetch and a native Web Audio clock. Add a header control that reads the assistant answer currently in view. Keep OpenAI and ElevenLabs on their existing audio and alignment path. No ADR is needed: the provider adapter and playback policy are reversible.

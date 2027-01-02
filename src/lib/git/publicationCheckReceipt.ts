@@ -8,7 +8,9 @@ const MAX_RECEIPT_BYTES = 16_384;
 
 export const PRIVACY_SLOT_UNAVAILABLE = "privacy publication slot unavailable";
 export interface PublicationPrivacySlot { fd: number; release(): void }
-type AcquirePrivacySlot = (env?: NodeJS.ProcessEnv, signal?: AbortSignal) => Promise<PublicationPrivacySlot>;
+/** Leave room for a full regular job before a shared shipment scan. */
+export const SCAN_ADMISSION_MS = 30 * 60_000;
+type AcquirePrivacySlot = (env?: NodeJS.ProcessEnv, signal?: AbortSignal, scan?: { timeoutMs: number; observeWait(start: number, end: number): void }) => Promise<PublicationPrivacySlot>;
 
 /** A literal optional dependency lets the packaged runner and Viewer include
  * their own helper. Older installations run the same scan directly. */
@@ -42,8 +44,9 @@ export function publicationPreparationVersion(root: string): 1 | 2 | 3 | undefin
  * An older candidate can create a publication receipt while still deferring
  * every comparator write until final completion. `publicationRunnerRoute`
  * marks a gate that sends its test and build steps to the test machine
- * (docs/design/remote-gate-runner.md §8.16). */
-export function supportsPublicationFeature(root: string, capability: "publicationCheckpoints" | "publicationCpuAdmission" | "publicationQueueResume" | "publicationQueueRegistration" | "publicationPrivacyAdmission" | "publicationRunnerRoute"): boolean {
+ * (docs/design/remote-gate-runner.md §8.16). `publicationPlanBudget` marks one
+ * that answers `local-gate.ts push-budget`. */
+export function supportsPublicationFeature(root: string, capability: "publicationCheckpoints" | "publicationCpuAdmission" | "publicationQueueResume" | "publicationQueueRegistration" | "publicationPrivacyAdmission" | "publicationRunnerRoute" | "publicationPlanBudget"): boolean {
   try {
     const file = path.join(root, "scripts/local-gate-capabilities.json");
     const stat = fs.lstatSync(file);

@@ -6,6 +6,7 @@ import path from "node:path";
 import { spawn, spawnSync, type ChildProcess } from "node:child_process";
 import { generateKeyPairSync } from "node:crypto";
 import { isolatedParkedPublicationTest } from "./parkedPublication.fixture";
+import { settledPublicationForHead } from "./publicationEvidence";
 
 setDefaultTimeout(30_000);
 
@@ -38,6 +39,13 @@ afterAll(() => {
 // This function is also installed in the fresh-process retry controllers.
 async function publicationFixtureExec(...args: Parameters<typeof realExec>) {
   const [command, argv, cwd, env, options] = args;
+  // The fixture stands in for the forge with a checkout-local insteadOf.
+  // Settlement refuses a delivery read rewritten to another repository, so the
+  // fetch URL it probes for stays the forge's; the transport stays local.
+  if (command === "git" && argv[1] === "remote.delegatus-literal-probe.url=https://github.com/example/widgets.git") {
+    const listed = await realExec(...args);
+    return { ...listed, stdout: listed.stdout.replace(/^(delegatus-literal-probe\t).*( \(fetch\))$/m, "$1https://github.com/example/widgets.git$2") };
+  }
   if (command !== "gh") return realExec(...args);
   const unavailable = { code: 1, stdout: "", stderr: "fixture pull request service unavailable" };
   if (argv[0] !== "pr" || !["list", "view"].includes(argv[1]!)
@@ -892,11 +900,14 @@ test("a failed terminal budget park cannot accept a moved head as passed publica
     savePipelines([h.lane]);
     const revision = pipelineRevision(h.current());
     expect(await patchPipeline(h.lane.id, { action: "publish", acceptedSha: h.head }, h.ports)).toMatchObject({ status: 409,
-      error: expect.stringContaining("parked passed stage") });
+      error: expect.stringContaining("use accept-head") });
     await h.tick();
     expect(pipelineRevision(h.current())).toBe(revision);
     expect(h.current().delivery!.operation).toBeUndefined();
     expect(h.pushes()).toBe(0);
+    const accepted = await patchPipeline(h.lane.id, { action: "accept-head", clientRequestId: "follow-refused-publish", expectedRevision: revision }, h.ports);
+    expect(accepted.error).toBeUndefined();
+    expect(accepted.reviewAcceptance).toMatchObject({ currentHead: h.passed });
   } finally { h.cleanup(); }
 });
 
@@ -1049,6 +1060,108 @@ test("failed publication retains the hook tail, exit status and duration in lane
     expect(h.current().stateDetail).not.toContain("interrupted publication");
   } finally { h.cleanup(); }
 });
+
+for (const legacy of [false, true]) test(`a parked skip waits for its own published head without pushing (legacy: ${legacy})`, async () => {
+  const h = fixture();
+  h.ports.now = () => "2026-10-22T12:00:00.000Z";
+  try {
+    const attempt = h.lane.runs[0]!.attempts[0]!;
+    attempt.startedAt = "2026-10-22T11:00:00.000Z";
+    attempt.state = "needs_decision";
+    attempt.verdict = null;
+    h.lane.delivery!.active = false;
+    h.lane.delivery!.publish = "disabled";
+    savePipelines([h.lane]);
+    expect((await patchPipeline(h.lane.id, { action: "skip-stage" }, h.ports)).error).toBeUndefined();
+    await h.tick();
+    const parked = h.current();
+    expect(parked).toMatchObject({ state: "needs_decision", lastPassedCommit: h.head, cursor: { state: "committing" } });
+    expect(parked.stateDetail).toStartWith("publishing the skipped stage:");
+    const skipped = parked.runs[0]!.attempts[0]!;
+    if (legacy) skipped.state = "needs_decision";
+    else expect(skipped.state).toBe("skipped");
+
+    // The remote already has the commit. Neither a cached SHA nor a receipt
+    // from another delivery may resume this decision.
+    h.git("push", "-q", "origin", h.lane.branch);
+    parked.publishedCommit = h.head;
+    const delivery = parked.delivery!;
+    delivery.active = true;
+    delivery.publish = "enabled";
+    delivery.operation = { id: "skip-publication", sha: h.head, epoch: delivery.epoch, state: "settled",
+      result: { ok: true, remote: "published", sha: h.head } };
+    for (const mismatch of ["missing", "operation", "result", "epoch", "owner", "inactive", "refused", "decision"] as const) {
+      const stale = structuredClone(parked);
+      const claim = stale.delivery!;
+      if (mismatch === "missing") delete claim.operation;
+      if (mismatch === "operation") claim.operation!.sha = h.passed;
+      if (mismatch === "result") claim.operation!.result = { ok: true, remote: "published", sha: h.passed };
+      if (mismatch === "epoch") claim.epoch++;
+      if (mismatch === "owner") claim.ownerId = "other-lane";
+      if (mismatch === "epoch" || mismatch === "owner") {
+        expect(settledPublicationForHead(stale, h.head)).toBeNull();
+        expect(() => savePipelines([stale])).toThrow("malformed pipeline record");
+        continue;
+      }
+      if (mismatch === "inactive") claim.active = false;
+      if (mismatch === "refused") claim.operation!.result = { ok: false, error: "publication refused" };
+      if (mismatch === "decision") stale.stateDetail = "manual decision";
+      savePipelines([stale]);
+      await tickPipelines([], h.ports);
+      expect(h.current(), mismatch).toMatchObject({ state: "needs_decision", stateDetail: stale.stateDetail });
+      expect(h.pushes()).toBe(0);
+    }
+
+    savePipelines([parked]);
+    await h.tick();
+    expect(h.current()).toMatchObject({ state: "completed", publishedCommit: h.head, cursor: null });
+    expect(h.current().runs[0]!.attempts[0]).toMatchObject({ state: "skipped", error: null, verdict: null,
+      output: skipped.output, completedAt: skipped.completedAt });
+    expect(h.pushes()).toBe(0);
+  } finally { h.cleanup(); }
+});
+
+for (const priorPass of [false, true]) for (const legacy of [false, true]) test(
+  `a refused queued skip resumes on publication (prior pass: ${priorPass}, legacy: ${legacy})`, async () => {
+    const h = fixture();
+    h.ports.now = () => "2026-10-22T12:00:00.000Z";
+    try {
+      const attempt = h.lane.runs[0]!.attempts[0]!;
+      attempt.startedAt = "2026-10-22T11:00:00.000Z";
+      if (!priorPass) {
+        attempt.state = "needs_decision";
+        attempt.verdict = null;
+      }
+      savePipelines([h.lane]);
+      fs.writeFileSync(h.hook, "#!/bin/sh\necho pre-push: privacy >&2\nexit 1\n", { mode: 0o700 });
+      expect((await patchPipeline(h.lane.id, { action: "skip-stage" }, h.ports)).error).toBeUndefined();
+      await h.tick();
+      const parked = h.current();
+      expect(parked).toMatchObject({ state: "needs_decision", lastPassedCommit: h.head,
+        delivery: { operation: { state: "settled", result: { ok: false } } } });
+      const skipped = parked.runs[0]!.attempts[0]!;
+      expect(skipped).toMatchObject({ state: "skipped", completedAt: h.ports.now(), verdict: attempt.verdict });
+      expect(skipped.output).toStartWith("Skipped by ");
+      expect(h.pushes()).toBe(1);
+      if (legacy) {
+        skipped.error = parked.stateDetail = parked.stateDetail!.replace("publishing the skipped stage:", "publishing the passed stage:");
+        savePipelines([parked]);
+      } else expect(parked.stateDetail).toStartWith("publishing the skipped stage:");
+
+      fs.unlinkSync(h.hook);
+      h.git("push", "-q", "origin", h.lane.branch);
+      h.ports.now = () => "2026-10-22T12:05:00.000Z";
+      expect((await patchPipeline(h.lane.id, { action: "publish" }, h.ports)).error).toBeUndefined();
+      await h.tick();
+      const resumed = h.current();
+      expect(settledPublicationForHead(resumed, h.head)).toMatchObject({ remote: "published" });
+      expect(resumed).toMatchObject({ state: "completed", publishedCommit: h.head, cursor: null });
+      expect(resumed.runs[0]!.attempts[0]).toMatchObject({ state: "skipped", error: null,
+        output: skipped.output, completedAt: skipped.completedAt, verdict: skipped.verdict });
+      expect(h.pushes()).toBe(1);
+    } finally { h.cleanup(); }
+  },
+);
 
 test.each(["repaired", "unrepaired"])("skip-stage retries a settled publication failure (%s hook)", async hookState => {
   const repaired = hookState === "repaired";
@@ -1342,11 +1455,19 @@ test("the publication hook environment drops the Viewer's settings and keeps the
     // The operator's CPU placement choices reach the hook's gates.
     DELEGATUS_AGENT_CPU: "off", DELEGATUS_CPU_PRESSURE: "off", DELEGATUS_CPU_PRESSURE_HOLD: "30", DELEGATUS_WORK_CPU_QUOTA: "900", DELEGATUS_WORK_SCOPE_CPU_QUOTA: "200",
     LLV_DOCKER_NSENTER_SHIMS: "1" });
-  // Viewer controls are removed while the container's host-user lookup shim
-  // remains available to the isolated native-tool admission path.
-  expect(Object.values(env).filter(value => value !== undefined)).toEqual(["1"]);
-  expect(env.LLV_DOCKER_NSENTER_SHIMS).toBe("1");
-  expect(Object.keys(env).sort()).toEqual(["DELEGATUS_DEBUG", "LLV_DOCKER_NSENTER_SHIMS", "LLV_LANG", "LLV_LAUNCHER_CHECKOUT", "LLV_LAUNCHER_REEXEC", "LLV_SKIP_HOOKS", "LLV_STATE_OWNER", "LLV_TOKEN", "NEXT_RUNTIME", "NODE_ENV"]);
+  const caches = path.join("/sandbox/home", ...(process.platform === "darwin" ? ["Library", "Caches"] : [".cache"]));
+  expect(env).toStrictEqual({
+    DELEGATUS_DEBUG: undefined, LLV_LANG: undefined, LLV_LAUNCHER_CHECKOUT: undefined,
+    LLV_LAUNCHER_REEXEC: undefined, LLV_SKIP_HOOKS: undefined, LLV_STATE_OWNER: undefined,
+    LLV_TOKEN: undefined, NEXT_RUNTIME: undefined, NODE_ENV: undefined,
+    LLV_DOCKER_NSENTER_SHIMS: "1",
+    BUN_INSTALL_CACHE_DIR: path.join("/sandbox/home", ".bun", "install", "cache"),
+    UV_CACHE_DIR: path.join("/sandbox/home", ".cache", "uv"),
+    PIP_CACHE_DIR: path.join(caches, "pip"),
+    GOMODCACHE: path.join("/sandbox/home", "go", "pkg", "mod"),
+    GOCACHE: path.join(caches, "go-build"),
+    GOTOOLCHAIN: "auto",
+  });
 });
 
 test("a publisher that died with its Viewer retries at once, and that retry is counted against the same bound", async () => {

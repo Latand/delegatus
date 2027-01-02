@@ -17,7 +17,7 @@ process.env.LLV_STATE_DIR = SANDBOX;
 fs.writeFileSync(path.join(SANDBOX, "project-remotes.json"), JSON.stringify({ schemaVersion: 1, remotes: { "repo-with-github": "github.com/acme/widgets" } }));
 
 const { effectiveReportTelegram, reportHeaderName, reportTelegram, reportTelegramChoice, resetProjectSettingsForTests, setReportTelegram } = await import("./settings");
-const { withReportDestinations } = await import("./reportDestination");
+const { postableReportChats, projectReportOverview, withReportDestinations } = await import("./reportDestination");
 
 import type { TelegramBotChatView, TelegramBotStatusPayload } from "@/lib/telegram/bot/contracts";
 
@@ -83,6 +83,12 @@ test("a report header names the project readably and never by its internal key",
   expect(reportHeaderName(opaque[1]!)).toBe("Orbit");
 });
 
+test("the report overview labels every project and never by its key", () => {
+  const nameless = [`repo-${"8".repeat(32)}`, `repo-${"9".repeat(32)}`];
+  expect(projectReportOverview([PROJECT, ...nameless]).map((line) => [line.project, line.label]))
+    .toEqual([[nameless[0]!, "Unnamed project"], [nameless[1]!, "Unnamed project (2)"], [PROJECT, "widgets"]]);
+});
+
 const chat = (over: Partial<TelegramBotChatView>): TelegramBotChatView => ({
   chatId: "-1000000000101", title: "Team Reports", type: "supergroup", username: null, isForum: false, member: true, alias: "team-reports",
   postAllowed: true, postable: true, seesAllMessages: false, readdToApply: false, lastMessageAt: null, lastPostAt: null, lastPostBy: null, storedMessages: 0, ...over,
@@ -117,4 +123,13 @@ test("a chosen chat that refuses posts keeps its reports line, marked refused", 
   expect(panel.chats[0]!.reports).toBeUndefined();
   const gone = withReportDestinations(status([chat({}), { ...lounge, member: false }]), [PROJECT]);
   expect(gone.chats[1]!.reports).toEqual([{ name: "Atlas", refused: true }]);
+});
+
+test("a private chat open to agents by default is no report destination until the operator sets it up", () => {
+  expect(postableReportChats([
+    { chat: "team-reports", type: "supergroup", alias: "team-reports", postAllowed: true },
+    { chat: "700000303", type: "private", alias: null, postAllowed: true },
+    { chat: "person-b", type: "private", alias: "person-b", postAllowed: true },
+    { chat: "person-c", type: "private", alias: "person-c", postAllowed: false },
+  ])).toEqual(["team-reports", "person-b"]);
 });

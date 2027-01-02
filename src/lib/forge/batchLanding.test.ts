@@ -15,7 +15,7 @@ const reviewed = { head: graph.head, repoDir: graph.directory };
 const BODY = `Landed on main as ${LANDING} through #9. https://github.com/${REPO}/pull/9`;
 
 function github(options: {
-  body?: string; association?: string; batchState?: string; base?: string;
+  body?: string; author?: string; batchState?: string; base?: string;
   landingStatus?: string; mainStatus?: string; mergeBase?: string; failAt?: "comments" | "batch" | "comparison";
   movingBase?: boolean;
 } = {}) {
@@ -25,8 +25,8 @@ function github(options: {
     if (args[1] === `repos/${REPO}/issues/7/comments?per_page=100`) {
       if (options.failAt === "comments") throw new Error("comments unavailable");
       // --paginate --jq yields one JSON line per comment, across all pages.
-      return [JSON.stringify({ body: "Earlier discussion", author_association: "OWNER" }),
-        JSON.stringify({ body: options.body ?? BODY, author_association: options.association ?? "OWNER" })].join("\n");
+      return [JSON.stringify({ body: "Earlier discussion", author: "acme" }),
+        JSON.stringify({ body: options.body ?? BODY, author: options.author ?? "Acme" })].join("\n");
     }
     if (args[0] === "pr" && args[1] === "view" && args[2] === "9") {
       if (options.failAt === "batch") throw new Error("batch unavailable");
@@ -43,7 +43,7 @@ function github(options: {
   } };
 }
 
-test("a collaborator's rebased batch receipt resolves the individual landing SHA", async () => {
+test("the repository owner's rebased batch receipt resolves the individual landing SHA", async () => {
   const gh = github();
   expect(await readBatchLanding(REPO, 7, "main", reviewed, gh.run)).toEqual({ commit: LANDING, mergedAt: "2026-10-11T04:18:00Z" });
   expect(gh.calls.filter((args) => args[1]?.includes("/compare/")).map((args) => args[1])).toEqual([
@@ -74,7 +74,7 @@ test("unavailable Git evidence never settles a receipt", async () => {
 
 for (const [name, options] of [
   ["ordinary closure", { body: "Closing because the change was declined." }],
-  ["untrusted receipt", { association: "NONE" }],
+  ["another account’s receipt", { author: "contributor" }],
   ["quoted receipt", { body: `> ${BODY}` }],
   ["different receipt base", { body: BODY.replace("on main", "on release") }],
   ["unmerged batch", { batchState: "CLOSED" }],

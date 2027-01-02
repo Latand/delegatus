@@ -26,13 +26,14 @@ test("the real client writer's snapshots pass the persisted reader schema", () =
   const first = trace(); expect(dictationTraceSchema.parse(first)).toEqual(first);
   const completed: DictationTrace = { ...first, revision: 2, path: "live-batch", provider: "soniox", stoppedAt: 2000, endedAt: 2500,
     tokenMs: 25, connectMs: 50, sampleRate: 16000, capturedSamples: 3200, sentSamples: 3200, bufferedSamples: 1600, peakBufferedSamples: 3200,
+    identityRecoveries: [{ branch: "endpoint-marker", baseSample: 1600 }],
     finalSegments: 2, commits: 1, replayedFinals: 1, closeCode: 1006, closeReason: "abnormal", tokenOutcome: "ok", connectOutcome: "ok", drainOutcome: "error", batchOutcome: "ok", outcome: "complete" };
   expect(dictationTraceSchema.parse(completed)).toEqual(completed);
 });
 
 test("snapshots written before reconnects existed, and a 48 kHz full buffer, still pass the reader", () => {
   const current = trace();
-  const legacy: Record<string, unknown> = { ...current }; delete legacy.reconnects; delete legacy.retireReasons; delete legacy.providerErrorCode;
+  const legacy: Record<string, unknown> = { ...current }; delete legacy.identityRecoveries; delete legacy.reconnects; delete legacy.retireReasons; delete legacy.providerErrorCode;
   // An old snapshot cannot say why a connection was retired: it reads as unknown.
   expect(dictationTraceSchema.parse(legacy)).toEqual({ ...current, reconnects: 0, retireReasons: ["unknown"], providerErrorCode: null });
   const full = dictationBufferSamples(48_000);
@@ -47,6 +48,9 @@ test("the route persists only strict diagnostics and rejects hostile payloads be
   const root = await isolate();
   expect((await POST(request(trace(), { origin: "https://untrusted.invalid", "sec-fetch-site": "cross-site" }))).status).toBe(403);
   for (const body of [{ ...trace(), text: "private speech" }, { ...trace(), audio: "samples" }, { ...trace(), closeReason: "private speech" }, { ...trace(), retireReasons: ["private speech"] },
+    ...[{ branch: "private speech", baseSample: 0 }, { branch: "token-range", baseSample: -1 }, { branch: "token-range", baseSample: 0, text: "private" }]
+      .map(row => ({ ...trace(), identityRecoveries: [row] })),
+    { ...trace(), identityRecoveries: Array(DICTATION_RETIRE_LIMIT + 1).fill({ branch: "token-range", baseSample: 0 }) },
     { ...trace(), retireReasons: Array(DICTATION_RETIRE_LIMIT + 1).fill("stall") }, { ...trace(), providerErrorCode: -1 }, { ...trace(), tokenMs: -1 }, { ...trace(), id: "private-speech" }]) {
     expect((await POST(request(body))).status).toBe(400);
   }

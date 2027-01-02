@@ -1,6 +1,8 @@
 import { afterEach, beforeEach, expect, setSystemTime, test } from "bun:test";
 import fs from "node:fs";
 import os from "node:os";
+import { seatRedirectKey, seatRedirectNote } from "@/lib/orchestrator/seatChannel";
+import { initializeStateCollections } from "@/lib/state/sqliteStateStore";
 import path from "node:path";
 import { GET } from "@/app/api/runtime/delivery-progress/route";
 import { AgentRegistry, setAgentRegistryForTests } from "@/lib/agent/registry";
@@ -13,7 +15,7 @@ import { runtimeJournalPath } from "./deploymentLedger";
 import { composeBatch } from "./inboxBatch";
 import { operatorMessageDelivery } from "./operatorMessageDelivery";
 import { SEND_LOST_REASON } from "./sendSettlement";
-import { structuredContent } from "./structuredContent";
+import { structuredContent, structuredContentDigest } from "./structuredContent";
 
 const at = "2026-12-10T12:00:00Z";
 const input = structuredContent("Check the queue", []);
@@ -63,6 +65,8 @@ test("an open claim belongs to its own queue and current turn wait, then expires
   const row = reserve("claim");
   registry.beginDeliveryAttempt(row.id, sessionId);
   expect(await read("claim")).toEqual([{ operationId: "claim", state: "accepted" }]);
+  progress.note("claim", row.conversationId, { kind: "send", originalKey: row.clientMessageId, waitReason: "recovering-host" });
+  expect(await read("claim")).toMatchObject([{ state: "accepted", wait: "recovering-host" }]);
   progress.note("claim", row.conversationId, { kind: "send", originalKey: row.clientMessageId, waitReason: "awaiting-turn" });
   expect(await read("claim")).toMatchObject([{ state: "accepted", wait: "awaiting-turn" }]);
   progress.deadline("claim", new Date(Date.parse(at) + 60_000).toISOString(), "settlement-window");
@@ -182,6 +186,46 @@ test("both lookups survive reservation compaction and reopening, deny mismatches
   })).toMatchObject([{ state: "unknown" }]);
 });
 
+test("the text read answers an agent's whole message, and nothing for an operation it does not know", async () => {
+  const { id: conversationId } = registry.ensureConversation("claude", history, null);
+  const words = "A long report. ".repeat(40);
+  const held = registry.holdDelivery(conversationId, words, "key-agent", "text", [], structuredContentDigest({ text: words, images: [] }), {
+    operationId: "from-agent", origin: { kind: "agent" }, policy: "queue",
+  });
+  registry.recordDeliveryOutcome(held.id, "failed", "fixture receipt unreadable", "unverified");
+  const texts = async (params: string) => (await (await get(params)).json()).texts;
+  expect(await texts("operationId=from-agent&operationId=unrecorded&text=1")).toEqual([{ operationId: "from-agent", text: words }]);
+  expect(await texts("operationId=from-agent")).toBeUndefined();
+});
+
+test("two claims replaying one pre-dispatch refusal still prove loss after restart", async () => {
+  const journal = new RuntimeJournal(runtimeJournalPath(), { structuredHosts: true });
+  const conversationId = registry.ensureConversation("codex", history, null).id;
+  const operationId = "registration-refusal";
+  const command = { operationId, origin, policy: "interrupt-active" as const, kind: "send" as const };
+  const submit = () => registry.holdDelivery(conversationId, input.content.text, "same-send", "text", [], input.contentDigest, command);
+  const admit = () => journal.executeOperation({ ...command, conversationId, text: input.content.text, idempotencyKey: "same-send" });
+  try {
+    journal.append({ scope: { type: "session", id: conversationId }, kind: "session-status", payload: {
+      sessionKey: { engine: "codex", sessionId }, hostKind: "codex-app-server", host: "conflict", turn: "idle",
+    } });
+    const row = submit();
+    expect(registry.beginDeliveryAttempt(row.id, sessionId)?.attempts).toBe(1);
+    expect(admit().receipt).toMatchObject({ status: "rejected", reason: "no-claim" });
+    registry.recordDeliveryOutcome(row.id, "failed", SEND_LOST_REASON, "lost");
+    setSystemTime(Date.parse(at) + 15_000);
+    expect(registry.beginDeliveryAttempt(submit().id, sessionId)?.attempts).toBe(2);
+    expect(admit().replayed).toBe(true);
+    registry.recordDeliveryOutcome(row.id, "failed", "no-claim", "lost", null, { status: "rejected", reason: "no-claim" });
+  } finally { journal.close(); }
+  registry.close();
+  open();
+  expect(await read(operationId)).toMatchObject([{ state: "lost", proof: "rejected" }]);
+  expect(await operatorMessageDelivery(registry, [{ operationId }], {
+    arrivals: async () => new Map([[operationId, "codex-rollout" as const]]),
+  })).toMatchObject([{ state: "unknown" }]);
+});
+
 test("only an actual admission refusal or a closed pristine journal effect proves loss", async () => {
   const journal = new RuntimeJournal(runtimeJournalPath(), { structuredHosts: true, now: () => Date.parse(at) });
   const admit = (id: string) => {
@@ -197,6 +241,18 @@ test("only an actual admission refusal or a closed pristine journal effect prove
       sessionKey: { engine: "codex", sessionId }, hostKind: "codex-app-server", host: "hosted", turn: "idle",
       activeTurnId: null, provenance: "structured",
     } });
+    for (const id of ["waiting", "claimed"]) {
+      admit(id);
+      if (id === "waiting") {
+        journal.transitionOperation(id, "queued", { reason: "input-window-full" }, { fromStatuses: ["queued"] });
+      } else {
+        journal.transitionOperation(id, "delivering");
+      }
+      journal.transitionOperation(id, "failed", { reason: SEND_LOST_REASON });
+    }
+    expect(await read("waiting", "claimed")).toMatchObject([
+      { state: "lost", proof: "journal-fence" }, { state: "unknown" },
+    ]);
     for (const id of ["first", "second", "raced", "late"]) {
       admit(id);
       if (id === "raced" || id === "late") {
@@ -413,3 +469,187 @@ test("a Codex rollout that keeps growing during the read still proves arrival; a
     fs.renameSync(history + ".next", history);
   }, scan)).toEqual([]);
 });
+
+test("a delivered Claude send settled by its inferred echo is confirmed by that exact transcript record and nothing weaker", async () => {
+  /* Incident 2026-12-19: every ordinary Claude broker delivery is recorded
+     `inferred`, so a message delivery-progress called delivered still read
+     «Delivery unconfirmed» on its bubble. */
+  const ledger = new FileClaudeDeliveryLedger();
+  const later = new Date(Date.parse(at) + 1_000).toISOString();
+  const earlier = new Date(Date.parse(at) - 1_000).toISOString();
+  const user = (id: string, text: string, timestamp = later) => JSON.stringify({
+    type: "user", sessionId, uuid: id, timestamp, message: { role: "user", content: text },
+  });
+  const deliver = (operationId: string, echo: string) => {
+    const row = reserve(operationId);
+    registry.recordDeliveryOutcome(row.id, "delivered", null);
+    ledger.recordQueued(sessionId, { id: operationId, origin, ...input }, "turn-started");
+    expect(ledger.confirmDelivered(sessionId, operationId, echo, "inferred")).toBe("accepted");
+    return row;
+  };
+  const exact = deliver("exact", uuid(10));
+  const wrongText = deliver("wrong-text", uuid(11));
+  const beforeQueue = deliver("before-queue", uuid(12));
+  const duplicated = deliver("duplicated", uuid(13));
+  const ids = ["exact", "wrong-text", "before-queue", "duplicated"];
+  // No history yet: an allocation alone proves nothing.
+  expect((await read(...ids)).map(r => r.state)).toEqual(ids.map(() => "unknown"));
+  fs.writeFileSync(history, [
+    user(uuid(10), input.content.text),
+    user(uuid(11), "Some other words"),
+    user(uuid(12), input.content.text, earlier),
+    user(uuid(13), input.content.text),
+    user(uuid(13), input.content.text),
+  ].join("\n") + "\n");
+  const before = fs.readFileSync(registry.filename, "utf8");
+  expect(await read(...ids)).toEqual([
+    { operationId: "exact", state: "confirmed", proof: "claude-transcript" },
+    { operationId: "wrong-text", state: "unknown" },
+    { operationId: "before-queue", state: "unknown" },
+    { operationId: "duplicated", state: "unknown" },
+  ]);
+  // The bubble asks by conversation and submission key, without an operation id.
+  const params = new URLSearchParams({ conversationId: exact.conversationId });
+  params.append("submissionId", exact.clientMessageId!);
+  params.append("submissionId", wrongText.clientMessageId!);
+  const response = await get(params.toString());
+  expect((await response.json()).operatorMessages).toEqual([
+    { conversationId: exact.conversationId, submissionId: exact.clientMessageId, state: "confirmed", proof: "claude-transcript" },
+    { conversationId: wrongText.conversationId, submissionId: wrongText.clientMessageId, state: "unknown" },
+  ]);
+  void beforeQueue; void duplicated;
+  expect(fs.readFileSync(registry.filename, "utf8")).toBe(before);
+});
+
+test("a compacted operation requires matching delivered progress and recipient authority", async () => {
+  const { conversationId } = reserve("other", "codex");
+  const ref = { conversationId, submissionId: "typed", operationId: "old-send" };
+  const { resolveSendReceipt } = await import("./sendSettlement");
+  const receipt = () => resolveSendReceipt(ref.operationId, { registry, client: null });
+  const window = () => operatorMessageDelivery(registry, [ref]);
+  expect(await receipt()).toBeNull();
+  for (const state of [null, "uncertain", "failed", "delivered"] as const) {
+    progress.close();
+    progress = new DeliveryProgressStore(null);
+    setDeliveryProgressStoreForTests(progress);
+    progress.note(ref.operationId, conversationId, { waitReason: "queued", originalKey: ref.submissionId, admittedAt: at });
+    if (state) progress.settle(ref.operationId, state, null);
+    if (state !== "delivered") {
+      expect(await receipt()).toBeNull();
+      expect(await window()).toMatchObject([{ state: "unknown" }]);
+    }
+  }
+  expect(await receipt()).toMatchObject({ state: "delivered", conversationId, clientMessageId: "typed", resend: "not-needed" });
+  expect(await window()).toMatchObject([{ state: "confirmed" }]);
+  expect(await operatorMessageDelivery(registry, [ref], { authorize: async () => false })).toMatchObject([{ state: "unknown" }]);
+  for (const mismatch of [{ operationId: "other" }, { submissionId: "other" }, { conversationId: "conversation_other" }]) {
+    expect(await operatorMessageDelivery(registry, [{ ...ref, ...mismatch }])).toMatchObject([{ state: "unknown" }]);
+  }
+});
+
+test("a compacted Codex add needs the original dispatch proof even with legacy delivered progress", async () => {
+  const { parseRuntimeCommand } = await import("./commands");
+  const { resolveSendReceipt } = await import("./sendSettlement");
+  const journal = new RuntimeJournal(runtimeJournalPath(), { structuredHosts: true, now: () => Date.parse(at) });
+  const conversationId = registry.ensureConversation("codex", history, null).id;
+  const binding = { threadId: sessionId, accountId: null };
+  const frozen = [{ type: "text" as const, text: input.content.text }];
+  try {
+    journal.append({ scope: { type: "session", id: conversationId }, kind: "session-status", payload: {
+      conversationId, sessionKey: { engine: "codex", sessionId }, hostKind: "codex-app-server", host: "hosted", turn: "idle",
+      writerClaim: "writer:1", capabilities: { nativeQueue: true, steer: true, structuredAttention: true },
+    } });
+    for (const id of ["removed", "consumed", "edited"]) {
+      const key = "key-" + id;
+      const command = { conversationId, binding, origin, operationId: id, idempotencyKey: key, action: "add", text: input.content.text };
+      journal.executeOperation(parseRuntimeCommand("native-queue", command));
+      journal.nativeQueueTransition(id, { phase: "prepared", input: frozen });
+      journal.nativeQueueTransition(id, { phase: "acknowledged", nativeSubmissionId: "native-" + id });
+      progress.note(id, conversationId, { kind: "send", originalKey: key, waitReason: "awaiting-turn", admittedAt: at });
+      progress.settle(id, "delivered", null);
+      const outcomes = async () => [
+        (await resolveSendReceipt(id, { registry, client: null }))?.state ?? "unknown",
+        (await operatorMessageDelivery(registry, [{ operationId: id, conversationId, submissionId: key }]))[0]?.state,
+      ];
+      const queued = await outcomes();
+      const edit = id === "edited";
+      const changed = [{ type: "text" as const, text: "New input" }];
+      if (id !== "consumed") {
+        const mutation = "change-" + id;
+        journal.executeOperation(parseRuntimeCommand("native-queue", { conversationId, binding, operationId: mutation,
+          idempotencyKey: mutation, entryId: id, expectedRevision: 1, action: edit ? "update" : "delete",
+          ...(edit ? { text: "New input" } : {}) }));
+        if (edit) journal.nativeQueueTransition(mutation, { phase: "prepared", input: changed });
+        journal.nativeQueueTransition(mutation, { phase: "acknowledged", ...(edit ? { nativeSubmissionId: "native-" + id } : { deleted: true }) });
+      }
+      if (id === "removed") journal.nativeQueueTransition(id, { phase: "removed" });
+      else journal.nativeQueueTransition(id, { phase: "proven", proof: { threadId: sessionId, clientUserMessageId: id,
+        revision: edit ? 2 : 1, turnId: "turn", itemId: "item", input: edit ? changed : frozen } });
+      journal.compact(0, 0);
+      expect({ queued, final: await outcomes() }).toEqual({ queued: ["unknown", "unknown"],
+        final: id === "consumed" ? ["delivered", "confirmed"] : ["unknown", "unknown"] });
+    }
+  } finally { journal.close(); }
+});
+
+for (const variant of ["caption", "image only", "reordered", "missing", "changed caption", "changed origin", "changed note", "wrong key", "source digest"] as const) {
+  test(`only an exact image redirect with destination proof confirms the old message: ${variant}`, async () => {
+    const source = registry.ensureConversation("claude", history, null).id;
+    const destination = registry.ensureConversation("claude", path.join(root, uuid(2) + ".jsonl"), null).id;
+    const images = ["a", "b"].map(hex => ({ sha256: hex.repeat(64), bytes: 42, mime: "image/png" as const }));
+    const text = variant === "image only" ? "" : "Inspect these screenshots";
+    const original = registry.holdDelivery(source, text, "submitted", "runtime-images", images,
+      structuredContentDigest({ text, images: variant === "source digest" ? [] : images }), { operationId: "source", origin, policy: "queue" });
+    registry.withdrawHeldDelivery(original.id, "source", "seat replaced", true);
+    const targetOrigin = variant === "changed origin" ? { ...origin, channel: "voice-delegatus" as const } : origin;
+    const note = seatRedirectNote(variant === "changed note" ? "2026-12-10T11:58:00Z" : at, at);
+    const forwarded = structuredContent(note + "\n" + text + (variant === "changed caption" ? "!" : ""),
+      variant === "reordered" ? images.toReversed() : variant === "missing" ? images.slice(1) : images);
+    const target = registry.holdDelivery(destination, forwarded.content.text, seatRedirectKey("source"), "runtime-images",
+      forwarded.content.images, forwarded.contentDigest, { operationId: "target", origin: targetOrigin, policy: "queue" });
+    registry.recordDeliveryOutcome(target.id, "delivered", null);
+    initializeStateCollections(path.join(root, "state.sqlite"), [{ collection: "seat-channel", schemaVersion: 1,
+      migrationId: "seat-channel-v1", key: () => "source", controllerActive: () => false, loadRecords: () => [{
+        class: "channel", outcome: "redirected", fromOperationId: "source", fromConversationId: source,
+        toConversationId: destination, toOperationId: "target", clientMessageId: variant === "wrong key" ? "other" : "submitted", project: "fixture",
+        revokedSeatEpoch: 1, at, revokedAt: at,
+      }] }]);
+    const { resolveSendReceipt } = await import("./sendSettlement");
+    const settlement = () => resolveSendReceipt("source", { registry, client: null, progress });
+    expect(await read("source")).toMatchObject([{ state: "unknown" }]);
+    expect(await settlement()).toBeNull();
+    const ledger = new FileClaudeDeliveryLedger();
+    ledger.recordQueued(uuid(2), { id: "target", origin: targetOrigin, ...forwarded }, "turn-started");
+    ledger.confirmDelivered(uuid(2), "target", uuid(3), "operation-bound");
+    expect(await read("target")).toMatchObject([{ state: "confirmed" }]);
+    expect(await operatorMessageDelivery(registry, [{ operationId: "source" }], { authorize: async id => id !== destination }))
+      .toMatchObject([{ state: "unknown" }]);
+    const expected = variant === "caption" || variant === "image only"
+      ? { state: "confirmed", redirected: true } : { state: "unknown" };
+    expect(await read("source")).toMatchObject([expected]);
+    const operation = expected.state === "confirmed" ? expect.objectContaining({
+      operationId: "source", state: "delivered", redirectedTo: { conversationId: destination, operationId: "target" },
+    }) : null;
+    expect(await settlement()).toEqual(operation);
+    const { handleRuntimeOperationQuery } = await import("./http");
+    const response = await handleRuntimeOperationQuery("source", {
+      rolledBack: () => false, client: () => null, settle: settlement,
+    });
+    const body = await response.json();
+    if (operation) expect(body.receipt).toMatchObject({ status: "delivered", idempotencyKey: "submitted",
+      redirectedTo: { conversationId: destination, operationId: "target" } });
+    else expect(body.receipt).toBeUndefined();
+    // The successor's refs can also establish both digests. With neither
+    // reservation left, even a genuine successor receipt is insufficient.
+    for (const id of [original.id, target.id]) {
+      registry.close();
+      const data = JSON.parse(fs.readFileSync(registry.filename, "utf8"));
+      delete data.heldDeliveries[id];
+      fs.writeFileSync(registry.filename, JSON.stringify(data));
+      open();
+      expect(await operatorMessageDelivery(registry, [{ conversationId: source, submissionId: "submitted" }]))
+        .toMatchObject([id === original.id ? expected : { state: "unknown" }]);
+      expect(await settlement()).toEqual(id === original.id ? operation : null);
+    }
+  });
+}

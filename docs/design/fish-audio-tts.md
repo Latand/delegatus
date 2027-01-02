@@ -4,6 +4,12 @@ Source: operator request, 2026-10-14 ~07:40 UTC, spoken in Russian and relayed i
 
 # Fish Audio as a read-aloud provider
 
+**Status (2026-12-11): removed from the provider choice.** The free period ended
+and Fish Audio was taken off the read-aloud provider list until it is paid for.
+The integration this record describes was deleted with it; restoring it means
+reverting that change. A saved `fishaudio` choice reads as no choice, and the
+key slot in Settings → Keys stays.
+
 Design and observations dated 2026-10-14. Source inspected at `f70bf716b`. During this stage main advanced to `5376895d0` (#2839, relay), which touches none of the files cited here, so every line anchor holds. This stage changes no product code.
 
 Build it: the operator asked for it. Add `fishaudio` as a fourth `TtsBackend`. Synthesize through Fish Audio's native `POST /v1/tts` with `format: "pcm"` at 24 kHz and play it through the existing Soniox fast path (`PcmSession`). Offer two models: `s2.1-pro-free` (the default, free through 2026-11-30) and `s2.1-pro` (paid, $15 per million UTF-8 bytes). Once 30 November 2026 has passed, the route refuses the free model on its own, because Fish Audio documents that an unrecognized model id is served and billed as `s2.1-pro`. No ADR: an adapter and a menu row are easy to reverse.

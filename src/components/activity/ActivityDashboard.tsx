@@ -6,7 +6,7 @@ import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore
 import type { HostReport } from "@/lib/activity/hostSources";
 import { EXCLUSION_REASONS, REQUEST_KINDS, SURFACES, type Coverage, type DayActivity } from "@/lib/activity/method";
 import type { ActivityHostRow, ActivityProjectRow, ActivityResponse } from "@/lib/activity/report";
-import { isOpaqueProjectKey, projectDisplayName } from "@/lib/displayNames";
+import { projectLabel } from "@/lib/displayNames";
 import { useLocale, type Locale, type MessageKey, type TFunction } from "@/lib/i18n";
 
 import { TokensCountingDrawer } from "./ActivityCountingDrawer";
@@ -114,8 +114,7 @@ function dateTime(ms: number, locale: Locale, tz: string): string {
 
 function projectName(project: string | null, name: string | null, t: TFunction): string {
   if (project === null) return t("activity.unattributed");
-  if (name) return name;
-  return isOpaqueProjectKey(project) ? t("activity.unnamedProject") : projectDisplayName(project);
+  return projectLabel(t, project, name);
 }
 
 function roleName(role: string, t: TFunction): string {

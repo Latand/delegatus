@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { redactBounded } from "@/lib/monitor/redact";
-import type { SeatTickSignalInput } from "@/lib/monitor/types";
+import type { SeatTickCard, SeatTickSignalInput } from "@/lib/monitor/types";
 import { canonicalOrchestratorProject } from "@/lib/orchestrator/seats";
 import { formatDiskBytes } from "@/lib/state/diskPressure";
 import { writeJsonDurably } from "@/lib/state/durableJson";
@@ -71,9 +71,36 @@ function readPending(): DiskCleanerPass[] {
   return stored.pending;
 }
 
+// A retained retry may have a new journal, free-space readings and retry
+// time. Only the held set and pressure context distinguish its outcome.
+function cleanerWake(pass: DiskCleanerPass): "idle" | "routine" | "individual" | { retained: string } {
+  const result = pass.finished;
+  if (!result || result.errors || result.uncertain || result.ownersUnreadable || result.journalReadFailed) return "individual";
+  const removed = result.removedCount || Object.values(result.removed).some(bytes => bytes > 0);
+  const levels = Object.entries(result.pressureLevels ?? pass.pressureLevels ?? {});
+  // Older reports without readings cannot prove that the disk was healthy.
+  const healthy = levels.length && levels.every(([, level]) => level === "ok");
+  if (removed) return healthy && Object.values(pass.pressureLevels ?? {}).every(level => level === "ok") ? "routine" : "individual";
+  if (healthy) return "idle";
+  if (!result.retained?.fingerprint) return "individual";
+  return { retained: JSON.stringify([pass.mode, pass.episode, levels.sort(), result.retained.fingerprint]) };
+}
+
 function publishReport(pass: DiskCleanerPass, pending: DiskCleanerPass[], reports: DiskCleanerPass[]) {
   const index = pending.findIndex(row => row.id === pass.id);
-  if (index < 0) pending.push(pass); else pending[index] = pass;
+  const wake = cleanerWake(pass);
+  // Keep the first pass pending until its own receipt arrives. Its archive
+  // entry survives delivery and the seat's bounded receipt history.
+  let repeat = false;
+  if (typeof wake === "object") {
+    const previous = reports.findLast(row => row.project === pass.project && row.id !== pass.id);
+    const priorWake = previous && cleanerWake(previous);
+    repeat = typeof priorWake === "object" && wake.retained === priorWake.retained;
+  }
+  if (wake === "idle" || repeat) {
+    if (index >= 0) pending.splice(index, 1);
+  } else if (index < 0) pending.push(pass);
+  else pending[index] = pass;
   writeJsonDurably(pendingFile(), { pending, archive: pass } satisfies PendingReportWrite);
   writeArchive(pass, reports);
   writeJsonDurably(pendingFile(), pending);
@@ -114,19 +141,24 @@ export async function diskCleanerSignals(project: string, shown: readonly string
     // Existing archives still go through the pending queue's recovery path.
     if (!fs.existsSync(pendingPath) && !fs.existsSync(diskCleanerReportsFile())) return [];
     return await withFileTransactionAsync(pendingPath, "disk cleaner pending reports", () => {
-      const pending = readPending().filter(pass => canonicalOrchestratorProject(pass.project) === project);
-      const acknowledged = pending.filter(pass => {
-        const signal = { id: `disk-cleaner:${pass.id}`, actionable: true, label: diskCleanerReport(pass) };
-        return seat !== null && shown.includes(seatTickSignalVersion(signal, seat));
+      const pending = readPending();
+      const signals: SeatTickSignalInput[] = [];
+      const seen = new Set(shown);
+      // Also drain idle passes and duplicate retries queued before upgrade.
+      let lastRetained: string | undefined;
+      const remaining = pending.filter(pass => {
+        if (canonicalOrchestratorProject(pass.project) !== project) return true;
+        const wake = cleanerWake(pass);
+        if (typeof wake === "object" && lastRetained === wake.retained) return false;
+        lastRetained = typeof wake === "object" ? wake.retained : undefined;
+        if (wake === "idle") return false;
+        const signal = { id: `disk-cleaner:${pass.id}`, actionable: wake !== "routine", label: diskCleanerReport(pass) };
+        if (seat && seen.has(seatTickSignalVersion(signal, seat))) return false;
+        signals.push(signal);
+        return true;
       });
-      if (acknowledged.length) {
-        const ids = new Set(acknowledged.map(pass => pass.id));
-        const remaining = readPending().filter(pass => !ids.has(pass.id));
-        writeJsonDurably(pendingFile(), remaining);
-      }
-      return pending.filter(pass => !acknowledged.includes(pass)).map(pass => ({
-        id: `disk-cleaner:${pass.id}`, actionable: true, label: diskCleanerReport(pass),
-      }));
+      if (remaining.length !== pending.length) writeJsonDurably(pendingFile(), remaining);
+      return signals;
     }, { waitMs: STATE_LOCK_WAIT_MS });
   } catch { return []; }
 }
@@ -185,6 +217,17 @@ export async function retryDiskCleanerReport(now: number, active: () => boolean)
     }
     writeJsonDurably(journalRetriesFile(), retries);
   }, { waitMs: STATE_LOCK_WAIT_MS });
+}
+
+export function diskCleanerCard(pass: DiskCleanerPass, activeEpisode: string | null | undefined): SeatTickCard {
+  const result = pass.finished;
+  const clean = result && !result.incomplete && !result.errors && !result.uncertain && !result.ownersUnreadable && !result.journalReadFailed;
+  // An incomplete pass owns its diagnostic even if another pass clears
+  // the warning. Only a clean result can share the episode's standing card.
+  const episode = clean ? pass.episode : null;
+  return { ref: "seat-disk-pressure", kind: "disk-pressure", instance: episode ?? (pass.episode ? pass.episode + ":" + pass.id : pass.id),
+    cleanupReport: clean ? "success" : "incomplete", detail: diskCleanerReport(pass),
+    state: episode && episode === activeEpisode ? "open" : "resolved" };
 }
 
 export function diskCleanerReport(pass: DiskCleanerPass): string {

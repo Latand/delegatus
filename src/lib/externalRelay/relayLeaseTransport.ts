@@ -8,6 +8,7 @@ import type { ExternalRelayCompletion, ExternalRelayProgress } from "./protocol"
 import type { PairedRelay } from "./store";
 import { ExternalRelayError, relayCall } from "./client";
 import { completeRelayRequest } from "./relayCompletion";
+import type { AnswerCapabilities } from "./answerV2";
 import { ownerRelayAuthorized, ownerRelayFailureReplyAuthorized, ownerLegatusCompletionAuthorized, ownerRelayStatusReplyAuthorized } from "./ownerAuthority";
 import { endRequesterLease, requesterLeaseWriter, type RequesterLease } from "./requesterLease";
 
@@ -99,17 +100,23 @@ export class RelayLeaseTransport {
   progress(progress: ExternalRelayProgress | null) { this.send({ type: "progress", progress }); }
 
   complete(body: ExternalRelayCompletion, until: number, plainMax: number, ownerAuthorization: boolean | "status" | "failure" = false,
-    receiptOperationId?: string): Promise<TransportResult> {
+    formatContext?: AnswerCapabilities, receiptOperationId?: string): Promise<TransportResult> {
     if (this.completePromise) return this.completePromise;
     this.completePromise = new Promise((resolve, reject) => { this.completeResolve = resolve; this.completeReject = reject; });
-    this.send({ type: "complete", body, until, plainMax, ownerAuthorization, receiptOperationId });
+    this.send({ type: "complete", body, until, plainMax, ownerAuthorization, formatContext, receiptOperationId });
     return this.completePromise;
   }
 
-  async close() {
+  async close(drainHeartbeat = false) {
+    if (drainHeartbeat && !this.completePromise && !this.failed) {
+      try { this.send({ type: "stop" }); } catch { /* the helper is already exiting */ }
+      await this.drained;
+    }
     if (this.completePromise && !this.failed) await this.drained;
     if (this.child.exitCode === null && this.child.signalCode === null) {
-      try { this.send({ type: "stop" }); } catch { /* the helper is already exiting */ }
+      if (!drainHeartbeat) {
+        try { this.send({ type: "stop" }); } catch { /* the helper is already exiting */ }
+      }
       this.child.stdin?.end();
     }
     await this.closed;
@@ -131,7 +138,7 @@ export class InlineRelayLeaseTransport {
   private busy = false;
   private regularPending = false;
   private progressPending = false;
-  private pendingLeaseLoss?: { status: number; code: string };
+  private leaseLoss?: { status: number; code: string };
   private readonly requesterLease?: ReturnType<typeof requesterLeaseWriter>;
   readonly ready: Promise<void>;
 
@@ -179,19 +186,17 @@ export class InlineRelayLeaseTransport {
         const status = error instanceof ExternalRelayError ? error.status : 0;
         const code = error instanceof ExternalRelayError ? error.code : "transport_error";
         const leaseLost = status === 404 || status === 409 && code === "lease_lost";
-        if (leaseLost) this.requesterLease?.end();
+        if (leaseLost) {
+          this.requesterLease?.end();
+          this.leaseLoss = { status, code };
+        }
         const phase = this.accepted && leaseLost ? "post_completion" : this.completing && leaseLost ? "completion_pending" : "failed";
         frame(phase, status, code);
-        if (phase === "completion_pending") this.pendingLeaseLoss = {status,code};
         if (phase === "failed" && leaseLost) this.stopped = true;
       }
     })();
     await this.beatPromise;
     this.busy = false;
-    if (this.pendingLeaseLoss && !this.completing) {
-      const lost = this.pendingLeaseLoss; this.pendingLeaseLoss = undefined;
-      frame(this.accepted ? "post_completion" : "failed", lost.status, lost.code);
-    }
     if (this.progressPending && !this.stopped && !this.closed) {
       this.progressPending = false;
       void this.beat(false);
@@ -214,7 +219,7 @@ export class InlineRelayLeaseTransport {
   }
 
   async complete(body: ExternalRelayCompletion, until: number, plainMax: number, ownerAuthorization: boolean | "status" | "failure" = false,
-    receiptOperationId?: string): Promise<TransportResult> {
+    formatContext?: AnswerCapabilities, receiptOperationId?: string): Promise<TransportResult> {
     this.completing = true;
     const ownerGuard = ownerAuthorization ? () => ownerAuthorization === "status"
       ? ownerRelayStatusReplyAuthorized(this.relay.id, this.targetId, this.requestId, body, plainMax)
@@ -224,24 +229,26 @@ export class InlineRelayLeaseTransport {
     const authorize = ownerGuard || fixedGuard ? () => (!ownerGuard || ownerGuard()) && (!fixedGuard || fixedGuard()) : undefined;
     const result = await completeRelayRequest(this.relay, this.requestId, body, () => until,
       authorize,
-      async () => { this.onRefreshFeatures?.(); }, plainMax, this.onRefusal, undefined, this.onDowngrade);
-    this.completing = false;
+      async () => { this.onRefreshFeatures?.(); }, plainMax, this.onRefusal, undefined, this.onDowngrade, formatContext, () => !this.leaseLoss);
+    this.stopped = true;
+    clearTimeout(this.timer);
     this.accepted = result.delivery === "accepted";
-    if (this.pendingLeaseLoss) {
-      const lost = this.pendingLeaseLoss; this.pendingLeaseLoss = undefined;
-      this.onHeartbeat({ type:"heartbeat", seq:this.seq, phase:this.accepted ? "post_completion" : "failed", ...lost });
+    if (!this.accepted) await this.beatPromise;
+    this.completing = false;
+    if (this.leaseLoss) {
+      this.onHeartbeat({ type:"heartbeat", seq:this.seq, phase:this.accepted ? "post_completion" : "failed", ...this.leaseLoss });
     }
-    if (this.accepted) { this.stopped = true; clearTimeout(this.timer); this.requesterLease?.end(); }
+    this.requesterLease?.end();
     return result;
   }
 
-  async close() {
+  async close(drainHeartbeat = true) {
     if (this.closed) return;
     this.closed = true;
     this.stopped = true;
     this.requesterLease?.end();
     clearTimeout(this.timer);
     clearTimeout(this.progressTimer);
-    await this.beatPromise;
+    if (drainHeartbeat) await this.beatPromise;
   }
 }

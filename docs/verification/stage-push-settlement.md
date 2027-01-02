@@ -91,10 +91,11 @@ creator, its project's seat or the operator reviews the head and calls
 `src/lib/pipelines/engine.ts` (`custodyAcceptance`) then accepts it in place.
 That includes a HEAD that is still the passed commit, as when a refused
 foreign push parked an otherwise unchanged lane. It requires a custody park,
-the exact HEAD, a clean worktree and the previous passed commit as an
-ancestor. It records a `recovery` entry in the delivery journal, completes the
-pass, publishes it and advances, with no successor lane. Without
-`acceptedSha`, `publish` still retries the proof.
+the exact HEAD, a clean worktree, a producer turn that has ended and every
+commit already published on the delivery branch. The HEAD may replace a passed
+commit that was never published. It records a `recovery` entry in the delivery
+journal, completes the pass, publishes it and advances, with no successor lane.
+Without `acceptedSha`, `publish` still retries the proof.
 
 The builder work rules (`src/lib/roles/defaults.ts`), which builders and fix
 rounds both carry, send suites, typecheck and builds through the
@@ -190,7 +191,7 @@ A remote that already holds it requires no push. No persisted schema changes.
 | --- | --- |
 | Working rules | Full and short defaults, builder plain/fix variants, registry resolution, stored effective roles, assembled stage prompts and role previews. |
 | Stage prompt | Ordinary builders, generated refresh/fix stages, role-less writable stages, local-only and comparison delivery; read-only stages retain their commit prohibition. |
-| Integration proof | Explicit `publish acceptedSha` retains its existing tracking-ref read; automatic settlement supplies a freshly fetched, verified base SHA. Both use the same isolated clean-tree comparison. |
+| Integration proof | Explicit `publish acceptedSha` on a parked passed stage retains its existing tracking-ref read; automatic settlement supplies a freshly fetched, verified base SHA. A running merge stage's own `publish acceptedSha` for its main merge also reads main from the delivery remote and fetches it by SHA, since the caller could move its tracking ref. All three use the same isolated clean-tree comparison. |
 | Settlement | `commitAndAdoptStageBranch` invokes receipt verification; the writable passed-stage path accepts its result, updates provenance and queues normal publication. Producer repair keeps its stricter local receipt requirement. |
 
 `src/lib/pipelines/prompts.test.ts` and `src/lib/pipelines/roles.test.ts` pin
@@ -548,3 +549,54 @@ foreign parents. On the starting revision the pushed case incorrectly passes:
 the delivery branch can attest its own foreign suffix. The corrected proof
 refuses it and preserves both tips. All test repositories and state are private;
 no live installation is exercised. This change claims no performance gain.
+
+## Side parents of an own merge (2026-12-23)
+
+A stage may merge another published branch. Settlement accepts such a parent
+only when the merge itself has a creation receipt and a branch other than main
+and the delivery branch contains the parent. The branch tips are read from the
+delivery fetch URL during settlement and fetched by exact hash, at most 32 for
+one parent. A branch that advanced after the merge therefore still vouches for
+it. A failed read or fetch defers settlement.
+
+A branch vouches for the parent only along a path free of the lane's own
+commits. The lane may push its merge of a foreign commit to a second branch,
+and that tip reaches the commit too; without an independent path it proves
+nothing. Creation receipts of every launch in the pipeline name the lane's
+commits. The launch hook also appends each pushed `<sha> <ref>` to `pushed`, so
+a tip the lane put on a branch itself, such as a foreign commit pushed from a
+detached head, is skipped there. Other branches are still read. A merged branch
+that the lane then moved to its own merge no longer proves its earlier tip.
+
+The launch hook records, in `merged/<parent>`, which `refs/remotes/origin/*`
+names pointed at the parent when it was merged. Settlement compares the
+recorded names with the remote:
+
+- a recorded main that exists on the remote must contain the parent, so a lane
+  that points `origin/main` at a foreign commit and merges it is refused even
+  when some other remote branch publishes that commit;
+- one other recorded branch that vouches for the parent is enough. A sibling
+  that was deleted or rebased beside it says nothing;
+- a forged name of another branch adds nothing: the commit settles only when a
+  remote branch really holds it.
+
+Without that acceptance each commit needs a creation receipt or ancestry in
+remote main. A parent merged without any origin name is judged by the remote
+tips alone. A branch replaced or deleted after the merge no longer proves it.
+
+The lane can edit its Git configuration, so every remote read first resolves
+the URL Git will use, with remote aliases and `insteadOf` rewrites applied, and
+settlement refuses when it names another repository than the persisted one. A
+rewrite that keeps the repository, such as https to ssh, still settles. An
+`uploadpack` or `vcs` program configured for the delivery URL is refused too.
+
+Transport settings leave the URL correct while they choose who answers. Each
+launch records digests of `core.sshCommand`, `core.gitProxy`, `http.*` except
+transfer tuning, and `remote.*.proxy` from the common and worktree
+configuration. A setting that any recorded launch of the pipeline did not have
+refuses settlement and names the key. Settings present before the first launch
+keep working. A launch older than this record cannot excuse a setting; a retry
+records it. A launch that could not read its configuration continues with an
+unknown record, and settlement refuses any setting in that pipeline. Global configuration, commands' own `-c` values and hand-written
+objects under a real tip's hash remain outside this check. An interrupted
+configuration read defers settlement.

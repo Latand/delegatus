@@ -243,9 +243,10 @@ function reading(host: HTMLElement) {
        list (a «start of conversation» line, a header). */
     position: wrapper ? [...host.querySelectorAll("[data-feed-kind]")].indexOf(wrapper) : -1,
     /* The reader's own state on the node: an opened long message. */
-    expanded: Boolean(row?.querySelector("details[open]")),
+    expanded: Boolean(row?.querySelector('.tl-text-button[aria-expanded="true"]')),
     progress: host.querySelectorAll("[data-outbox-progress], [data-outbox-entry] [data-outbox-check]").length,
-    copy: [...host.querySelectorAll("button")]
+    /* The one Copy of the block, beside its words in every delivery state. */
+    copy: [...host.querySelectorAll("[data-user-bubble] button")]
       .filter((button) => button.getAttribute("aria-label") === translate("en", "feed.copyMd")).length,
   };
 }
@@ -265,8 +266,7 @@ test("the transcript's own record is adopted into the row the operator already h
   expect(first.progress).toBe(1);
   /* The reader opens the long message. This is the state the old replacement
      threw away, so it is the state the whole claim is measured against. */
-  const disclosure = first.row!.querySelector("details") as HTMLDetailsElement;
-  await settle(() => { disclosure.open = true; });
+  await settle(() => first.row!.querySelector<HTMLButtonElement>('.tl-text-button[aria-expanded="false"]')!.click());
   expect(reading(host).expanded).toBe(true);
 
   /* Every receipt an ordinary send passes through, projected by the production
@@ -316,6 +316,31 @@ test("the transcript's own record is adopted into the row the operator already h
   expect(adopted.copy).toBe(1);
   expect(adopted.phase).toBe("unknown");
   expect(adopted.adopted).toBe(true);
+  await act(async () => root.unmount());
+  host.remove();
+});
+
+/* The person's computer can run ahead of the one the agent works on. */
+test.each([0, 5, 60])("a browser clock %i s ahead leaves the message above the work it started, before and after its record", async (skew) => {
+  const began = Date.now();
+  const at = (second: number) => new Date(began + second * 1_000).toISOString();
+  const running = { ...file, lastTurn: { startedAt: began, endedAt: null } } as FileEntry;
+  const feed = () => <LogFeed file={running} showSvc={false} lineFilter="" onStatus={() => {}} paused={false} follow={false} setFollow={() => {}} />;
+  const call = (second: number, id: string) => JSON.stringify({ type: "response_item", timestamp: at(second), payload: { type: "function_call", call_id: id, name: "exec_command", arguments: JSON.stringify({ cmd: `echo ${id}` }) } });
+  const host = document.createElement("div");
+  document.body.append(host);
+  const root: Root = createRoot(host);
+  /* Sent while no turn ran, so it waits for none, whatever the clocks say. */
+  enqueueOutbox(CARD, { id: "key-skew", text: "Find it.", images: 0, at: began + skew * 1_000, intoTurn: null });
+  updateOutbox(CARD, "key-skew", { state: "delivering", operationId: "operation-skew" });
+  await settle(() => root.render(feed()));
+  expect(readOutbox(CARD)[0]).toMatchObject({ intoTurn: null });
+  const kinds = () => [...host.querySelectorAll("[data-feed-kind]")].map((row) => (row as HTMLElement).dataset.feedKind);
+  expect(kinds()).toEqual(["user"]);
+  await settle(() => { lines = [codexStructuredUserLine(at(0), "Find it.", deliveryDedupToken("operation-skew")), call(3, "one"), call(6, "two"), codexAgentLine(at(9), "Found.")]; });
+  await settle(() => root.render(feed()));
+  expect(kinds()).toEqual(["user", "block", "answer"]);
+  expect(reading(host).rows).toBe(1);
   await act(async () => root.unmount());
   host.remove();
 });
@@ -458,8 +483,7 @@ test("every submission path paints the same final-form row", async () => {
   /* The quick reply first, while nothing is in flight: it is the
      override-text submission, taken through the real send menu the operator
      uses, and the path a completed dictation shares. */
-  const send = host.querySelector('button[type="submit"]') as HTMLButtonElement;
-  await settle(() => send.dispatchEvent(new dom.MouseEvent("contextmenu", { bubbles: true }) as unknown as Event));
+  await settle(() => host.querySelector<HTMLButtonElement>("[data-composer-more-actions]")!.click());
   const quickAck = [...host.ownerDocument.querySelectorAll('[role="menuitem"]')]
     .find((item) => (item.textContent ?? "").includes(translate("en", "composer.quickAckLabel"))) as HTMLButtonElement | undefined;
   expect(quickAck).toBeDefined();
@@ -481,6 +505,8 @@ test("every submission path paints the same final-form row", async () => {
 
   /* Three submissions, three rows, one rendering. */
   expect(readOutbox(CARD)).toHaveLength(3);
+  /* The first found the agent idle. The next two may wait for the turn it starts. */
+  expect(readOutbox(CARD).map((entry) => entry.intoTurn)).toEqual([null, undefined, undefined]);
   expect(host.querySelectorAll("[data-message-row]")).toHaveLength(3);
   expect(new Set(renderings).size).toBe(1);
   await act(async () => root.unmount());
@@ -504,6 +530,39 @@ function messageRows(host: HTMLElement) {
     };
   });
 }
+
+test("unsettled and failed sends precede newer transcript rows without a local submission to join", async () => {
+  const host = document.createElement("div");
+  document.body.append(host);
+  const root = createRoot(host);
+  const { publishUnconfirmedDeliveries } = await import("./conversation/unconfirmedDeliveries");
+  const at = Date.parse("2026-12-25T08:19:55Z");
+  publishUnconfirmedDeliveries(CARD, [{
+    operationId: "restored", key: "missing-local", text: "Restored request", at: new Date(at + 1500).toISOString(),
+    status: "Checking", retry: null, discard: null, failure: null,
+  }]);
+  serveProvenance({});
+  lines = [
+    codexAgentLine(new Date(at - 1000).toISOString(), "Before restart"),
+    codexAgentLine(new Date(at + 1000).toISOString(), "After restart"),
+    codexUserLine(new Date(at + 3000).toISOString(), "Later question"),
+  ];
+  enqueueOutbox(CARD, { id: "waiting", text: "First request", images: 0, at });
+  updateOutbox(CARD, "waiting", { state: "delivering", operationId: "pending-send" });
+  enqueueOutbox(CARD, { id: "failed", text: "Second request", images: 0, at: at + 2000 });
+  updateOutbox(CARD, "failed", { state: "failed", error: "refused" });
+  try {
+    await settle(() => root.render(surface()));
+    const words = host.textContent!;
+    const positions = ["Before restart", "First request", "After restart", "Restored request", "Second request", "Later question"]
+      .map(text => words.indexOf(text));
+    expect(positions).not.toContain(-1);
+    expect(positions).toEqual([...positions].sort((a, b) => a - b));
+  } finally {
+    await settle(() => root.unmount());
+    publishUnconfirmedDeliveries(CARD, []);
+  }
+});
 
 test("a lost acknowledgement keeps its one row, and the transcript's record lands in it", async () => {
   /* Round-4 P1. The submission whose acknowledgement never came back was
@@ -548,8 +607,7 @@ test("a lost acknowledgement keeps its one row, and the transcript's record land
   expect(host.querySelector("[data-outbox-check]")).not.toBeNull();
   expect(host.querySelector("[data-receipt-uncertain-retry], [data-receipt-discard], [data-outbox-operation-retry], [data-outbox-discard], [data-outbox-retry], [data-outbox-clear]")).toBeNull();
   const opened = reading(host);
-  const disclosure = opened.row!.querySelector("details") as HTMLDetailsElement;
-  await settle(() => { disclosure.open = true; });
+  await settle(() => opened.row!.querySelector<HTMLButtonElement>('.tl-text-button[aria-expanded="false"]')!.click());
   expect(reading(host).expanded).toBe(true);
 
   /* The transcript carries the message. That is the engine's own record of
@@ -611,9 +669,7 @@ test("two identical submissions, one of them unacknowledged, keep two rows and t
   await settle(() => root.render(surface()));
   const half = messageRows(host);
   expect(half).toHaveLength(2);
-  /* Both rows are the nodes they were painted on. The one that arrived moved
-     into the transcript's own order — that is where its record is — and the
-     one still waiting stays in the tail below it. */
+  /* Both rows keep their nodes and the order in which they were sent. */
   const halfFirst = half.find((entry) => entry.row === before[0]!.row);
   const halfSecond = half.find((entry) => entry.row === before[1]!.row);
   expect(halfFirst).toBeDefined();
@@ -646,10 +702,8 @@ test("two identical submissions, one of them unacknowledged, keep two rows and t
   expect(bothSecond).toBeDefined();
   expect(bothFirst!.bubble).toBe(before[0]!.bubble);
   expect(bothSecond!.bubble).toBe(before[1]!.bubble);
-  /* Each record kept its own submission: the one whose acknowledgement was
-     lost sits at ITS record, after the agent's answer, and the other at its
-     own — never merged, never swapped. */
-  expect(bothSecond!.position).toBeLessThan(bothFirst!.position);
+  /* The late acknowledgement does not move the first send below the second. */
+  expect(bothFirst!.position).toBeLessThan(bothSecond!.position);
   /* Two messages, two bubbles — never one merged into the other. */
   expect(host.querySelectorAll("[data-user-bubble]")).toHaveLength(2);
   await act(async () => root.unmount());
@@ -882,17 +936,13 @@ test("an image-only record lands in its row and keeps its place while the read i
   expect(after[0]!.row).toBe(before[0]!.row);
   expect(after[0]!.bubble).toBe(before[0]!.bubble);
   expect(after[0]!.bubbleClass).toBe(before[0]!.bubbleClass);
-  /* The row did not move down the conversation: the picture follows it. */
   expect(after[0]!.position).toBe(before[0]!.position);
   expect(after[0]!.phase).toBe("unknown");
   expect(after[0]!.adopted).toBe(true);
-  const kinds = [...host.querySelectorAll("[data-feed-kind]")].map((row) => row.getAttribute("data-feed-kind"));
-  const messageAt = after[0]!.position;
-  /* Exactly one copy of the picture, and it sits below the message. */
+  /* Exactly one copy of the picture, inside the message that carried it. */
   expect(host.querySelectorAll("[data-own-message]")).toHaveLength(0);
-  const attachments = kinds.filter((kind) => kind === "image");
-  expect(attachments).toHaveLength(1);
-  expect(kinds.indexOf("image")).toBeGreaterThan(messageAt);
+  expect(host.querySelectorAll("[data-pictures]")).toHaveLength(1);
+  expect(after[0]!.row.querySelectorAll("[data-pictures] img")).toHaveLength(1);
   for (const state of watch.seen) expect(state.attached).toBe(true);
   await act(async () => root.unmount());
   host.remove();
@@ -1060,7 +1110,7 @@ for (const [name, recordLine] of [
   /* The reference the operator attached rides the record into the row. */
   expect(after.row!.textContent).toContain("Release lane");
   /* No system card beside it either: the record has no row of its own. */
-  expect(host.querySelectorAll("[data-feed-kind='sysmsg']")).toHaveLength(0);
+  expect(host.querySelectorAll("[data-feed-kind='notice']")).toHaveLength(0);
   for (const state of watch.seen) expect(state).toEqual({ bubbles: 1, attached: true });
   await act(async () => root.unmount());
   host.remove();
@@ -1143,8 +1193,8 @@ test("two admitted equal-text sends: the second's record leaves the first pendin
   expect(bothSecond!.adopted).toBe(true);
   expect(bothFirst!.bubble).toBe(before[0]!.bubble);
   expect(bothSecond!.bubble).toBe(before[1]!.bubble);
-  /* Now each sits at its own record. */
-  expect(bothSecond!.position).toBeLessThan(bothFirst!.position);
+  /* The records arrived in reverse order. The messages keep send order. */
+  expect(bothFirst!.position).toBeLessThan(bothSecond!.position);
   expect(host.querySelectorAll("[data-user-bubble]")).toHaveLength(2);
   await act(async () => root.unmount());
   host.remove();
@@ -1227,7 +1277,7 @@ for (const [name, recordLine] of [
   const observer = new MutationObserver(() => {
     seen.push({
       bubbles: host.querySelectorAll("[data-user-bubble]").length,
-      systemRows: host.querySelectorAll("[data-feed-kind='sysmsg']").length,
+      systemRows: host.querySelectorAll("[data-feed-kind='notice']").length,
       attached: Boolean(before.row && host.contains(before.row)),
     });
   });
@@ -1241,7 +1291,7 @@ for (const [name, recordLine] of [
   expect(held.bubbles).toBe(1);
   expect(held.row).toBe(before.row);
   expect(held.phase).toBe("unknown");
-  expect(host.querySelectorAll("[data-feed-kind='sysmsg']")).toHaveLength(0);
+  expect(host.querySelectorAll("[data-feed-kind='notice']")).toHaveLength(0);
 
   await settle(() => provenance.answer({ messages: { [uuid]: { origin: "operator", submissionId: "key-claude-held" } } }));
   await settle(() => root.render(feed()));

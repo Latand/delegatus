@@ -893,6 +893,34 @@ test("managed green merge waits for a quiet minute and requests the manual deplo
   service.stop();
 });
 
+// Owner request 2026-11-22: a red tip neither blocks the update to the newest
+// green revision nor turns automatic updates off.
+test("managed automatic updates deploy the newest green revision below a red tip", async () => {
+  const h = scenario();
+  const verdicts: Record<string, "red" | "green"> = { [NEWER]: "red", [TARGET]: "green" };
+  h.deps.green = { read: async (_remote: string, _branch: string, sha: string) => ({ state: verdicts[sha] }) } as unknown as ServiceDeps["green"];
+  // The check's walk (git.test.ts) is replaced by its contract: the judge the
+  // service hands over picks the newest revision it calls green.
+  h.deps.check = async (input) => {
+    let auto: string | null | undefined;
+    if (input.green?.auto) for (const sha of [NEWER, TARGET]) if ((await input.green.auto(sha)).state === "green") { auto = sha; break; }
+    if (input.green?.auto && auto === undefined) auto = null;
+    return { ok: true, installed: revision(OLD), available: revision(NEWER), relation: "behind", ahead: 0, behind: 2, delta: null,
+      ...(auto !== undefined ? { autoTarget: auto ? revision(auto) : null } : {}) };
+  };
+  let service = h.service();
+  await service.check();
+  service.stop();
+  service = h.service();
+  await service.autoTick();
+  h.advance(60_000);
+  await service.autoTick();
+  expect(h.requests).toHaveLength(1);
+  expect(h.requests[0]).toMatchObject({ revision: TARGET });
+  expect(readAuto(join(h.dir, "auto.json"))).toMatchObject({ enabled: true, off: null });
+  service.stop();
+});
+
 test("a drain whose journal holds only dead-host and unresolved turns deploys and releases launches (#2515)", async () => {
   const h = scenario();
   const held = () => activeDrain(join(h.dir, "auto-drain.json"), h.deps.now());

@@ -5,6 +5,7 @@ import path from "node:path";
 import { randomUUID } from "node:crypto";
 
 import { statePath } from "@/lib/configDir";
+import { cpuOwnerIdentity, cpuOwnerStatus } from "@/lib/runtime/signalSandboxContext";
 import { fsyncPath } from "@/lib/state/durableJson";
 import type { SweptPipeline, WorktreeKeptReason, WorktreeSweepReport } from "./worktreeSweep";
 
@@ -60,6 +61,52 @@ export function relativeCheckout(checkout: string, repository?: string): string 
   return `~/${relative.split(path.sep).join("/")}`;
 }
 
+const TEMPORARY_PREFIX = ".worktree-drilldown-";
+/** Releases before the owner record named the directory by mkdtemp alone. */
+const UNRECORDED = /^\.worktree-drilldown-[A-Za-z0-9]{6}$/;
+const RECORDED = /^\.worktree-drilldown-([A-Za-z0-9_-]+)\.[A-Za-z0-9]{6}$/;
+const UNRECORDED_MAX_AGE_MS = 24 * 60 * 60_000;
+
+/** The writer's pid, start time and boot live in the name, so the directory
+ * never exists without its owner record. */
+function temporaryPrefix(): string {
+  const { pid, startIdentity, bootEpoch } = cpuOwnerIdentity(process.pid);
+  return `${TEMPORARY_PREFIX}${Buffer.from(JSON.stringify([pid, startIdentity, bootEpoch])).toString("base64url")}.`;
+}
+
+function writerDead(owner: string): boolean {
+  const [pid, startIdentity, bootEpoch] = JSON.parse(Buffer.from(owner, "base64url").toString("utf8")) as unknown[];
+  if (typeof pid !== "number" || typeof startIdentity !== "string" || typeof bootEpoch !== "string") return false;
+  return cpuOwnerStatus({ pid, startIdentity, bootEpoch }) === "dead";
+}
+
+/** Removes what killed writers left. A recorded directory goes only once the
+ * kernel shows its writer gone, whatever its age; an owner this process cannot
+ * judge (another PID namespace of this boot) keeps it. An unrecorded directory
+ * goes a day after its last change: its writer ran inside one sweep request,
+ * which ends within 45 minutes. Symbolic links are skipped, and one failed
+ * removal stops neither the others nor the new snapshot. */
+function removeAbandoned(parent: string): void {
+  try {
+    // A process that cannot verify itself cannot call another one dead.
+    if (cpuOwnerStatus(cpuOwnerIdentity(process.pid)) !== "alive") return;
+    for (const name of fs.readdirSync(parent)) {
+      if (!name.startsWith(TEMPORARY_PREFIX)) continue;
+      try {
+        const directory = path.join(parent, name);
+        const entry = fs.lstatSync(directory);
+        if (!entry.isDirectory()) continue;
+        const owner = RECORDED.exec(name)?.[1];
+        const abandoned = owner ? writerDead(owner)
+          : UNRECORDED.test(name) && Date.now() - entry.mtimeMs > UNRECORDED_MAX_AGE_MS;
+        if (abandoned) fs.rmSync(directory, { recursive: true, force: true });
+      } catch (error) { warnAbandoned(error); }
+    }
+  } catch (error) { warnAbandoned(error); }
+}
+const warnAbandoned = (error: unknown) =>
+  console.error("[worktree sweep] an abandoned drilldown directory was not removed", error instanceof Error ? error.message : String(error));
+
 /** One producer, the off-thread sweep. Build beside the target, close, then
  * atomically replace it; readers retain their inode and damage is replaced.
  * Failed writes keep the preceding snapshot. No request rebuilds it.
@@ -68,7 +115,8 @@ export function recordWorktreeDrilldown(report: WorktreeSweepReport, pipelines: 
   const target = file();
   const parent = path.dirname(target);
   fs.mkdirSync(parent, { recursive: true, mode: 0o700 });
-  const temporary = fs.mkdtempSync(path.join(parent, ".worktree-drilldown-"));
+  removeAbandoned(parent);
+  const temporary = fs.mkdtempSync(path.join(parent, temporaryPrefix()));
   const snapshot = path.join(temporary, "snapshot.sqlite");
   let db: Database | undefined;
   try {

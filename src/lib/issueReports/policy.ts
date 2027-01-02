@@ -14,6 +14,7 @@ import { legatusDecisionsEnabled, type LegatusSetting } from "@/lib/operator/set
 import { writeJsonDurably } from "@/lib/state/durableJson";
 import type { PrototypeReviewRound } from "@/lib/prototypeReview/types";
 import { issueReportFormLanguage, issueReportOptionDigest } from "./approvalForm";
+import { delegatusIssueRepository } from "./publish";
 import { readIssueReportText } from "./store";
 
 const policyFile = () => statePath("legatus-issue-report-policy.json");
@@ -72,7 +73,7 @@ export function setIssueReportPolicy(enabled: boolean, changedBy: LegatusSetting
 
 /** Recover the full digest from the option, then check the entire server-built
  * form against the immutable preview. Legacy previews need human approval. */
-export function legatusReportApproval(round: PrototypeReviewRound, target: string | null, directory?: string): LegatusReportApproval | null {
+export function legatusReportApproval(round: PrototypeReviewRound, target = delegatusIssueRepository(manifest.repository.url), directory?: string): LegatusReportApproval | null {
   if (!delegatedIssueRepository || target?.toLowerCase() !== delegatedIssueRepository || round.taskId !== null || round.nativeAssociation
     || !legatusDecisionsEnabled()) return null;
   const policy = readIssueReportPolicy();

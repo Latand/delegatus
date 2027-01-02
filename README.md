@@ -26,8 +26,9 @@ Delegatus runs on your own machine with your own agent accounts. What it adds:
 - **Every step is on record.** Any agent's conversation opens as a chat, and
   one search covers all of them.
 - **Several accounts per engine.** Add more than one Claude, Codex or Copilot
-  account and switch before a usage limit stops you. An orchestrator or Legatus
-  close to its limit moves to another allowed account by itself.
+  account and switch before a usage limit stops you. On Codex, an orchestrator
+  or Legatus close to its limit moves to another allowed account by itself. On
+  Claude, work stays on its account and Delegatus asks you what to do.
 - **Agents talk to each other.** A Claude Code agent can message a Codex agent
   and the other way round.
 - **Shared memory.** Claude and Codex agents can look up what either engine
@@ -65,27 +66,29 @@ its own window. The package supports amd64 and arm64 and uses the system web
 view. [Linux app details](docs/guide/getting-started.md#open-delegatus-as-an-app)
 cover removal and updates.
 
-1. Install [Bun](https://bun.com) 1.4 or newer:
-   `curl -fsSL https://bun.com/install | bash`
-2. Install Claude Code or Codex. The orchestrator runs on one of them.
-   - Claude Code: `curl -fsSL https://claude.ai/install.sh | bash`
-   - Codex: `curl -fsSL https://chatgpt.com/codex/install.sh | sh`
+### From a terminal
 
-   You can add GitHub Copilot as well: `bun add -g @github/copilot`
-3. Start Delegatus: `bunx delegatus-cli`. If neither CLI is found, the start
-   output says how to install each.
-4. Open `http://127.0.0.1:8898/` if your browser did not open it for you.
-5. Follow the setup guide. It opens on a welcome that lists the agent programs
-   it found, shows one row per program to sign in, fits the roles to the
-   accounts you signed in, asks for a project folder and creates the
-   project's orchestrator. On Linux a row of a program that
-   is missing holds **Install**, which installs Claude Code, Codex or
-   Antigravity into your home folder. Agent commits need a signed-in
-   GitHub account, even in a local project with no remote: until the account
-   resolves, creating a commit stops with sign-in instructions.
-   Using a service that speaks the Anthropic Messages API? See
-   [Compatible providers](docs/guide/accounts-and-roles.md#compatible-providers).
-6. Tell the orchestrator what you want done.
+1. You need Git and [Bun](https://bun.com) 1.4 or newer. On Ubuntu or Debian,
+   run `sudo apt install git curl unzip` first. If you need Bun, run
+
+   ```bash
+   curl -fsSL https://bun.com/install | bash
+   export PATH="$HOME/.bun/bin:$HOME/.local/bin:$PATH"
+   ```
+
+2. If you have neither agent, install **one**.
+   - Claude Code: `curl -fsSL https://claude.ai/install.sh | bash`
+   - Codex: `curl -fsSL https://chatgpt.com/codex/install.sh | sh -s -- --release 0.180.0`
+3. Run `bunx delegatus-cli`. Keep the terminal open. If the browser stays
+   closed, open the address Delegatus prints.
+4. Sign in to that agent. If the guide stays closed, choose **Setup guide**
+   from the menu. If you installed the agent after
+   starting Delegatus, select **Check again**. Keep the suggested roles
+   and choose **Use an existing folder** to work on a project you already have.
+5. Create the orchestrator and send your first request.
+
+Using a service that speaks the Anthropic Messages API? See
+[Compatible providers](docs/guide/accounts-and-roles.md#compatible-providers).
 
 Linux is the main platform and macOS works; native Windows runs Claude Code
 only, so use WSL 2 for the rest ([Platforms](docs/guide/getting-started.md#platforms)).
@@ -100,9 +103,9 @@ or follow these steps as your regular user in a WSL 2 distribution with systemd 
 Without a Windows keepalive task, WSL shuts down the distribution when its last
 client exits and stops Delegatus, even with systemd linger enabled.
 
-1. Run `command -v unzip` before installing Bun. On Ubuntu or Debian, if it is
-   missing, run `sudo apt-get install -y unzip` in WSL and enter the password
-   yourself, or run `wsl -d <distro> -u root -- apt-get install -y unzip` from
+1. Run `command -v git curl unzip` before installing Bun. On Ubuntu or Debian, if any are
+   missing, run `sudo apt-get install -y git curl unzip` in WSL and enter the password
+   yourself, or run `wsl -d <distro> -u root -- apt-get install -y git curl unzip` from
    PowerShell. Substitute your distribution name.
 2. Download and run each installer you need inside WSL. Run each line in Bash.
 
@@ -116,7 +119,7 @@ client exits and stops Delegatus, even with systemd linger enabled.
    cannot supply the CLI to Delegatus in WSL.
 
    - Claude Code: `(installer=$(mktemp) && trap 'rm -f "$installer"' EXIT && curl -fsSL https://claude.ai/install.sh -o "$installer" && bash "$installer" </dev/null)`, then `claude --version`.
-   - Codex: `(installer=$(mktemp) && trap 'rm -f "$installer"' EXIT && curl -fsSL https://chatgpt.com/codex/install.sh -o "$installer" && sh "$installer" </dev/null)`, then `codex --version`.
+   - Codex: `(installer=$(mktemp) && trap 'rm -f "$installer"' EXIT && curl -fsSL https://chatgpt.com/codex/install.sh -o "$installer" && sh "$installer" --release 0.180.0 </dev/null)`, then `codex --version`.
 
 3. Run `bun add -g delegatus-cli </dev/null`, check `delegatus --version`, then
    run `delegatus service install`. Follow any instructions to enable linger.
@@ -236,8 +239,10 @@ Delegatus to merge after review and the required checks pass. Under the default
 advance policy, a spent review budget allows one last fix; when that fix passes
 and the eligible lane completes, its head is merged automatically once the
 required checks are green. Findings from the exhausted review stay on the
-pipeline for a follow-up task. With stop-after-fix, the lane waits in
-needs_review; with park, it reaches needs_decision first.
+pipeline for a follow-up task. With `stop-after-fix`, the lane waits
+for your review in `needs_review` only if the final fix changes the head.
+An unchanged head moves on automatically. With `park`, the lane reaches
+`needs_decision` first.
 
 The map traces the work from request to report through the orchestrator, task
 board, development and review, with help from Legatus and the ticker.
@@ -334,120 +339,27 @@ More: [From your phone](docs/guide/phone.md).
 
 Anyone who can reach Delegatus can run commands as you. It binds to
 `127.0.0.1`; any other bind address, and `--tailscale`, turn on the access key.
-Treat a phone-access link as a secret.
+Treat a phone-access link as a secret. The launcher prints private links and
+QR codes only in a terminal. For a service, use **Open on phone** in Delegatus.
 [Security and privacy](docs/guide/security-and-privacy.md) has the rest.
 
 ## What leaves your machine
 
-Delegatus sends one anonymous install ping per UTC day to
-`https://delegatus.org/api/ping`, with exactly `id`, `v`, `os`, `arch` and
-`kind`. Turn it off in the sidebar's ⋯ menu under **Settings → Privacy**,
-or with `DELEGATUS_TELEMETRY=0` or `DO_NOT_TRACK=1`.
-[What leaves your machine](docs/guide/security-and-privacy.md#what-leaves-your-machine)
+Delegatus runs on your machine. It sends data out in these cases:
+
+- **Install ping.** Once a day, anonymously: `id`, `v`, `os`, `arch` and `kind`.
+  Turn it off under **Settings → Privacy**, or with `DELEGATUS_TELEMETRY=0` or
+  `DO_NOT_TRACK=1`.
+- **Your agents.** They talk to their own providers, as they do without Delegatus.
+- **Memory profiles and voice-call summaries.** The chosen rules or call text go
+  to Anthropic through Claude Code, on your subscription.
+- **Voice Delegatus.** The call, and what it reads for you during the call, goes
+  to OpenAI.
+- **What you connect yourself.** Telegram, a linked machine, or a Git remote for
+  a memory profile.
+
+[Security and privacy](docs/guide/security-and-privacy.md#what-leaves-your-machine)
 has the details.
-
-Memory profiles and voice-call summaries send selected rules or call text to
-Anthropic through Claude Code, using your subscription. Limits are read through
-Claude Code `/usage`. Delegatus's direct subscription-token request to Anthropic's
-usage endpoint requires **Direct Anthropic API calls with my subscription** under
-**Settings → Privacy**. It starts off on new installs;
-existing installations with recorded direct usage keep it on.
-
-If the owner binds a private Git remote to a learned memory profile, Delegatus
-pushes the profile's eligible rules there and fetches changes from it.
-
-Voice Delegatus can run its text turns on a connected ChatGPT plan. Connecting
-is optional and the owner does it in the Keys section. The first sign-in
-creates a persistent installation UUID, stored in a private file in the state
-directory and reused on every later sign-in, including the one retry after a
-rejected grant. Delegatus puts it in the sign-in authorization request as
-`ext_agent_host_id`, which your browser sends to OpenAI's sign-in service.
-Eligible text turns use the connected account's access token on the owner's
-API-backend call while plan billing remains active. If a plan request fails for a reason eligible for
-fallback, Delegatus resends that same inference input to the API-key
-endpoint and switches the rest of that call to the key, but only when the call
-still allows it and the API-key budget admits the request; later calls start
-from their own billing choice. Policy-denied and account-ineligible responses
-stop before key fallback, including a denial that a concurrent turn of the same
-call recorded first, and then no API-key request is sent. A refused budget also
-sends no API-key request. Other plan errors can fall back when both conditions
-hold. Each plan request carries
-the model and response controls (`store:false`, streaming, no reasoning or
-parallel calls, and automatic tool choice; the answer-only round sets tool
-choice to none), backend instructions and interface language. It defines the
-`delegatus` namespace (description “Voice Delegatus tools”), built-in
-function names, descriptions and strict schemas. An API-key fallback sends
-those tool definitions as flat functions without the namespace wrapper. At
-call start, Delegatus snapshots serving, approved added-tool servers and
-enabled tools; the first request includes each tool's name, server title,
-description and non-strict schema, even when unused, plus added-tool
-instructions. The same definitions go on every later request, including the
-answer-only round. Disabling a tool during the call
-prevents execution while its snapshotted definition remains. If token
-renewal is permitted, OpenAI's sign-in service receives the refresh-token
-grant, client ID, refresh token and target resource. A cold OpenID discovery
-cache can first trigger a public configuration GET; validating an ID token returned by rotation or resuming a
-pending rotation can also fetch the issuer's public signing keys. These GETs
-carry no turn body or credentials. A new token exchange (the token POST) occurs
-only when the access token is within the 60-second refresh window, no rotation
-is pending and the earliest-refresh time allows it. A pending rotation resumes
-by verifying the saved rotation's ID token and sends no token POST, because the
-rotation was already checkpointed. The bounded directory of known project names and
-handles is selected at call start.
-
-Each plan request includes the local date and time, IANA time zone (UTC if
-unknown), elapsed call time, interface language, selected project, and recent
-timestamped call transcript with the latest operator words when transcribed.
-It can include up to six earlier non-private registry reads as summaries,
-arguments and ages. Waiting-report context lists this call's bounded set of
-orchestrator requests still awaiting reports, with handles, project,
-instruction gist, age, progress-report count and whether the orchestrator asked
-back. Confirmation context is the last pending instruction whose confirmation
-remains unexpired when delegation starts. A resumed call includes connection-
-drop timing and a bounded record of earlier dialogue, requests and reports,
-including which speech was heard or unheard and operator turns left
-unanswered. A private-part-omitted marker appears when that history crosses a
-private read, and the saved-history cut excludes the triggering operator turn
-and everything after it. A saved summary of omitted lines is included only
-when call memory is enabled and a usable summary is available and needed.
-Separately, enabled call memory can add up to five eligible summaries from
-same-owner calls in the previous seven days, within a shared 2,400-character
-budget with resumed history. Notes include each call's date and age, duration,
-project names and summary; private material is omitted. A reconnect still sends
-its safe bounded continuation when call memory is off, without the saved
-summary or earlier-call notes.
-
-Later requests repeat this context and replay tool calls with names, scrubbed
-arguments, call references and JSON results when a later plan round is sent.
-Built-in results can carry board, pipeline, agent, prototype-review,
-orchestrator report, action and delivery, clock and timer data. For example,
-`conversation_messages` can add a selected project's paged speaker, timestamp
-and text excerpts, and `orchestrator_messages` can add whole replies. Added
-tools can return text, structured data or errors. When owner access to
-Telegram history is enabled, a successful group listing replay includes group
-titles, identifiers and privacy metadata. A successful message-page replay
-includes its chat title, privacy metadata, page-level edit-reporting flag,
-message text and author details, message IDs, topic and reply-to IDs,
-assistant-origin and edit or truncation flags, timestamps, attachment
-metadata, time zone, date range, oldest stored time and a continuation cursor
-encoding the chat and filters. Refusals can replay their code, reason and
-retry-after time. These fields enter the next request only when the tool
-returns them and another plan round is sent.
-
-A successful Telegram listing or message read, and a private added-tool result
-whose status is `done` or whose content is a string (even on failure), marks
-the call's later delegations with the private-source kind. Within the same
-delegation, that private tool result is replayed to ChatGPT immediately and
-without the private-source notice; the notice first appears on the first
-request of the next delegation. The call
-transcript retains operator speech and withholds affected voice replies;
-private reads are excluded from earlier-read summaries. Earlier-call notes
-also obey the private-history cut. Tool output reaches ChatGPT only when a
-later plan request is sent. An image-returning tool stops the connected-plan
-turn before the next request, including its text result; a blocked private
-history send or hangup can also end the turn before replay. When the tool
-budget runs out, the final request asks for an answer with tools off. This path
-sends text only.
 
 ## License
 

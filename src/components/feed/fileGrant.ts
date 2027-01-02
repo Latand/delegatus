@@ -17,6 +17,13 @@ export function useFileGrant(): FileGrant | null {
   return useContext(FileGrantContext);
 }
 
+/**
+ * Whether the paths a feed shows are files of this machine. False for a cloud
+ * stage's conversation (its paths name files of the provider's machine): a
+ * link to one is then plain text, and no picture is asked for.
+ */
+export const LocalFilesContext = createContext(true);
+
 type AssignmentLike = { path?: string | null; conversationId?: string | null };
 type TaskLike = { id: string; assignments?: readonly AssignmentLike[] };
 type PipelineLike = {

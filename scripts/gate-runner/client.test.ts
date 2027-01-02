@@ -103,6 +103,7 @@ test("absolute in-tree arguments become relative; anything leaving the tree runs
 test("only classified variables travel; credentials and local paths never do", () => {
   const out = scratch();
   const publication = {
+    LLV_GATE_PUBLICATION_POLICY: "github-ci", LLV_GATE_CANONICAL_TOOLS: "1",
     LLV_GATE_PUBLICATION_RECEIPT: "/fixture/publication.json", LLV_GATE_PUBLICATION_ID: "operation",
     LLV_GATE_PUBLICATION_EPOCH: "1", LLV_GATE_PUBLICATION_FENCE: "fence",
     LLV_GATE_PUBLICATION_REF: "refs/heads/main", LLV_GATE_PUBLICATION_REMOTE_HEAD: "a".repeat(40),
@@ -178,7 +179,7 @@ test("two remote gate file workers share runner-local package caches through iso
   const runnerHome = scratch(), run = scratch(), callerHome = scratch();
   const home = spyOn(os, "homedir").mockReturnValue(runnerHome);
   const tree = gitTree();
-  const keys = ["BUN_INSTALL_CACHE_DIR", "UV_CACHE_DIR", "GOMODCACHE"] as const;
+  const keys = ["BUN_INSTALL_CACHE_DIR", "UV_CACHE_DIR", "PIP_CACHE_DIR", "GOMODCACHE", "GOCACHE"] as const;
   const sent = remoteEnvironment(Object.fromEntries(keys.map(key => [key, path.join(callerHome, key)])), tree.root, tree.root);
   expect(sent).toEqual({ env: {}, outputs: {} });
   const manifest: Manifest = { version: 1, id: "000000000001", kind: "git", tree: "0".repeat(40),
@@ -192,7 +193,8 @@ test("two remote gate file workers share runner-local package caches through iso
     expect(first.HOME).not.toBe(second.HOME);
     expect(first.XDG_CACHE_HOME).not.toBe(second.XDG_CACHE_HOME);
     for (const [key, segments] of [
-      ["BUN_INSTALL_CACHE_DIR", [".bun", "install", "cache"]], ["UV_CACHE_DIR", [".cache", "uv"]], ["GOMODCACHE", ["go", "pkg", "mod"]],
+      ["BUN_INSTALL_CACHE_DIR", [".bun", "install", "cache"]], ["UV_CACHE_DIR", [".cache", "uv"]],
+      ["PIP_CACHE_DIR", [".cache", "pip"]], ["GOMODCACHE", ["go", "pkg", "mod"]], ["GOCACHE", [".cache", "go-build"]],
     ] as const) {
       const cache = path.join(runnerHome, ...segments);
       expect(first[key]).toBe(cache);

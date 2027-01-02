@@ -3,11 +3,18 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
+import { NextRequest } from "next/server";
+
+import { POST as rotateRoute } from "@/app/api/orchestrator/rotate/route";
 import { emptyLaunchProfile } from "@/lib/accounts/migration/contracts";
+import { installSpawnCapabilityResolver } from "@/lib/agent/callerClaims";
+import { setCallerConversationResolverForTests } from "@/lib/agent/operatorAuthority";
+import { VIEWER_SPAWN_CAPABILITY_HEADER } from "@/lib/agent/spawnPolicy";
 import { AgentRegistry, closeAgentRegistryForTests, setAgentRegistryForTests, type RegistryConversation } from "@/lib/agent/registry";
 import type { ViewerMcpDomainDependencies } from "@/lib/mcp/bindings";
 import type { McpToolResult, McpToolService } from "@/lib/mcp/server";
 import { withWorkspaceMcpFence } from "@/lib/mcp/workspaceFence";
+import { recordTurnInput } from "@/lib/runtime/telegramAuthority";
 import type { Member } from "@/lib/team/contract";
 import { resetTeamStoreForTests, teamStore, type TeamStore } from "@/lib/team/store";
 import { conversationWorkspacePrincipal, type WorkspacePrincipal } from "@/lib/team/workspacePrincipal";
@@ -15,7 +22,7 @@ import { createWorkspace } from "@/lib/team/workspaces";
 
 import { seatAuthRotationKey } from "@/lib/monitor/seatAuthRecovery";
 
-import { executeOrchestratorRotation, executeOrchestratorSeatRequest, type SeatCommandDependencies, type SeatLaunchAdmission } from "./seatCommand";
+import { executeOrchestratorRotation, executeOrchestratorSeatRequest, setSeatCommandDependenciesForTests, type SeatCommandDependencies, type SeatLaunchAdmission } from "./seatCommand";
 import { beginOrchestratorSeatIntent, completeOrchestratorSeatIntent, orchestratorSeatFor, readOrchestratorSeatFile } from "./seats";
 import { damageStoredSeatRecord, writeStoredSeatRecord } from "./seatStoreFixture";
 
@@ -208,6 +215,27 @@ test("a seat a member designated keeps the member's reach whatever the owner wri
   await seatRotatesItself(third);
   writes(owner, third);
   expect(await reach(third)).toEqual(MEMBER_REACH);
+});
+
+test("a seat an agent rotates during a teammate's turn answers to them, though the owner wrote since", async () => {
+  const worker = "conversation_66666666-6666-4666-8666-666666666666";
+  designate(SEAT);
+  const rotate = async (successor: string) => {
+    setSeatCommandDependenciesForTests(dependencies(successor));
+    setCallerConversationResolverForTests(() => worker); installSpawnCapabilityResolver(() => worker);
+    try {
+      const answer = await rotateRoute(new NextRequest("http://127.0.0.1/api/orchestrator/rotate", { method: "POST",
+        headers: { host: "127.0.0.1", "content-type": "application/json", [VIEWER_SPAWN_CAPABILITY_HEADER]: "a".repeat(43) },
+        body: JSON.stringify({ project: PROJECT, clientRequestId: `rotate_${++requests}_0000` }) }));
+      expect([answer.status, await answer.json()]).toMatchObject([200, { ok: true }]);
+    } finally { setCallerConversationResolverForTests(null); installSpawnCapabilityResolver(null); setSeatCommandDependenciesForTests(null); }
+    return launched.get(successor)?.workspace;
+  };
+  writes(member, worker);
+  writes(owner, worker);
+  expect(await rotate("conversation_77777777-7777-4777-8777-777777777777")).toMatchObject(scope);
+  recordTurnInput(lookup, worker, { kind: "operator" }, true, false);
+  expect(await rotate("conversation_88888888-8888-4888-8888-888888888888")).toBeNull();
 });
 
 test("an earlier member-bound rotation keeps its persisted restriction across human input", async () => {

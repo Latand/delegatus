@@ -236,9 +236,15 @@ byte-identical (§8). Differences, all only in loop mode:
   `input.tool_guidance` is non-null (I4).
 - `<tool_results>` follows from round 2: a JSON array, one entry per call so
   far, in round order and in each round's item order:
-  `{round, tool, arguments | page_of, status, output, truncated, next_cursor?, audience?, code?}`.
+  `{round, tool, arguments | page_of, status, output, truncated, next_cursor?, audience?, code?, reason_code?, reason_text?}`.
   `call_id`, `effect`, `delivered`, `replayed` and `calls_remaining` stay out:
-  the model needs none of them.
+  the model needs none of them. `reason_code` (a lowercase code such as
+  `moderation_unavailable`, `target_is_admin`, `bot_lacks_rights`,
+  `self_target` or `not_member`) and `reason_text` (the platform's own text,
+  at most 1000 characters) are optional on the service's result and pass
+  through as sent; a malformed value is dropped. The actions paragraph tells
+  the model to give a failed action's reason only from them and, without a
+  `reason_code`, to say the reason is unknown.
 - The first frame paragraph names `<tool_guidance>` and `<tool_results>` among
   the sections that are data written by other people. All sections keep the
   `<` → `<` escape (`prompt.ts:2`).

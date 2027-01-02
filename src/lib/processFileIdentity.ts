@@ -57,20 +57,37 @@ export function identitiesInUse(processes: Iterable<ProcessFiles>): Set<string> 
   return found;
 }
 
+/** Keep a parent path once, even in a directory with thousands of siblings.
+ * Pop basenames in the same order as the original depth-first inspection. */
+export class PendingTree {
+  private readonly stack: { parent: string; names: string[] }[] = [];
+
+  push(parent: string, names: string[]) {
+    if (names.length) this.stack.push({ parent, names });
+  }
+
+  next() {
+    const frame = this.stack.at(-1);
+    if (!frame) return undefined;
+    const name = frame.names.pop()!;
+    if (!frame.names.length) this.stack.pop();
+    return path.join(frame.parent, name);
+  }
+}
+
 /** Whether a tree (or a single file) holds something these identities name.
  * A directory matches by identity alone. A file with a second hard link is
  * matched only through a directory above it, which the path walk records:
  * package caches link one file into many trees, and its identity alone may
  * name another of those links. Over the limit, the tree counts as held. */
 export function treeHoldsIdentity(tree: string, identities: ReadonlySet<string>, limit: number): boolean {
-  const pending = [tree];
+  const pending = new PendingTree();
   let visited = 0;
-  while (pending.length) {
-    const current = pending.pop()!;
+  for (let current: string | undefined = tree; current !== undefined; current = pending.next()) {
     if (++visited > limit) return true;
     const stat = fs.lstatSync(current, { bigint: true });
     if ((stat.isDirectory() || Number(stat.nlink) === 1) && identities.has(identityOf(stat))) return true;
-    if (stat.isDirectory()) for (const name of fs.readdirSync(current)) pending.push(path.join(current, name));
+    if (stat.isDirectory()) pending.push(current, fs.readdirSync(current));
   }
   return false;
 }

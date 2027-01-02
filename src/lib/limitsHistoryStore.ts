@@ -1,13 +1,15 @@
 import fs from "node:fs";
 
 import { statePath } from "@/lib/configDir";
-import { clampPercent, type WindowKey } from "@/lib/burndown";
+import { storedSample, type WindowKey } from "@/lib/burndown";
 import { FileTransactionBusyError } from "@/lib/state/fileTransaction";
 import { KeyedRows, type KeyedRowsView } from "@/lib/state/keyedRows";
 import type { DocumentRow } from "@/lib/state/legacyDocumentStore";
 import { legacyDatabasePath } from "@/lib/state/legacyImport";
 import { smallStore } from "@/lib/state/smallStore";
-import type { EngineLimits, LimitSample, LimitsSource, LimitWindow } from "@/lib/types";
+import type { EngineLimits, LimitsSource, LimitWindow, StoredLimitSample } from "@/lib/types";
+
+type LimitSample = StoredLimitSample;
 
 /** Forward poll history for the burndown chart. Claude quota is a live-only
     snapshot with no transcript record, so its curve can only be built by
@@ -82,8 +84,17 @@ function isSample(value: unknown): value is LimitSample {
   return typeof s.t === "number" && Number.isFinite(s.t) && typeof s.remaining === "number" && Number.isFinite(s.remaining);
 }
 
+/** A stored sample keeps its reset moment only when it is a finite number, or null for no open window. */
+function sampleOf(value: LimitSample): LimitSample {
+  const { resetsAt } = value as { resetsAt?: unknown };
+  if (resetsAt === undefined || resetsAt === null) return value;
+  return typeof resetsAt === "number" && Number.isFinite(resetsAt)
+    ? value
+    : { t: value.t, remaining: value.remaining };
+}
+
 function samplesOf(value: unknown): LimitSample[] {
-  return Array.isArray(value) ? value.filter(isSample) : [];
+  return Array.isArray(value) ? value.filter(isSample).map(sampleOf) : [];
 }
 
 /** The legacy file as its reader always read it: an unrecognized file is an
@@ -96,12 +107,12 @@ function normalizeHistory(value: unknown): HistoryFile {
   const series: Record<string, LimitSample[]> = {};
   const unattributedCodexSeries: Record<string, LimitSample[]> = {};
   for (const [key, entry] of Object.entries(raw.unattributedCodexSeries ?? {})) {
-    if (key.startsWith("codex|") && Array.isArray(entry)) unattributedCodexSeries[key] = entry.filter(isSample);
+    if (key.startsWith("codex|") && Array.isArray(entry)) unattributedCodexSeries[key] = samplesOf(entry);
   }
   for (const [key, entry] of Object.entries(raw.series)) {
     if (!Array.isArray(entry)) continue;
     const target = key.startsWith("codex|") && raw.codexAttributionVersion !== 1 ? unattributedCodexSeries : series;
-    target[key] = entry.filter(isSample);
+    target[key] = samplesOf(entry);
   }
   return { version: 1, codexAttributionVersion: 1, unattributedCodexSeries,
     since: typeof raw.since === "string" ? raw.since : null, series };
@@ -360,7 +371,9 @@ export function recordLimitSamples(engine: EngineName, entries: readonly { accou
   for (const { accountId, limits, source } of entries) for (const window of WINDOWS) {
     const win = limits[window];
     if (!win || !Number.isFinite(win.usedPercent) || !recordable(engine, win, source)) continue;
-    candidates.push({ key: seriesKey(engine, accountId, window), sample: { t: nowS, remaining: clampPercent(100 - win.usedPercent) } });
+    // The reset moment names the window this reading belongs to, so the chart
+    // can rebuild past 5-hour windows without guessing from level jumps.
+    candidates.push({ key: seriesKey(engine, accountId, window), sample: storedSample(nowS, win) });
   }
   if (!candidates.length) return;
   const filePath = limitsHistoryPath();

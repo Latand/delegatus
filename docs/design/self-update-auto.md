@@ -175,12 +175,23 @@ under the state directory, `/proc`, and anonymous GitHub reads.
 
 ### 1.1 The target
 
-The target is the tip the check found, and only when the relation is `behind`
-(the installed revision is an ancestor of the tip). `diverged` and `ahead` are
-left alone (§8). The automatic path never walks back to an older green commit
-when the tip is not green. The next merge on top gets a verdict of its own,
-and with `strict` protection its pull request's checks ran on a tree that
-already contains the earlier commit.
+The target is the newest revision of the tracked branch that is green under
+this section's policy, found by the check while automatic updates are on, and
+only when the relation is `behind` (the installed revision is an ancestor of
+the tip). `diverged` and `ahead` are left alone (§8).
+
+Until 2026-11-22 the automatic path never walked back to an older green
+commit when the tip was not green, so one red merge stopped every update. The
+owner asked for the newest commit whose CI passed instead. The check now walks
+first-parent revisions from the tip back, at most `GREEN_SCAN_LIMIT` (8), and
+judges each through the persisted verdicts of §4 (`autoGreen`): red, pending
+and not-yet-due revisions are skipped, a verdict GitHub could not give stops
+the walk, and a revision that would drop installed history is never reached.
+The result is `autoTarget` in the check slice (`src/lib/selfUpdate/checkState.ts`);
+with none green there is no target, nothing is held, and the switch stays on.
+A managed install additionally requires the target's artifact evidence. The
+Update button uses the same walk under its own required-check policy
+(`self-update.md`), so the two can offer different revisions.
 
 ### Exact post-merge runtime evidence
 
@@ -190,9 +201,21 @@ merged commit and requires a successful `runtime-gate` from the matching
 GitHub Actions push workflow and check suite for that exact SHA. Branch
 protection must require that gate from GitHub Actions. Missing, running,
 failed, skipped or cancelled evidence keeps the update waiting or refused.
+A queued, running or cancelled repeat leaves an earlier success in force.
 An older running updater still needs an equal-tree PR to install this change;
 this rule takes effect after that updater is replaced. Cancelled main runs can
 leave their commits ineligible; a newer green tip may be used instead.
+
+### Repeats of a required check
+
+The deploy tool, the Update button and automatic updates share one rule. For
+one commit and one required check (an app's check runs by name, or a commit
+status context), only a success or a failure decides, and the newest of those
+wins. Cancelled, skipped and neutral results decide nothing, so a required
+check that never succeeded stays `pending`. An unfinished repeat hides neither
+an earlier success nor a failure that came after one; a check that has only
+failed shows `pending` while its retry runs. Optional checks keep the newest
+result, and skipped and neutral pass there.
 
 ### 1.2 Which checks vouch for the target
 
@@ -850,7 +873,7 @@ that from the dialog.
    holding only the fields read, with no logins, emails or avatars. Cases:
    merged, equal tree, all green → `green`; a head with no statuses (combined
    `pending`) but green check runs → `green`; a red non-required check →
-   `red` naming it; skipped and neutral pass; one in progress → `pending`,
+   `red` naming it; skipped and neutral pass when optional; one in progress → `pending`,
    and 90 minutes after the first read → `checks-timeout`; a required context
    absent → `pending`; no merged pull request → `no-pull-request`; a
    `merge_commit_sha` for another commit → `no-pull-request`; different trees

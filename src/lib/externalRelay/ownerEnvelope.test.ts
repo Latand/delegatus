@@ -94,7 +94,8 @@ for (const mode of ["fresh", "reply", "continuation"] as const)
 test(`incident-sized ${mode} owner claim delivers recent history and memory within the envelope`, () => {
   const r = incidentClaim(mode === "reply", true, true);
   r.input.instructions = "s".repeat(2000);
-  r.input.owner_instructions = "o".repeat(9000);
+  // Sized under the fixed owner text, which includes the seat list and the seat-choice and addressing steps.
+  r.input.owner_instructions = "o".repeat(7000);
   const owner = ownerTierFor(target, r)!;
   const prior = r.input.conversation.slice(0, -1).map(row => row.id);
   const prepared = mode === "continuation"
@@ -344,8 +345,8 @@ for (const mode of ["fresh", "resumed"] as const) {
   test(`${mode} ${kind} requested middle fact takes priority over optional inbound suffix`, () => {
     // The terminal review's four-case probe. Full direct quote/report fits
     // without the unrelated suffix, including its middle requested field.
-    const text = kind === "report" ? "я".repeat(6500) + " REQUESTED_FIELD=amber " + "ю".repeat(6500)
-      : "я".repeat(5750) + " REQUESTED_FIELD=amber " + "ю".repeat(5750);
+    const text = kind === "report" ? "я".repeat(5800) + " REQUESTED_FIELD=amber " + "ю".repeat(5800)
+      : "я".repeat(5400) + " REQUESTED_FIELD=amber " + "ю".repeat(5400);
     const r = request(kind === "direct" ? text : "Short quoted report");
     r.input.conversation[1]!.text = "What is REQUESTED_FIELD?";
     if (kind === "direct") r.input.instructions += "s".repeat(1100);
@@ -637,6 +638,31 @@ test(`${mode} near-limit owner request fits the context fallback with its clock`
   expect(dispatchedPrompt).toContain(relayClockSection(clock));
   expect(section(dispatchedPrompt, "owner_clock")).toMatchObject({ time_zone: "Europe/Kyiv", utc_offset: "UTC+2", now_local: "2026-01-20T15:45:10+02:00" });
   expect(fs.readFileSync(section(dispatchedPrompt, "relay_context_file") as string, "utf8")).toBe(prepared.context!);
+});
+
+test("publication records leave the envelope for the context file before they refuse a near-limit request", async () => {
+  const r = request();
+  r.input.conversation.at(-1)!.text = "я".repeat(15400);
+  const publication = { message_id: "form", relation: "replied_to" as const, kind: "decision_form" as const, project: { key: "project-b", name: "Orchard" },
+    task_id: "task-orchard", source_seat: null, pipeline_id: null, review_id: "pr_orchard", state: "open" as const,
+    pr: { number: 27, url: `https://github.com/example/orchard/pull/27?${"x".repeat(900)}`, state: null }, link: null, checked_revision: null };
+  const owner = { ...ownerTierFor(target, r)!, publications: [publication] };
+  const prepared = prepareOwnerPrompt(r, owner, 1);
+  const directory = path.join(root, "near-limit-publications");
+  fs.mkdirSync(directory, { recursive: true, mode: 0o700 });
+  let dispatched = "";
+  const done = await runOwnerAgent({ request: r, owner, target: { ...target }, accountId: null, hardCapMs: 2000,
+    preparedPrompt: prepared, contextDirectory: directory, onConversation: () => {}, ports: {
+      launch: async body => { dispatched = String(body.prompt);
+        return { status: 202, body: { conversationId: "conversation_near_limit_publications", initialMessage: "delivered" } }; },
+      observe: async () => ({ state: "ended", finalText: relayReply("done") }), stop: async () => {}, pollMs: 1,
+    } }).done;
+  expect(done.status).toBe("done");
+  assertStructuredTextEnvelope(dispatched);
+  expect(section(dispatched, "owner_request")).toEqual({ message_id: owner.messageId, text: owner.text, request_text: null });
+  expect(dispatched).not.toContain("pr_orchard");
+  const context = fs.readFileSync(section(dispatched, "relay_context_file") as string, "utf8");
+  expect(section(context, "delegatus_publications")).toEqual([publication]);
 });
 
 for (const mode of ["fresh", "resumed"] as const)

@@ -126,6 +126,7 @@ function fixture(engine: "codex" | "claude" = "codex") {
         ppidMap: () => new Map([[processRef.pid + 1, processRef.pid]]), processGroupId: () => null,
         signal: pid => { signals.push(pid); alive.delete(pid); beforeSignal?.(); }, sleep: async () => {} }),
     refreshCurrentProjection: async () => {},
+    settleKilledStructuredSpawnReceipts: async () => {},
   };
   const terminate = (recovery: typeof ref & { launchId?: string } = ref) => productionTermination(deps)(conversationId, key, idle, authority, recovery);
   const retire = () => productionTermination(deps)(conversationId, key, idle, authority);
@@ -359,6 +360,35 @@ test.each(["idle", "earlier output", "newer output", "same timestamp output", "u
       expect(await f.terminate(recovery)).toBe(shouldStop);
       expect(f.signals).toEqual(shouldStop ? [987001, 987002] : []);
     }
+  },
+);
+
+test.each(["idle", "missing launch", "changed attempt launch", "answered wait", "stage retry", "newer output", "different terminal",
+  "other engine", "output after proof", "completed"] as const)(
+  "a running typed refusal admits only its recorded launch's idle stop at actuation (%s)", async state => {
+    const f = fixture();
+    const text = "Synthetic provider refusal";
+    const condition = classifyProviderCondition("codex", "cyber_policy", text);
+    Object.assign(f.attempt.providerWait!, { condition, text });
+    f.attempt.providerRecoveries = [{ action: "wait", condition, at: new Date(cut + 1).toISOString(), summary: `waiting for ${condition.label}` }];
+    fs.writeFileSync(f.transcript, JSON.stringify({ type: "event_msg", timestamp: new Date(cut).toISOString(),
+      payload: { type: "task_complete", error: { message: text, codex_error_info: state === "different terminal" ? "other" : "cyber_policy" } } }) + "\n");
+    const output = { type: "agent_message", message: "Synthetic output" };
+    if (state === "newer output") f.append(output);
+    if (state === "changed attempt launch") f.attempt.launchId = "replacement-launch";
+    if (state === "answered wait") f.attempt.providerWait!.actionAt = new Date(cut + 1).toISOString();
+    if (state === "stage retry") f.attempt.providerWait!.stageRetry = { controlGeneration: ref.controlGeneration, detail: "retry" };
+    if (state === "other engine") f.attempt.effectiveRole = { ...f.attempt.effectiveRole, engine: "claude" };
+    if (state === "completed") f.attempt.completedAt = new Date(cut + 1).toISOString();
+    const status = f.deps.client.operationStatus;
+    f.deps.client.operationStatus = async () => {
+      if (state === "output after proof") f.append(output);
+      return status();
+    };
+    const recovery = state === "missing launch" ? ref : { ...ref, launchId: "launch-fixture" };
+    const shouldStop = state === "idle";
+    expect(await f.terminate(recovery)).toBe(shouldStop);
+    expect(f.signals).toEqual(shouldStop ? [987001, 987002] : []);
   },
 );
 

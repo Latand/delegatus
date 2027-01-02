@@ -92,12 +92,10 @@ normalized title/prompt/project text inside SQLite. Prompt text stays out of
 JavaScript on a warm query. Only matching entries reach cursor pagination and
 page-sized filesystem stats.
 
-The cache retains up to 50,000 entries and 512 MiB of accounted payload, evicting
-the oldest eligible hydration records. During a sweep, a temporary path table
-protects identities not yet visited, so inserting an early miss cannot evict a
-later hit. The database file has a 262,144-page ceiling (1 GiB with 4 KiB pages);
-SQLite also owns its WAL and shared-memory companions. A batch matches before
-eviction, so exceeding a cache limit keeps results complete. One global owner
+The cache retains up to 100,000 entries and 1.5 GiB of accounted payload; see
+"The search cache stops rewriting itself" below for what happens above that.
+The database file has a 524,288-page ceiling (2 GiB with 4 KiB pages);
+SQLite also owns its WAL and shared-memory companions. One global owner
 per state directory serializes up to 64 admitted searches. A queued request
 can cancel before dispatch; active cancellation closes its reads before
 returning. Foreground search, including queue time, has an 11-second deadline;
@@ -173,3 +171,104 @@ active cancellation, async SQLite admission, concurrent generation replacement,
 failed initialization, unknown schemas, and real-process restart with retained
 text and an enforced entry ceiling. Query-plan assertions cover singleton and
 multi-value path binds, including duplicates, and the eviction index.
+
+## Search answers inside one control attempt, 2026-12-22
+
+`list_conversations` with a query failed after 29.75 seconds with "attempt
+timed out" while other tools answered. The control client gives each attempt
+15 seconds and 30 seconds in all. In a day and a half of service logs a catalog
+scan took 14.9 seconds at the median and 21.9 at p95, and a new conversation
+starts one. A read waited for up to two scans before it searched.
+
+Phases of one read over a synthetic catalog, with a 15-second scan (ms):
+
+| Phase | 8,000 conversations | 30,000 conversations |
+| --- | ---: | ---: |
+| Catalog refresh, nothing new | 0–1 | 0–1 |
+| Catalog refresh, one new conversation | 15,007 | 15,008 |
+| Selection by project and ownership | 7–9 | 20–30 |
+| Text search, prepared projection | 84–116 | 289–384 |
+| Text search, empty projection | 1,381 | 3,720 |
+| Page and titles | 0–9 | 0–7 |
+
+An empty first answer sent a second read that validated the project and waited
+for the refresh again.
+
+A search now waits two seconds for the refresh, answers from the last completed
+catalog and says `catalogRefreshing: true`; the scan runs on for the next read.
+It then matches newest first for at most six seconds, queue and writer lock
+included. If time runs out it returns the matches found with `partial: true`
+and a cursor, even for an empty page. The cursor keeps the paths still to be
+read; each continuation examines at least one batch once its turn comes, under
+the permissions and catalog of that moment. The control client sends the end of
+its attempt in `x-llv-read-deadline` with a query only, which shortens both
+limits. `projectTotal` replaces the validation read.
+
+A list without a query is unchanged, over MCP and in the browser: it waits for
+the refresh, and the control client retries once inside its 30 seconds. A scan
+that ends within that budget yields the complete list. A longer wait still
+fails as before; the 8,000-conversation fixture above, where conversations keep
+starting, failed after 29.75 seconds.
+
+| MCP call, conversations keep starting | Before | After |
+| --- | ---: | ---: |
+| Query, 8,000 conversations | 29.75 s, failed | 3.31–3.89 s |
+| Query, 30,000 conversations | 29.75 s, failed | 3.35–3.88 s |
+
+The rows cover an idle event loop and one blocked 40% of the time, over
+the same corpus and scan length. Every failed call used two attempts; every
+answer after the change used one.
+
+## The search cache stops rewriting itself, 2026-12-23
+
+Production's catalog had grown to 31,569 conversations with about 685 MB of
+text, above the former 512 MiB limit. Preparation runs in searches of 24 rows,
+and only those 24 were protected from eviction, so each pass evicted rows that
+it or the next pass needed and wrote them again: about 370 GB a day.
+
+The limits are now 100,000 entries, 1.5 GiB of text and 2 GiB of pages, and a
+catalog above them no longer cycles. A pass goes through the catalog newest
+first and is the only one that evicts: first conversations that left the
+catalog, then ones older than the row being stored. A row that finds no room is
+matched from its transcript and not written. A search stores a missing row only
+while there is room. Preparation also leaves the title and project of a valid
+row alone; it used to put the catalog's values back over the registry titles
+that every search then wrote again.
+
+Measured at 1/16 of the production size, transcripts of 12–34 KB, three rounds
+of base and candidate in turn on one machine (load1 7.5–16). Rows and bytes are
+per pass and equal in all rounds; bytes are all `write` calls of the process,
+WAL and checkpoints included; times are medians. "Same limit" is the former
+code with the new limit, to separate the two changes.
+
+| Catalog, unchanged since the last pass | Rows written | Rows evicted | MB written | Pass, ms | Full search, ms |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 1,200 rows, fits both limits: before | 0 | 0 | 0 | 7 | 56 |
+| 1,200 rows: after | 0 | 0 | 0 | 6 | 49 |
+| 1,973 rows, today's proportion: before | 1,973 | 1,973 | 106 | 1,331 | 470 |
+| 1,973 rows: after | 0 | 0 | 0 | 11 | 91 |
+| 5,600 rows, a third above the new limit: before | 5,600 | 5,600 | 302 | 3,640 | 3,089 |
+| 5,600 rows: before, same limit | 5,600 | 5,600 | 306 | 3,923 | 1,146 |
+| 5,600 rows: after | 0 | 0 | 0.03 | 506 | 693 |
+
+A pass that found 33 new or changed conversations above the limit wrote 33
+rows, evicted 31 and wrote 2.4 MB; the former code with the same limit wrote
+5,574 rows and 313 MB.
+
+An existing file is kept as it is: no schema change and no rebuild. The first
+pass adds the conversations that are missing, and the file grows with the
+catalog.
+
+An earlier release allows 262,144 pages (1 GiB). While the file is well below
+that, it opens the file and trims it to its own limit. It stores new rows before
+it trims, so once the file is at or near 1 GiB, or above it, every search or
+pass that has to store a new conversation fails with `SQLiteError: database or
+disk is full`, and the file is never trimmed. Before starting an earlier release
+with such a file, stop the service and remove `conversation-search-v1.sqlite`
+from the state directory together with its `-wal` and `-shm` files. The cache
+holds only text derived from transcripts and rebuilds itself.
+
+Checked with the real limits of both releases, 24 new conversations and files of
+280,270 and 262,139 pages without free ones: every search and pass of the earlier
+release failed with that error. After the removal the same search returned all 24
+matches, and a pass over the catalog completed.

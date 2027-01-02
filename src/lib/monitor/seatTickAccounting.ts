@@ -2,7 +2,7 @@ import { validFormPage } from "./seatTickForms";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import { initializeStateCollections, SqliteStateCollection } from "@/lib/state/sqliteStateStore";
-import { seatTickWakeCommit } from "./seatTick";
+import { seatTickSignalVersion, seatTickWakeCommit, visibleAgendaVersions } from "./seatTick";
 import type { SeatChildrenAnchor } from "@/lib/agent/registry";
 import { emptySeatTickState, SEAT_TICK_RETIRED_WAKE_LIMIT, type SeatTickChildInput, type SeatTickProjectState, type SeatTickOutstandingWake, type SeatTickRetiredWake, type SeatTickRetirementReason } from "./types";
 import { emptyLedgerCursor, type LedgerCursor, type LedgerOutcome } from "./seatTickChildLedger";
@@ -12,7 +12,7 @@ type Base = { key: string; schemaVersion: 1; project: string };
     not changed is not read again, and one that could not be read keeps saying
     so until it changes. */
 type OwnerScan = { identity: string; gap: boolean };
-export type AccountingProject = Base & { kind: "project"; revision: number; sequence: number; catchUpPollThrough?: number | null; ownerScan?: OwnerScan; state: SeatTickProjectState; migration: "ready" | "pending" | "unknown"; gap: string | null };
+export type AccountingProject = Base & { kind: "project"; revision: number; sequence: number; /** Written by older versions only; nothing reads it. */ catchUpPollThrough?: number | null; ownerScan?: OwnerScan; state: SeatTickProjectState; migration: "ready" | "pending" | "unknown"; gap: string | null };
 /** A seat that owns children: the active one and every predecessor the seat
     file records. `after` is where its discovery sweep stands, and `pollKey`
     its ticket in the owner queue, so discovery can move the ticket without a
@@ -31,7 +31,17 @@ export type AccountingChild = Base & { kind: "child"; identity: string; rowKey: 
       under a seat two rotations ago, which is how the same child reached one
       wake twice, as failed and as finished. */
   harvestedEpoch?: number };
-export type AccountingSource = Base & { kind: "source"; identity: string; child: string; engine: string; generation: string; legacyBoundary?: { identity: string; bytes: number }; cursor: LedgerCursor };
+export type AccountingSource = Base & { kind: "source"; identity: string; child: string; engine: string; generation: string; legacyBoundary?: { identity: string; bytes: number }; cursor: LedgerCursor;
+  /** One delivered predecessor warning for this generation's missing ledger. */
+  missingShown?: string };
+
+export function missingLedgerWarning(source: AccountingSource, title: string) {
+  return {
+    id: `child-ledger:missing:${source.identity}`, actionable: true,
+    episode: JSON.stringify([source.cursor.identity, source.cursor.gap]),
+    label: `${title} — spawned child's event ledger has incomplete evidence (ledger-missing), generation ${source.generation}`,
+  };
+}
 export type AccountingOutcome = Base & { kind: "outcome"; identity: string; child: string; tuple: string[]; input: SeatTickChildInput; status: "owed" | "acknowledged"; landingKey: string | null; readyKey: string; gap: string | null };
 type Ticket = Base & { kind: "poll" | "ready" | "owner-poll" | "running"; target: string };
 /** Where a ticket enters its queue (#1465). The queues are FIFO by sequence;
@@ -105,6 +115,7 @@ function decodeAccountingRow(raw: unknown): AccountingRow | null {
       if (state.wakeDecidedSince !== undefined && state.wakeDecidedSince !== null
         && (typeof state.wakeDecidedSince !== "string" || !Number.isFinite(Date.parse(state.wakeDecidedSince)))) return null;
       if (state.quotaAlarmPending !== undefined && typeof state.quotaAlarmPending !== "boolean") return null;
+      if (state.lateLaunchAlarm !== undefined && typeof state.lateLaunchAlarm !== "boolean") return null;
       if (state.checkErrorAlarmPending !== undefined && typeof state.checkErrorAlarmPending !== "boolean") return null;
       if (state.checkErrorAlarmVersion !== undefined && (!Number.isSafeInteger(state.checkErrorAlarmVersion) || state.checkErrorAlarmVersion < 0)) return null;
       if (state.catchUpProgress !== undefined && state.catchUpProgress !== null) {
@@ -133,6 +144,8 @@ function decodeAccountingRow(raw: unknown): AccountingRow | null {
       if (state.announcedDeploys !== undefined && (!Array.isArray(state.announcedDeploys) || !state.announcedDeploys.every(string))) return null;
       /* Absent on every row written before #2030; absent shows the note again. */
       if (state.noteShown !== undefined && state.noteShown !== null && !string(state.noteShown)) return null;
+      /* Absent shows the operator's orders whole again. */
+      if (state.ordersShown !== undefined && !string(state.ordersShown)) return null;
       /* Absent on every row written before reported stalls; absent keeps every
          stall ahead of the unstarted tasks. */
       if (state.reportedStalls !== undefined && (!Array.isArray(state.reportedStalls) || !state.reportedStalls.every(string))) return null;
@@ -162,6 +175,7 @@ function decodeAccountingRow(raw: unknown): AccountingRow | null {
           || (wake.commit.announcedDeploys !== undefined
             && (!Array.isArray(wake.commit.announcedDeploys) || !wake.commit.announcedDeploys.every(string)))
           || (wake.commit.noteShown !== undefined && wake.commit.noteShown !== null && !string(wake.commit.noteShown))
+          || (wake.commit.ordersShown !== undefined && !string(wake.commit.ordersShown))
           || (wake.commit.reportedStalls !== undefined
             && (!Array.isArray(wake.commit.reportedStalls) || !wake.commit.reportedStalls.every(string)))
           || (wake.preparedAt !== undefined && !string(wake.preparedAt))) return false;
@@ -220,7 +234,7 @@ function decodeAccountingRow(raw: unknown): AccountingRow | null {
       && (row.resolvedGeneration === undefined || nullableString(row.resolvedGeneration))
       && (row.harvestedEpoch === undefined || integer(row.harvestedEpoch))
       ? { ...row, pollKey: row.pollKey ?? null } : null;
-    case "source": return string(row.identity) && string(row.child) && string(row.engine) && string(row.generation)
+    case "source": return (row.missingShown === undefined || string(row.missingShown)) && string(row.identity) && string(row.child) && string(row.engine) && string(row.generation)
       && row.cursor && integer(row.cursor.offset) && integer(row.cursor.seq) && integer(row.cursor.settledThrough)
       && integer(row.cursor.initialSize) && nullableString(row.cursor.identity) && nullableString(row.cursor.activeTurn)
       && nullableString(row.cursor.gap) && typeof row.cursor.atEnd === "boolean" ? row : null;
@@ -281,18 +295,6 @@ export class SeatTickAccounting {
     const row = this.get(key("project", this.project));
     if (row && row.kind !== "project") throw new Error("invalid project accounting row");
     return row;
-  }
-  /** Freeze the child tickets visible to one outage recovery. Tickets created
-      by successful polls move beyond this sequence, so later passes cover each
-      known child once while a cut ledger can still return at the priority head. */
-  beginCatchUpPoll(): number {
-    return this.mutate((_tx, row) => {
-      row.catchUpPollThrough ??= row.sequence;
-      return row.catchUpPollThrough;
-    });
-  }
-  endCatchUpPoll(): void {
-    this.mutate((_tx, row) => { row.catchUpPollThrough = null; });
   }
   page(kind: AccountingRow["kind"], limit: number, after?: string): AccountingRow[] {
     const prefix = key(kind, this.project);
@@ -581,7 +583,14 @@ export class SeatTickAccounting {
         tx.put({ ...this.base("outcome", identity), kind: "outcome", identity, child: child.key, tuple, input, status: "owed", landingKey: null, readyKey,
           gap: legacy && (endOffset === null || !source?.legacyBoundary || endOffset <= source.legacyBoundary.bytes) ? "legacy-delivery-ambiguous" : null });
       }
-      if (source) tx.put(source);
+      if (source) {
+        // Settlement can land between the poll's read and this transaction.
+        // Keep its receipt only while the same ledger is still missing.
+        const current = source.cursor.gap === "ledger-missing" ? tx.get(source.key) : null;
+        source.missingShown = current?.kind === "source" && current.cursor.identity === source.cursor.identity
+          ? current.missingShown : undefined;
+        tx.put(source);
+      }
       this.trackRunning(tx, row, child);
       tx.delete(child.pollKey!);
       child.pollKey = this.ticket(tx, row, "poll", child.key, position);
@@ -643,14 +652,16 @@ export class SeatTickAccounting {
       return outcome.status === "owed" && !outcome.gap ? [outcome] : [];
     });
   }
-  defer(outcome: AccountingOutcome): void {
+  /** Move owed outcomes to the tail of the ready queue, still owed. */
+  defer(...outcomes: AccountingOutcome[]): void {
     this.mutate((tx, row) => {
-      const held = tx.get(outcome.key);
-      if (!held || held.kind !== "outcome" || held.status !== "owed" || held.readyKey !== outcome.readyKey) return;
-      tx.delete(held.readyKey);
-      held.readyKey = key("ready", this.project, String(row.sequence + 1).padStart(16, "0"));
-      this.ticket(tx, row, "ready", held.key);
-      tx.put(held);
+      for (const outcome of outcomes) {
+        const held = tx.get(outcome.key);
+        if (!held || held.kind !== "outcome" || held.status !== "owed" || held.readyKey !== outcome.readyKey) continue;
+        tx.delete(held.readyKey);
+        held.readyKey = this.ticket(tx, row, "ready", held.key);
+        tx.put(held);
+      }
     });
   }
   /** Freeze the attempt on the row, or refuse without touching it: a refusal
@@ -860,6 +871,19 @@ export class SeatTickAccounting {
         const child = tx.get(outcome.child);
         if (child?.kind === "child" && (child.harvestedEpoch ?? -1) < wake.seatEpoch) {
           tx.put({ ...child, harvestedEpoch: wake.seatEpoch });
+        }
+      }
+      // Bind a visible warning to its source in the same transaction as the
+      // landing. The ordinary item history can roll over before its next poll.
+      if (disposition === "landed" && wake.commit.itemsShown?.some(version => version.startsWith("child-ledger:missing:"))) {
+        for (const version of visibleAgendaVersions(row.state, wake.commit)) {
+          const match = /^child-ledger:missing:([a-f0-9]{64})@/.exec(version);
+          if (!match) continue;
+          const source = tx.get(key("source", this.project, match[1]!));
+          if (source?.kind === "source" && source.cursor.gap === "ledger-missing"
+            && seatTickSignalVersion(missingLedgerWarning(source, ""), null) === version) {
+            tx.put({ ...source, missingShown: version });
+          }
         }
       }
       const current = disposition === "landed" ? seatTickWakeCommit(row.state, wake.commit, Date.parse(state.lastWakeAt!), reachedAt) : row.state;

@@ -172,7 +172,7 @@ async function fixture(trigger: "resume" | "takeover" | "retry-stage" | "followi
         await holder.release();
       }
       expect(failure).toBeInstanceOf(Error);
-      expect((failure as Error).message).toBe(FAILURE);
+      expect((failure as Error).message).toStartWith(`${FAILURE}; holder=migration.stop.sweep pid=`);
       const cleanupEvidence = { refused: withheldIdentity ? [{ identity: withheldIdentity, engine: false }] : [],
         startWithheld: withheldIdentity ? [withheldIdentity] : [],
         ...(outcome === "cleanup-incomplete" ? captureStructuredSetupCleanupTree([withheldIdentity!]) : {}),
@@ -769,6 +769,7 @@ test.each([
     Object.assign(attempt, { launchId: active.launchId, conversationId: active.conversationId, spawnCalls: 1, error: failure });
     if (delivery === "unbound-reservation") Object.assign(attempt, { launchId: null, conversationId: null });
     lane.runs[0]!.attempts.push(attempt);
+    delete lane.stages[0]!.effort; // Taken from the role table, not named.
     lane.state = "needs_decision"; lane.stateDetail = failure; lane.cursor!.state = "spawning";
     savePipelines([lane]);
     expect(f.registry.conversation(active.conversationId)).toBeNull();
@@ -880,9 +881,12 @@ test.each([
         expect((await sdk.retry(true, "custody-stale-launch")).isError).toBe(true);
         expect(f.row().runs[0]!.attempts).toHaveLength(3);
       }
+      /* Nothing of the cut launch ran, so its retry is a fresh start: it reads the role table. */
+      const planned = f.h.ports.roleLookup!;
+      f.h.ports.roleLookup = (...args) => ({ ...planned(...args)!, effort: "low" });
       await tickPipelines([], f.h.ports);
       await tickPipelines([], f.h.ports);
-      expect(f.row().runs[0]!.attempts.at(-1)).toMatchObject({ n: 3, state: "running" });
+      expect(f.row().runs[0]!.attempts.at(-1)).toMatchObject({ n: 3, state: "running", effectiveRole: { effort: "low" } });
       expect(f.tries()).toBe(2);
     } else {
       expect(answer.isError).toBe(true);

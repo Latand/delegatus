@@ -6,7 +6,8 @@ import { Loader2, Search, X } from "@/components/icons";
 import { useModalLayer } from "@/components/modalLayer";
 import { EngineBadge } from "@/components/EngineMark";
 import { fmtAge } from "@/components/utils";
-import { projectDisplayName } from "@/lib/displayNames";
+import { cachedProjectName } from "@/lib/client/projectNameCache";
+import { projectLabel } from "@/lib/displayNames";
 import { useLocale } from "@/lib/i18n";
 import { snippetSegments } from "@/lib/search/snippet";
 
@@ -17,6 +18,11 @@ interface Props {
   /** Phone layout: the dialog takes the whole viewport and every control is a
       44px target. */
   mobile: boolean;
+  /** What the Overview's field already asked: the palette opens on it, over
+      everyone's messages, as that field reads them. */
+  asked?: string;
+  /** The board's names; a result row carries only its project key. */
+  projectNames?: Readonly<Record<string, string>>;
   onClose: () => void;
   /** Hands the chosen transcript to the shell, which owns navigation. The
       palette deliberately does NOT assign the hash itself: the tab can already
@@ -71,6 +77,8 @@ function Snippet({ snippet }: { snippet: string }) {
   );
 }
 
+const NO_NAMES: Readonly<Record<string, string>> = {};
+
 /**
  * The one global "find my messages" surface (issue #1054).
  *
@@ -80,15 +88,15 @@ function Snippet({ snippet }: { snippet: string }) {
  * selected row straight to the app's existing deep-link resolver — no second
  * navigation mechanism, and the conversation lands ready to continue.
  */
-export function GlobalSearch({ mobile, onClose, onOpen }: Props) {
+export function GlobalSearch({ mobile, asked = "", projectNames = NO_NAMES, onClose, onOpen }: Props) {
   const { t } = useLocale();
   const containerRef = useRef<HTMLDivElement | null>(null);
   const inputRef = useRef<HTMLInputElement | null>(null);
   const listRef = useRef<HTMLDivElement | null>(null);
-  const [query, setQuery] = useState("");
+  const [query, setQuery] = useState(asked);
   /* "My messages" is the primary mode and it resets on every open: a widened
      scope that silently persisted would answer the next question wrongly. */
-  const [mine, setMine] = useState(true);
+  const [mine, setMine] = useState(!asked);
   const speaker = mine ? ("user" as const) : undefined;
   const search = useTranscriptSearch({ query, speaker });
 
@@ -308,7 +316,7 @@ export function GlobalSearch({ mobile, onClose, onOpen }: Props) {
                       className="max-w-[180px] shrink-0 truncate rounded-full border border-border bg-canvas px-2 py-0.5 text-[10.5px] font-semibold text-muted"
                       title={item.project}
                     >
-                      {projectDisplayName(item.project)}
+                      {projectLabel(t, item.project, projectNames[item.project], cachedProjectName(item.project))}
                     </span>
                     <EngineBadge engine={item.engine} className="px-1.5 text-[9px] font-bold" />
                     {item.timestamp === null ? null : (

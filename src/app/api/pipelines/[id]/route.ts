@@ -1,6 +1,7 @@
+import { publicationChallengeFor } from "@/lib/pipelines/publicationGrant";
 import { publicProvisioningPipeline } from "@/lib/pipelines/provisioningRecord";
 import { briefWarningAnswer, briefWarnings } from "@/lib/pipelines/briefWarnings";
-import { assertWorkspaceReadProject, WorkspaceRefusal, workspaceRoute } from "@/lib/team/workspaceRoute";
+import { assertWorkspaceProject, assertWorkspaceReadProject, WorkspaceRefusal, workspaceRoute } from "@/lib/team/workspaceRoute";
 import { NextRequest, NextResponse } from "next/server";
 
 import { recordOperatorRequest } from "@/lib/activity/requestLedger";
@@ -9,10 +10,10 @@ import { agentRegistry } from "@/lib/agent/registry";
 import { directOperatorActivityAuthority, requireOperatorAuthority } from "@/lib/agent/operatorAuthority";
 import { VIEWER_SPAWN_CAPABILITY_HEADER } from "@/lib/agent/spawnPolicy";
 import { OPERATOR_PAUSE_RESUME_ACTOR, type PauseResumeActor } from "@/lib/pauseResumeActor";
-import { revokedSeatPipelineRefusal, SeatRevocationStoreUnavailableError } from "@/lib/orchestrator/seatAuthority";
+import { registryIdentities, revokedSeatPipelineRefusal, SeatRevocationStoreUnavailableError } from "@/lib/orchestrator/seatAuthority";
 import { activeOrchestratorSeats } from "@/lib/orchestrator/seats";
 import { canonicalProject } from "@/lib/projects/aliases";
-import { carryingTaskWorkLinks, pipelineWorkLinks } from "@/lib/forge/resolve";
+import { carryingTaskWorkLinks, pipelineWorkLinks, withBoardPublication } from "@/lib/forge/resolve";
 import type { ResolvedWorkLinks } from "@/lib/forge/workLinks";
 import { requestPipelineTick } from "@/lib/pipelines/controllerSignal";
 import { readPipelineCreationReceipt } from "@/lib/pipelines/creationQueue";
@@ -34,7 +35,7 @@ export const dynamic = "force-dynamic";
 
 const ACTIONS = new Set<PipelineAction>(PIPELINE_ACTIONS);
 
-const CONTROLLER_ACTIONS = new Set<PipelineAction>(["start", "resume", "retry-stage", "skip-stage", "resolve-decision", "continue-review", "accept-head", "retry-merge"]);
+const CONTROLLER_ACTIONS = new Set<PipelineAction>(["start", "resume", "retry-stage", "skip-stage", "resolve-decision", "continue-review", "accept-head", "retry-merge", "set-merge-hold"]);
 
 type PipelineApiError = ApiError & {
   code?: TeamError["code"] | "workspace_forbidden" | "RUNTIME_SWITCH_IN_PROGRESS" | "STAGE_ALREADY_REPORTED" | "ATTEMPT_STARTING" | "RUNTIME_SWITCH_UNAVAILABLE" | PipelineRepoPreflightErrorCode | PipelineGuardErrorCode | "store_busy" | typeof ENGINE_NOT_CONNECTED
@@ -59,7 +60,7 @@ function pipelineControlAdmission(req: NextRequest): { actor: PauseResumeActor }
   if ("error" in caller) return { refusal: NextResponse.json({ error: caller.error }, { status: caller.status ?? 403 }) };
   if (caller.kind === "operator") return { actor: OPERATOR_PAUSE_RESUME_ACTOR };
   try {
-    const revoked = revokedSeatPipelineRefusal(caller.conversationId, id => registry.canonicalConversationId(id as `conversation_${string}`));
+    const revoked = revokedSeatPipelineRefusal(caller.conversationId, registryIdentities);
     if (revoked) return { refusal: NextResponse.json({ error: revoked, code: "orchestrator_seat_revoked" }, { status: 403 }) };
     return { actor: { kind: "agent", conversationId: caller.conversationId, role: null } };
   } catch (error) {
@@ -70,10 +71,14 @@ function pipelineControlAdmission(req: NextRequest): { actor: PauseResumeActor }
   }
 }
 
+function pipelineCallerProven(req: NextRequest) {
+  return Boolean(req.headers.get(VIEWER_SPAWN_CAPABILITY_HEADER)) || directOperatorActivityAuthority(req).ok;
+}
+
 async function workspaceGET(
   req: NextRequest,
   ctx: { params: Promise<{ id: string }> },
-): Promise<NextResponse<{ ok: true; pipeline: Pipeline; revision: string; stageDigests: Record<string, string>; graphDigest: string } | ApiError>> {
+): Promise<NextResponse<{ ok: true; pipeline: Pipeline; publicationRetryChallenge?: string; revision: string; stageDigests: Record<string, string>; graphDigest: string } | ApiError>> {
   const { id } = await ctx.params;
   try {
     let pipeline = getPipeline(id);
@@ -93,9 +98,17 @@ async function workspaceGET(
     /* #1695 C7 and graph slice 1: the digests a guarded graph edit names as
        `expectedStageDigest` — a stage's for override-stage and set-edge, the
        whole plan's for add-stage, remove-stage and reorder-stage. */
-    assertWorkspaceReadProject(req, pipeline.project);
+    const { project } = pipeline;
+    assertWorkspaceReadProject(req, project);
     const warnings = briefWarnings(pipeline);
-    return NextResponse.json({ ok: true, pipeline: publicProvisioningPipeline(pipeline), ...(warnings.length ? { briefWarnings: warnings } : {}), revision: pipelineRevision(pipeline), stageDigests: stageDigests(pipeline.stages), graphDigest: graphDigest(pipeline.stages) });
+    const retrySha = req.nextUrl.searchParams.get("publicationRetrySha") ?? undefined;
+    const publicationRetryChallenge = publicationChallengeFor(pipeline, () => {
+      const admission = pipelineControlAdmission(req);
+      if ("refusal" in admission || !pipelineCallerProven(req) || refuseAnonymous(teamActor(req))) return null;
+      assertWorkspaceProject(req, project);
+      return admission.actor;
+    }, retrySha);
+    return NextResponse.json({ ok: true, pipeline: publicProvisioningPipeline(withBoardPublication(pipeline)), publicationRetryChallenge, ...(warnings.length ? { briefWarnings: warnings } : {}), revision: pipelineRevision(pipeline), stageDigests: stageDigests(pipeline.stages), graphDigest: graphDigest(pipeline.stages) });
   } catch (error) {
     if (error instanceof WorkspaceRefusal) throw error;
     return NextResponse.json({ error: error instanceof Error ? error.message : "pipeline registry unreadable" }, { status: 500 });
@@ -130,7 +143,14 @@ async function workspacePATCH(
     if (!authority.ok) return NextResponse.json({ error: authority.error }, { status: authority.status });
   }
   try {
-    // publish needs its caller only to accept a head whose commit custody was refused.
+    // A replacement summary needs a verified operator or an attributed agent.
+    if (body.action === "publish" && body.prSummary !== undefined && admission.actor.kind === "operator") {
+      const authority = directOperatorActivityAuthority(req);
+      if (!authority.ok) return NextResponse.json({ error: authority.error }, { status: authority.status });
+    }
+    // publish passes the admitted caller; the engine decides what it may accept.
+    // Admission alone names a capability-free local caller the operator, so the
+    // engine also learns whether that is proven: a held publication retry needs it.
     // An omitted capability proves no operator waiver. Capabilities were
     // authenticated above; a capability-free skip needs direct user authority.
     let skipActor = body.action === "skip-stage" && !req.headers.get(VIEWER_SPAWN_CAPABILITY_HEADER) && !directOperatorActivityAuthority(req).ok ? null : admission.actor;
@@ -143,12 +163,15 @@ async function workspacePATCH(
         && registry.canonicalConversationId(seat.conversationId as `conversation_${string}`) === caller);
       if (isSeat) skipActor = { ...skipActor, role: "orchestrator", designatedSeat: true };
     }
-    const actor = body.action === "skip-stage" ? skipActor
-      : body.action === "resolve-decision" || body.action === "continue-review" || body.action === "accept-head" || body.action === "override-stage"
+    const actor = body.action === "set-merge-hold" || body.action === "retry-merge"
+      ? admission.actor.kind === "agent" || directOperatorActivityAuthority(req).ok ? admission.actor : null
+      : body.action === "skip-stage" ? skipActor
+      : body.action === "resolve-decision" || body.action === "retry-stage" || body.action === "continue-review" || body.action === "accept-head" || body.action === "override-stage"
       || body.action === "publish"
       ? admission.actor
       : undefined;
-    const result = await patchPipeline(id, body, undefined, actor, undefined, human.kind === "member" ? human.memberId : undefined);
+    const callerProven = pipelineCallerProven(req);
+    const result = await patchPipeline(id, body, undefined, actor, undefined, human.kind === "member" ? human.memberId : undefined, callerProven);
     if (!result.pipeline) return NextResponse.json({
       error: result.error ?? "could not update pipeline",
       /* A malformed guard names its field without a code: each travels on its own. */
@@ -172,7 +195,7 @@ async function workspacePATCH(
         project: result.pipeline.project,
       });
     }
-    return NextResponse.json({ ok: true, pipeline: publicProvisioningPipeline(result.pipeline), ...briefWarningAnswer(result), revision: pipelineRevision(result.pipeline), ...(result.decisionAnswer ? { decisionAnswer: result.decisionAnswer, replayed: result.replayed } : {}), ...(result.reviewContinuation ? { reviewContinuation: result.reviewContinuation, replayed: result.replayed } : {}), ...(result.reviewAcceptance ? { reviewAcceptance: result.reviewAcceptance, replayed: result.replayed } : {}), ...(result.legacyReviewPreview ? { legacyReviewPreview: result.legacyReviewPreview } : {}), ...(result.legacyReviewConversion ? { legacyReviewConversion: result.legacyReviewConversion, replayed: result.replayed } : {}), ...(result.close ? { close: result.close } : {}), ...(result.graphEdit ? { graphEdit: result.graphEdit } : {}), ...(result.runtimeSwitch !== undefined ? { runtimeSwitch: result.runtimeSwitch, replayed: result.replayed, appliedNow: result.appliedNow } : {}), ...(result.convertedStages?.length ? { convertedStages: result.convertedStages } : {}), ...(result.legacyReview?.length ? { legacyReview: result.legacyReview } : {}), ...(body.action === "attach-link" || body.action === "detach-link" ? {
+    return NextResponse.json({ ok: true, pipeline: publicProvisioningPipeline(withBoardPublication(result.pipeline)), ...briefWarningAnswer(result), revision: pipelineRevision(result.pipeline), ...(result.decisionAnswer ? { decisionAnswer: result.decisionAnswer, replayed: result.replayed } : {}), ...(result.reviewContinuation ? { reviewContinuation: result.reviewContinuation, replayed: result.replayed } : {}), ...(result.reviewAcceptance ? { reviewAcceptance: result.reviewAcceptance, replayed: result.replayed } : {}), ...(result.legacyReviewPreview ? { legacyReviewPreview: result.legacyReviewPreview } : {}), ...(result.legacyReviewConversion ? { legacyReviewConversion: result.legacyReviewConversion, replayed: result.replayed } : {}), ...(result.close ? { close: result.close } : {}), ...(result.graphEdit ? { graphEdit: result.graphEdit } : {}), ...(result.runtimeSwitch !== undefined ? { runtimeSwitch: result.runtimeSwitch, replayed: result.replayed, appliedNow: result.appliedNow } : {}), ...(result.convertedStages?.length ? { convertedStages: result.convertedStages } : {}), ...(result.legacyReview?.length ? { legacyReview: result.legacyReview } : {}), ...(body.action === "attach-link" || body.action === "detach-link" ? {
       workLinks: pipelineWorkLinks(result.pipeline),
       /* The task cards that aggregate this pipeline redraw from the same answer. */
       taskWorkLinks: carryingTaskWorkLinks(result.pipeline, loadTasks(), loadPipelines()),
@@ -199,7 +222,7 @@ async function workspaceDELETE(
   try {
     const result = await patchPipeline(id, { action: "delete" });
     if (!result.pipeline) return NextResponse.json({ error: result.error ?? "could not delete pipeline" }, { status: result.status ?? 400 });
-    return NextResponse.json({ ok: true, pipeline: publicProvisioningPipeline(result.pipeline) });
+    return NextResponse.json({ ok: true, pipeline: publicProvisioningPipeline(withBoardPublication(result.pipeline)) });
   } catch (error) {
     return NextResponse.json({ error: error instanceof Error ? error.message : "could not delete pipeline" }, { status: 500 });
   }

@@ -5,7 +5,7 @@ export type EphemeralAgentEvent =
   | { type: "provider_open"; open: ProviderOpen }
   | { type: "note"; text: string }
   | { type: "tool"; phase: "start" | "done"; tool: string; ok: boolean | null }
-  | { type: "violation"; detail: string };
+  | { type: "violation"; detail: "unexpected Codex item" | "unexpected Claude tools" | "unexpected Claude tool" };
 export function mapAgentLine(
   engine: "claude" | "codex",
   line: string,

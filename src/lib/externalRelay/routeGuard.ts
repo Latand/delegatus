@@ -2,7 +2,7 @@ import { NextRequest, NextResponse } from "next/server";
 import { ZodError } from "zod";
 import { rejectCrossOrigin } from "@/lib/sameOrigin";
 import { accessKeyWithheld } from "@/lib/team";
-import { conversationWorkspacePrincipal } from "@/lib/team/workspacePrincipal";
+import { turnWorkspacePrincipal } from "@/lib/runtime/telegramAuthority";
 import { callerConversationId, requireOperatorAuthority } from "@/lib/agent/operatorAuthority";
 import { internalServiceClaim } from "@/lib/agent/callerClaims";
 import { matchesOperatorSpawnCapability } from "@/lib/agent/operatorCapability";
@@ -11,14 +11,14 @@ import { VIEWER_SPAWN_CAPABILITY_HEADER } from "@/lib/agent/spawnPolicy";
 import { isCurrentOperatorSeat } from "@/lib/orchestrator/managerAuthoritySources";
 import { isStagingMode } from "@/lib/staging";
 import { ExternalRelayError } from "./client";
-import { liveOwnerRelayConversation } from "./ownerAuthority";
+import { ownerRelayTurnOpen } from "./ownerAuthority";
 export const RELAY_CLONE_MCP_CALLER_HEADER = "x-delegatus-mcp-clone-caller";
 
 /** Recheck the designated seat or registered operator root against the live registry. */
 export function relayCloneConversationAllowed(conversation: string): boolean {
   const registry = agentRegistry();
-  // The pairing is installation-wide. Match the MCP workspace fence for member-bound conversations.
-  if (conversationWorkspacePrincipal(id => registry.conversation(id as `conversation_${string}`), conversation)) return false;
+  // The pairing is installation-wide, so no turn that works for a member may use it.
+  if (turnWorkspacePrincipal(id => registry.conversation(id as `conversation_${string}`), conversation)) return false;
   if (isCurrentOperatorSeat(conversation, registry)) return true;
   const current = registry.conversationAuthorityFacts(conversation);
   if (!current?.hasGeneration || current.superseded) return false;
@@ -106,7 +106,7 @@ export function guardOwnerHistoryRoute(request: NextRequest): NextResponse | nul
   if (origin) return origin;
   if (isStagingMode()) return NextResponse.json({ error: "staging" }, { status: 409 });
   const conversation = callerConversationId(request);
-  if (conversation) return liveOwnerRelayConversation(conversation)
+  if (conversation) return ownerRelayTurnOpen(conversation)
     ? NextResponse.json({ error: "Group history cannot be read while answering in Telegram.", code: "owner_history_refused" }, { status: 403 }) : null;
   return guardRelayRoute(request);
 }

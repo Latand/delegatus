@@ -936,6 +936,30 @@ test("structured interrupt uses the runtime command channel", async () => {
   expect(kicks).toBe(1);
 });
 
+test("an interrupt bound to the turn its caller saw carries that turn, and is refused with nothing sent once another turn runs", async () => {
+  const fixture = structuredConversation();
+  const commands: Array<{ turnId?: string }> = [];
+  const client = {
+    command: async (command: { turnId?: string }) => {
+      commands.push(command);
+      return { operationId: "interrupt-bound", receipt: { operationId: "interrupt-bound", status: "pending" }, replayed: false };
+    },
+  } as unknown as RuntimeHostClient;
+  let kicks = 0;
+  const dispatch = (turnId: string) => dispatchStructuredControl({ path: fixture.path, conversationId: "", action: "interrupt", turnId }, {
+    registry: fixture.registry, client, operationId: () => "interrupt-bound", kick: () => { kicks += 1; }, enabled: () => true,
+  });
+
+  expect(await dispatch("turn-live")).toMatchObject({ status: 202, body: { ok: true, operationId: "interrupt-bound" } });
+  expect(commands.map(command => command.turnId)).toEqual(["turn-live"]);
+
+  /* The operator saw turn-before; the conversation has moved on to turn-live. */
+  expect(await dispatch("turn-before")).toEqual({ status: 409, body: { ok: false, outcome: "failed", code: "stale-turn",
+    error: "the turn this interrupt was meant for is no longer running" } });
+  expect(commands).toHaveLength(1);
+  expect(kicks).toBe(1);
+});
+
 test("structured kill enters the durable runtime command channel", async () => {
   const fixture = structuredConversation();
   const commands: unknown[] = [];

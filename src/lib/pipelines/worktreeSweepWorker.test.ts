@@ -325,12 +325,17 @@ test("a helper deferred at the RSS guard is recycled before the next continuatio
 test("production maintenance keeps Docker dry and all ledger writes inside its fixture", async () => {
   const { root, env, command } = productionFixture(), calls = path.join(root, "docker-calls");
   fs.writeFileSync(path.join(root, "docker"), `#!/usr/bin/python3 -IB\nwith open(${JSON.stringify(calls)},'a') as f: f.write('unexpected call\\n')\nraise RuntimeError('unexpected Docker runner')\n`, { mode: 0o700 });
+  // Two kept cloud conversations: one nobody wrote for a month, one of today.
+  const conversations = path.join(env.LLV_STATE_DIR, "cloud-conversations"), month = new Date(Date.now() - 31 * 86_400_000);
+  fs.mkdirSync(conversations, { recursive: true });
+  for (const name of ["old", "new"]) fs.writeFileSync(path.join(conversations, `${name}.v1.jsonl`), "{}\n");
+  fs.utimesSync(path.join(conversations, "old.v1.jsonl"), month, month);
   const child = Bun.spawn(command, {
     env: { ...env, PATH: root }, stdin: "pipe", stdout: "pipe", stderr: "pipe",
   });
   const stdout = new Response(child.stdout).text(), stderr = new Response(child.stderr).text();
   try {
-    child.stdin.write(JSON.stringify({ kind: "maintenance", deadlineAt: Date.now() + 20000 }) + "\n"); child.stdin.end();
+    child.stdin.write(JSON.stringify({ kind: "maintenance", deadlineAt: Date.now() + 60000 }) + "\n"); child.stdin.end();
     expect(await child.exited, await stderr).toBe(0);
     const frames = (await stdout).trim().split("\n").map(line => JSON.parse(line));
     expect(frames).toHaveLength(1);
@@ -338,6 +343,7 @@ test("production maintenance keeps Docker dry and all ledger writes inside its f
     expect(fs.existsSync(path.join(env.LLV_STATE_DIR, "temporary-data.sqlite"))).toBeTrue();
     expect(fs.existsSync(path.join(env.LLV_STATE_DIR, "docker-cache-retention.json"))).toBeFalse();
     expect(fs.existsSync(calls)).toBeFalse();
+    expect(fs.readdirSync(conversations)).toEqual(["new.v1.jsonl"]);
   } finally { if (child.exitCode === null) { child.kill(); await child.exited; } }
 }, 30_000);
 
@@ -851,15 +857,21 @@ function tempTraversal(onWalk: string, extra = "") {
   return { ...controlled, names };
 }
 
-test.skipIf(process.platform !== "linux")("a helper grown past its yield mark finishes its temp traversal, which keeps no cursor to resume from", async () => {
+test.skipIf(process.platform !== "linux")("a helper grown past its yield mark pauses its temp traversal, and a fresh helper goes on from there", async () => {
   const { root, state, worker, names } = tempTraversal(`globalThis.__grown = true`,
     `const rss = process.memoryUsage.rss.bind(process.memoryUsage);
     spyOn(process.memoryUsage, "rss").mockImplementation(() => globalThis.__grown ? ${SWEEP_YIELD_RSS_BYTES} : rss());`);
   await inState(state, async () => {
-    const report = await worker.temp(sweepPreviewEnv);
+    const deferred = await worker.temp(sweepPreviewEnv).catch((error: unknown) => error);
+    expect(deferred).toBeInstanceOf(SweepWalkDeferred);
+    expect((deferred as SweepWalkDeferred).reason).toBe("memory");
     expect(fs.existsSync(path.join(root, "entered"))).toBeTrue();
+    expect(names.every(name => fs.existsSync(name))).toBeTrue();
+    const report = await worker.temp(sweepPreviewEnv);
     expect(report?.paused).toBeUndefined();
     expect(report?.removed.map(row => row.path).sort()).toEqual(names);
+    // The grown helper left after its reply; another process finished the pass.
+    expect(fs.readFileSync(path.join(root, "starts"), "utf8").trim().split("\n")).toHaveLength(2);
   });
 }, 60_000);
 
@@ -993,7 +1005,7 @@ test.skipIf(process.platform !== "linux")("one install runs one sweep worker: a 
   }
 }, 60_000);
 
-const HOUR = 60 * 60_000;
+const MINUTE = 60_000, HOUR = 60 * MINUTE;
 /** A fresh state directory and in-memory ledger for one back-off scenario. */
 async function backoffState(scenario: (state: string) => Promise<void>) {
   const state = fs.mkdtempSync(path.join(os.tmpdir(), "sweep-backoff-")); roots.push(state);
@@ -1005,27 +1017,27 @@ async function backoffState(scenario: (state: string) => Promise<void>) {
   }
 }
 
-test("a scheduled sweep that removed nothing and failed waits 1 h, then 4 h, and a removal resets it", () => backoffState(async state => {
+test("a scheduled sweep that removed nothing and failed waits minutes, longer each time, and a removal resets it", () => backoffState(async state => {
   let at = Date.UTC(2026, 10, 30, 14), runs = 0;
   let tick: { removed: number; errors: number } = { removed: 0, errors: 7 };
   const sweep = () => scheduledSweep("attempt-temp", async () => { runs++; return tick; }, {
     tally: report => report, waiting: () => ({ removed: -1, errors: 0 }), now: () => at, ownsRelease: () => true });
   await sweep();
-  for (const offset of [60_000, HOUR - 1]) { at = Date.UTC(2026, 10, 30, 14) + offset; expect((await sweep()).removed).toBe(-1); }
+  for (const offset of [60_000, 5 * MINUTE - 1]) { at = Date.UTC(2026, 10, 30, 14) + offset; expect((await sweep()).removed).toBe(-1); }
   expect(runs).toBe(1);
-  at = Date.UTC(2026, 10, 30, 15);
+  at = Date.UTC(2026, 10, 30, 14, 5);
   await sweep();
   expect(runs).toBe(2);
-  expect(passState("attempt-temp")).toMatchObject({ failures: 2, notBefore: at + 4 * HOUR, last: { removed: 0, errors: 7 } });
+  expect(passState("attempt-temp")).toMatchObject({ failures: 2, notBefore: at + 10 * MINUTE, last: { removed: 0, errors: 7 } });
   // A restarted Viewer reads the same wait from the state directory.
   const child = Bun.spawn([process.execPath, "-e", `
     import { scheduledSweep } from ${JSON.stringify(path.join(import.meta.dir, "worktreeSweepWorker.ts"))};
     let ran = false;
-    await scheduledSweep("attempt-temp", async () => { ran = true; return null; }, { tally: () => null, waiting: () => null, now: () => ${at + 4 * HOUR - 1} });
+    await scheduledSweep("attempt-temp", async () => { ran = true; return null; }, { tally: () => null, waiting: () => null, now: () => ${at + 10 * MINUTE - 1} });
     console.log(ran);
   `], { env: { ...process.env, LLV_STATE_DIR: state }, stdout: "pipe", stderr: "pipe" });
   expect((await new Response(child.stdout).text()).trim()).toBe("false");
-  at += 4 * HOUR; tick = { removed: 2, errors: 1 };
+  at += 10 * MINUTE; tick = { removed: 2, errors: 1 };
   await sweep();
   expect(passState("attempt-temp")).toMatchObject({ failures: 0, notBefore: null, last: { removed: 2, errors: 1 } });
 }));
@@ -1041,7 +1053,7 @@ test("caps and crashes back off, deferrals and a lost release do not", () => bac
   await run(new Error("worktree sweep worker stopped"));
   expect(passState("temp").last).toBeNull();
   await run(new SweepMemoryCapExceeded("temp sweep", 900 * 1024 ** 2, 768 * 1024 ** 2));
-  expect(passState("temp")).toMatchObject({ failures: 1, notBefore: at + HOUR, last: { outcome: "memory-cap" } });
+  expect(passState("temp")).toMatchObject({ failures: 1, notBefore: at + 10 * MINUTE, last: { outcome: "memory-cap" } });
   await run(new SweepTimeCapExceeded("worktree sweep exceeded 1 ms"), true, "worktrees");
   expect(passState("worktrees").last).toMatchObject({ outcome: "time-cap", removed: 0, errors: 1 });
   await run(new Error("boom"), true, "temporary-data");
@@ -1069,11 +1081,11 @@ test("an error thrown by another bundled copy of the sweep errors is classified 
   expect(passState("worktrees")).toMatchObject({ last: null, failures: 0, notBefore: null, waiting: { reason: "memory" } });
   // An RSS cap from the other copy is a memory cap, and repeated caps wait one interval, never a day.
   await run(new copy.SweepMemoryCapExceeded("temp sweep", 833 * 1024 ** 2, 768 * 1024 ** 2), "temp");
-  expect(passState("temp")).toMatchObject({ failures: 1, notBefore: at + HOUR, last: { outcome: "memory-cap" } });
+  expect(passState("temp")).toMatchObject({ failures: 1, notBefore: at + 10 * MINUTE, last: { outcome: "memory-cap" } });
   for (let failure = 2; failure <= 5; failure++) {
-    const now = at + (failure - 1) * HOUR;
+    const now = at + (failure - 1) * 10 * MINUTE;
     await run(new copy.SweepMemoryCapExceeded("temp sweep", 833 * 1024 ** 2, 768 * 1024 ** 2), "temp", now);
-    expect(passState("temp")).toMatchObject({ failures: failure, notBefore: now + HOUR });
+    expect(passState("temp")).toMatchObject({ failures: failure, notBefore: now + 10 * MINUTE });
   }
 }));
 

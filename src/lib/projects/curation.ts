@@ -1,4 +1,5 @@
 import { projectCurationStore, readProjectDocument } from "./persistence";
+import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 
@@ -41,6 +42,8 @@ export type CreateProjectFailure =
   | "MISSING_DIRECTORY"
   | "MKDIR_FAILED"
   | "DUPLICATE_PROJECT"
+  | "DUPLICATE_NAME"
+  | "WORKSPACE_CONFLICT"
   | "STORE_ERROR";
 
 export interface CreateProjectOptions {
@@ -52,6 +55,9 @@ export interface CreateProjectOptions {
       the route always passes them, so what can be created is exactly what can
       be offered (issue #1223). */
   allowedRoots?: readonly string[];
+  /** Owner binding an existing folder. Checked with the final identity before writing. */
+  admitPlacement?: (project: string) => boolean;
+  projectStart?: { id: string; assertCurrent(): void; nameReservation?: { scope: string; key: string } };
 }
 
 export type CreateProjectResult =
@@ -59,13 +65,83 @@ export type CreateProjectResult =
   | { ok: false; code: CreateProjectFailure; message: string };
 
 function curationFile(): string { return statePath("project-curation.json"); }
-function readSnapshot(): ProjectCurationSnapshot { return readProjectDocument(projectCurationStore, "project-curation.json"); }
+function readSnapshot() { return readProjectDocument(projectCurationStore, "project-curation.json"); }
 
 export function projectCurationSnapshot(): ProjectCurationSnapshot {
   const snapshot = readSnapshot();
   return {
     crowned: [...snapshot.crowned],
     manualProjects: snapshot.manualProjects.map((entry) => ({ ...entry })),
+  };
+}
+
+export function projectStartRegistration(project: string, id: string): ManualProject | null {
+  const row = projectCurationStore.readRow(curationFile(), `manual:${project}`)?.value as { entry: ManualProject; projectStartId?: string } | undefined;
+  return row?.projectStartId === id ? row.entry : null;
+}
+
+/** Reserve a normalized start name before its operation creates a directory.
+ * The row shares the curation transaction with registration, so concurrent
+ * starts cannot both pass this check and create separate folders. */
+export function reserveProjectStartName(input: { scope: string; key: string; project: string; operationId: string; assertCurrent(): void }): boolean {
+  const rowKey = `start-name:${input.scope}:${input.key}`;
+  return projectCurationStore.patchRows(curationFile(), 2, tx => {
+    const held = (tx.get(rowKey)?.value ?? null) as { project?: unknown; operationId?: unknown } | null;
+    if (held && (held.project !== input.project || held.operationId !== input.operationId)) return false;
+    input.assertCurrent();
+    tx.put({ key: rowKey, value: { project: input.project, operationId: input.operationId } });
+    return true;
+  });
+}
+
+/** Release only this operation's reservation after its caller proved that no
+ * directory or registration effect exists. */
+export function releaseProjectStartName(input: { scope: string; key: string; project: string; operationId: string }): boolean {
+  const rowKey = `start-name:${input.scope}:${input.key}`;
+  return projectCurationStore.patchRows(curationFile(), 2, tx => {
+    const held = (tx.get(rowKey)?.value ?? null) as { project?: unknown; operationId?: unknown } | null;
+    if (!held || held.project !== input.project || held.operationId !== input.operationId) return false;
+    tx.delete(rowKey);
+    return true;
+  });
+}
+
+/** Capture the actual registrations, including their start operation and order.
+ * A slow deletion must leave a replacement created under the same key alone. */
+export function projectRemoval(keys: readonly string[]) {
+  const file = curationFile();
+  const registrations = keys.map(project => {
+    const key = `manual:${project}`;
+    return { project, key, row: projectCurationStore.readExistingRow(file, key) };
+  });
+  const starts = new Map<string, string>();
+  for (const { project, row } of registrations) {
+    const id = (row?.value as { projectStartId?: string } | undefined)?.projectStartId;
+    if (id) starts.set(project, id);
+  }
+  const reservations = starts.size ? Object.entries(readSnapshot().startNames)
+    .filter(([, held]) => starts.get(held.project) === held.operationId) : [];
+  return {
+    revision: JSON.stringify(registrations),
+    registered: registrations.some(({ row }) => row !== null),
+    commit() {
+      return projectCurationStore.patchRows(file, keys.length * 4 + reservations.length * 2, tx => {
+        for (const { key, row } of registrations) {
+          if (JSON.stringify(tx.get(key)) !== JSON.stringify(row)) return false;
+        }
+        for (const { key, row, project } of registrations) {
+          if (row) tx.delete(key);
+          const crown = `crown:${project}`;
+          if (tx.get(crown)) tx.delete(crown);
+        }
+        for (const [name, held] of reservations) {
+          const key = `start-name:${name}`;
+          const current = tx.get(key)?.value as typeof held | undefined;
+          if (current?.project === held.project && current.operationId === held.operationId) tx.delete(key);
+        }
+        return true;
+      });
+    },
   };
 }
 
@@ -149,13 +225,28 @@ export function createManualProject(
   }
   const entry: ManualProject = { project: identity.project, displayName, root: repositoryRoot ?? resolved, createdAt: Math.floor(Date.now() / 1000) };
   try {
-    return projectCurationStore.patchRows<CreateProjectResult>(curationFile(), 2, tx => {
+    return projectCurationStore.patchRows<CreateProjectResult>(curationFile(), options.projectStart?.nameReservation ? 4 : 2, tx => {
       const rowKey = `manual:${identity.project}`;
       if (existingProjects.has(identity.project) || tx.get(rowKey)) return { ok: false, code: "DUPLICATE_PROJECT", message: "a project with this identity already exists" };
-      tx.put({ key: rowKey, value: { entry, order: Date.now() } });
+      if (options.admitPlacement && !options.admitPlacement(identity.project)) {
+        return { ok: false, code: "WORKSPACE_CONFLICT", message: "workspace access denied" };
+      }
+      options.projectStart?.assertCurrent();
+      const reservation = options.projectStart?.nameReservation;
+      const reservationKey = reservation && `start-name:${reservation.scope}:${reservation.key}`;
+      if (reservationKey) {
+        const held = (tx.get(reservationKey)?.value ?? null) as { project?: unknown; operationId?: unknown } | null;
+        if (held && (held.project !== identity.project || held.operationId !== options.projectStart?.id))
+          return { ok: false, code: "DUPLICATE_NAME", message: "a project with this name is already registered in the selected scope" };
+        tx.put({ key: reservationKey, value: { project: identity.project, operationId: options.projectStart!.id } });
+      }
+      tx.put({ key: rowKey, value: { entry, registrationId: randomUUID(), order: Date.now(), ...(options.projectStart ? { projectStartId: options.projectStart.id } : {}) } });
       return { ok: true, entry };
     });
-  } catch { return { ok: false, code: "STORE_ERROR", message: "could not persist the project" }; }
+  } catch (error) {
+    if (options.projectStart) throw error;
+    return { ok: false, code: "STORE_ERROR", message: "could not persist the project" };
+  }
 }
 
 export function resetProjectCurationForTests(): void {

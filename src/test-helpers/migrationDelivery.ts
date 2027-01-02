@@ -2,6 +2,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { AgentRegistry } from "@/lib/agent/registry";
+import { preflightCodexSource } from "@/lib/accounts/migration/provider";
 import { emptyLaunchProfile } from "@/lib/accounts/migration/contracts";
 import { RuntimeJournal } from "@/runtime-host/journal";
 import type { RuntimeHostClient } from "@/lib/runtime/client";
@@ -9,7 +10,7 @@ import { bindStructuredDeliveryQueue } from "@/lib/runtime/structuredDeliveryCon
 import { kickStructuredDeliveryQueue } from "@/lib/runtime/structuredDeliverySignal";
 import { FakeEngineHost } from "@/lib/runtime/fixtures/fakeEngineHost";
 
-export function migrationDeliveryFixture() {
+export function migrationDeliveryFixture<Engine extends "codex" | "claude" = "codex">(engine: Engine = "codex" as Engine) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "llv-switch-"));
   const registry = new AgentRegistry(path.join(root, "registry.json"), undefined, undefined, { sqliteMode: "sqlite" });
   const transcript = path.join(root, "source.jsonl");
@@ -17,12 +18,12 @@ export function migrationDeliveryFixture() {
     type: "task_complete", error: { codex_error_info: "usage_limit_exceeded" },
   } }) + "\n");
   const profile = emptyLaunchProfile({ cwd: root, model: "gpt-5.6-sol", effort: "high", fast: false });
-  registry.reconcileConversations([{ engine: "codex", path: transcript, accountId: "account-a", launchProfile: profile,
+  registry.reconcileConversations([{ engine, path: transcript, accountId: "account-a", launchProfile: profile,
     turn: { state: "terminal", source: "lifecycle", terminalAt: new Date().toISOString() }, observedAt: new Date().toISOString() }]);
   const conversation = registry.conversationForPath(transcript)!;
-  const key = { engine: "codex" as const, sessionId: conversation.generations.at(-1)!.id };
+  const key = { engine, sessionId: conversation.generations.at(-1)!.id };
   registry.upsert({ key, artifactPath: transcript, cwd: root, accountId: "account-a", launchProfile: profile,
-    status: "idle", host: null, structuredHost: { kind: "codex-app-server", endpoint: "fake:host", process: null,
+    status: "idle", host: null, structuredHost: { kind: engine === "codex" ? "codex-app-server" : "claude-broker", endpoint: "fake:host", process: null,
       eventCursor: 0, protocolVersion: "fake", writerClaimEpoch: 1, activeTurnRef: null, pendingAttention: [], activeFlags: [] },
     claimEpoch: 1, claimOwner: "fixture", pendingAction: null });
   const journal = new RuntimeJournal(path.join(root, "journal.sqlite"), { structuredHosts: true });
@@ -41,13 +42,25 @@ export function migrationDeliveryFixture() {
   } };
 }
 
-/** Real held switch and failed preflight, with only account authentication isolated. */
+/** Real held switch with a fixture transcript owner and a refusal at target authentication. */
 export async function failHeldSwitch(f: ReturnType<typeof migrationDeliveryFixture>) {
+  // The target authentication failure follows a valid source preflight.
+  // Only this fixture's transcript belongs to the synthetic source account.
+  const transcript = f.conversation.generations.at(-1)!.path;
+  const meta = JSON.stringify({ type: "session_meta", payload: { id: f.key.sessionId } });
+  fs.writeFileSync(transcript, meta + "\n" + fs.readFileSync(transcript, "utf8"));
   let active = true;
   const health = f.host.health.bind(f.host);
   f.host.health = async () => ({ ...await health(), status: active ? "active" : "idle", activeTurnRef: active ? "running" : null });
   await bindStructuredDeliveryQueue([{ key: f.key, host: f.host }], { registry: f.registry, client: f.client,
-    reconfigure: { validateAccount: async () => { throw new Error("target account requires authentication"); } },
+    reconfigure: {
+      preflightSource: (source, _accounts, assertCurrent) => preflightCodexSource(source, {
+        resolveTranscriptOwner: (engine, pathname) => engine === "codex" && pathname === transcript
+          ? { engine, accountId: "account-a", kind: "managed", home: f.root, transcriptRoot: f.root, env: { NODE_ENV: "test" } }
+          : null,
+      }, assertCurrent),
+      validateAccount: async () => { throw new Error("target account requires authentication"); },
+    },
   });
   f.journal.executeOperation({ kind: "reconfigure", operationId: "switch", idempotencyKey: "switch",
     conversationId: f.conversation.id, model: "gpt-5.6-sol", effort: "high", fast: false, accountId: "account-b" });

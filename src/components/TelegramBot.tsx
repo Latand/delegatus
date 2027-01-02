@@ -5,6 +5,7 @@ import { useRef, useState } from "react";
 import type { TelegramBotState } from "@/hooks/useTelegramBot";
 import { type TFunction, useLocale } from "@/lib/i18n";
 import { suggestChatAlias, type TelegramBotChatView, type TelegramBotRefusal, type TelegramBotReceiving, validChatAlias } from "@/lib/telegram/bot/contracts";
+import { PERSON_BLOCKED_BOT, PERSON_NEVER_STARTED } from "@/lib/telegram/bot/postingRule";
 
 import { ActionButton } from "./TelegramControls";
 
@@ -57,10 +58,13 @@ const roomyField = "min-h-9 min-w-0 rounded-control border border-border bg-well
 const roomyButton = "min-h-9 shrink-0 rounded-control border border-border bg-card px-3 text-ui font-semibold text-primary hover:bg-sunken focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/40 disabled:cursor-not-allowed disabled:opacity-45 settings-sheet:min-h-11 settings-sheet:text-body";
 
 /**
- * A chat's posting switch and alias, shared by every surface that draws a chat.
- * Switching on a chat with no alias adopts the one suggested from its title, so
- * allowing a chat is one tap. The field appears once posting is on, to rename,
- * or while off when the title suggests nothing.
+ * A chat's posting switch and its optional agent name, shared by every surface
+ * that draws a chat. The switch works on its own: with no name typed, the
+ * server assigns one from the chat's title. The name field is a secondary row
+ * shown once posting is on; clearing it asks the server for a fresh automatic
+ * one rather than turning posting off. `postAllowed` is the server's answer
+ * (`postingRule.ts`): a private chat is on with no name until the operator
+ * turns it off.
  */
 export function useChatPosting(chat: TelegramBotChatView, onSave: (chatId: string, alias: string, postAllowed: boolean) => void) {
   const saved = chat.alias ?? "";
@@ -77,27 +81,50 @@ export function useChatPosting(chat: TelegramBotChatView, onSave: (chatId: strin
   const switching = useRef(false);
   const draft = alias.trim().toLowerCase();
   const suggestion = suggestChatAlias(chat.title);
-  const posting = chat.postAllowed && saved !== "";
-  const adopt = draft || suggestion;
-  const showField = (chat.member || posting) && (posting || suggestion === "");
+  const posting = chat.postAllowed;
+  const showField = posting;
   const toggle = () => {
     if (posting) onSave(chat.chatId, validChatAlias(draft) ? draft : saved, false);
-    else if (adopt !== "") onSave(chat.chatId, adopt, true);
+    else onSave(chat.chatId, validChatAlias(draft) ? draft : "", true);
   };
   const blur = () => {
     const toSwitch = switching.current;
     switching.current = false;
-    /* A rename of a chat agents already post to; a chat that is off takes its alias from the switch. */
-    if (!toSwitch && posting && draft !== saved) onSave(chat.chatId, draft, true);
+    if (toSwitch || !posting || draft === saved) return;
+    /* Cleared: the server names the chat again; the field shows the stored name meanwhile. */
+    if (draft === "") setAlias(saved);
+    onSave(chat.chatId, draft, true);
   };
   const pressStart = () => { switching.current = true; };
   const fieldFocus = () => { switching.current = false; };
-  return { alias, setAlias, draft, suggestion, posting, adopt, showField, toggle, blur, pressStart, fieldFocus };
+  return { alias, setAlias, suggestion, posting, showField, toggle, blur, pressStart, fieldFocus };
+}
+
+/** Why the bot is not in a chat: only the person can end that in a private one. */
+export function telegramAbsentLabel(t: TFunction, chat: TelegramBotChatView): string {
+  return t(chat.type === "private" ? "telegram.bot.personBlocked" : "telegram.bot.notInChat");
+}
+
+/** What the person's side did to stop the bot, as far as Delegatus knows: from
+    the bot's place in the chat, else from the last refused post. */
+export function personStops(chat: TelegramBotChatView): "blocked" | "neverStarted" | null {
+  if (chat.type !== "private") return null;
+  if (!chat.member) return "blocked";
+  const reasons = chat.lastDelivery?.state === "refused" ? chat.lastDelivery.refusals.filter((refusal) => !refusal.clone).map((refusal) => refusal.reason) : [];
+  return reasons.includes(PERSON_BLOCKED_BOT) ? "blocked" : reasons.includes(PERSON_NEVER_STARTED) ? "neverStarted" : null;
+}
+
+/** The line for a failed action on a chat's own page. */
+export function chatFailureKey(chat: TelegramBotChatView | undefined, code: string): Key {
+  if (chat?.type === "private" && (code === "bot_not_in_chat" || code === "forbidden")) return "telegram.bot.err.person_unreachable";
+  return ERROR_KEYS[code] ?? "telegram.actionFailed";
 }
 
 /** Why a bot could not post: the chat row's words for a stored refusal. */
 export function telegramRefusalLabel(t: TFunction, chat: TelegramBotChatView, refusal: TelegramBotRefusal): string {
   if (refusal.clone) return refusal.reason;
+  if (refusal.reason === PERSON_BLOCKED_BOT) return t("telegram.bot.personBlocked");
+  if (refusal.reason === PERSON_NEVER_STARTED) return t("telegram.bot.personNeverStarted");
   const bot = chat.bots?.find(bot => bot.username === refusal.bot.username);
   return bot?.status === "kicked" ? t("telegram.bot.removedFromChat")
     : refusal.code === "bot_not_in_chat" ? t("telegram.bot.notInChat")
@@ -109,7 +136,7 @@ export function telegramRefusalLabel(t: TFunction, chat: TelegramBotChatView, re
 /** One chat: title, type chip and the posting switch on one line. */
 export function ChatRow({ chat, botSeesAll, busy, onSave, onAssign }: { onAssign?: (chatId: string, bot: string | null) => void; chat: TelegramBotChatView; botSeesAll: boolean; busy: boolean; onSave: (chatId: string, alias: string, postAllowed: boolean) => void }) {
   const { t } = useLocale();
-  const { alias, setAlias, draft, suggestion, posting, adopt, showField, toggle, blur, pressStart, fieldFocus } = useChatPosting(chat, onSave);
+  const { alias, setAlias, suggestion, posting, showField, toggle, blur, pressStart, fieldFocus } = useChatPosting(chat, onSave);
   const lastPost = formatTime(chat.lastPostAt);
   const lastPostBy = chat.lastPostBy
     ? "unidentified" in chat.lastPostBy ? t("telegram.bot.unidentified") : chat.lastPostBy.title ?? chat.lastPostBy.conversationId
@@ -135,7 +162,7 @@ export function ChatRow({ chat, botSeesAll, busy, onSave, onAssign }: { onAssign
             role="switch"
             aria-checked={posting}
             aria-label={`${t("telegram.bot.mayPost")}: ${chat.title}`}
-            disabled={busy || (!posting && adopt === "")}
+            disabled={busy}
             onPointerDown={pressStart}
             onClick={toggle}
             className="inline-flex h-11 w-12 shrink-0 items-center justify-center rounded-[7px] disabled:opacity-45 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/40 sm:h-7 sm:w-11"
@@ -171,7 +198,7 @@ export function ChatRow({ chat, botSeesAll, busy, onSave, onAssign }: { onAssign
           />
         </label>
       ) : null}
-      {showField && !posting && draft === "" ? <p className="pr-1.5 text-[10px] leading-snug text-muted">{t("telegram.bot.aliasHint")}</p> : null}
+      {showField ? <p className="pr-1.5 text-[10px] leading-snug text-muted">{t("telegram.bot.aliasHint")}</p> : null}
       {(chat.bots?.length ?? 0) > 1 ? (
         <div className="flex flex-wrap gap-x-2 gap-y-1 pr-1.5 text-[10px] text-secondary">
           {chat.bots!.map(bot => {

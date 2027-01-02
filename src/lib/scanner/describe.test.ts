@@ -285,6 +285,21 @@ test("a Claude worktree keeps its parent project after the checkout is removed",
   expect(projectForCwd(worktree)).toBe(projectForCwd(repo));
 });
 
+test("a lent checkout groups under its repository while it exists and after its removal", () => {
+  useStateDirectory("lent-checkout-state");
+  const repo = path.join(SANDBOX, "lent-checkout-main");
+  const identity = createRepository(repo);
+  const checkout = path.join(repo, ".git", "delegatus-checkouts", "shared-0123456789ab-01234567");
+  // Never seen alive by this state directory: the path alone has to name it.
+  expect(fs.existsSync(checkout)).toBe(false);
+  expect(projectForCwd(checkout)).toBe(identity.project);
+  expect(projectInfoFromCwd(path.join(checkout, "src", "lib"))).toMatchObject({ project: identity.project, worktree: "shared-0123456789ab-01234567" });
+  globalCache("project-info-cwd-v2").clear();
+  fs.mkdirSync(checkout, { recursive: true });
+  fs.writeFileSync(path.join(checkout, ".git"), `gitdir: ${path.join(repo, ".git", "worktrees", "shared-0123456789ab-01234567")}\n`);
+  expect(projectForCwd(checkout)).toBe(identity.project);
+});
+
 test("a deleted OpenCode worktree still groups under its parent repo", () => {
   useStateDirectory("deleted-opencode-state");
   const repository = path.join(SANDBOX, "kiln-ledger");

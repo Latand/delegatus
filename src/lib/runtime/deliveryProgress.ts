@@ -73,6 +73,8 @@ export interface DeliveryProgressRecord {
   originalKey: string | null;
   kind: string;
   waitReason: DeliveryWaitReason;
+  /** Last protected orphan observation, retained across registration and history trim. */
+  orchestratorWaitAt?: string;
   /** A short machine detail; message content stays out of it. */
   detail: string | null;
   /** Attempts this delivery has made: host recovery, each `delivering` write
@@ -181,16 +183,33 @@ function refusalEvidence(value: string | null | undefined, current: DeliveryRefu
     count: same ? Math.min(1_000_000, current.count + 1) : 1 };
 }
 
+export function isHostResumePhase(phase: DeliveryPhase["phase"]): boolean {
+  return phase === "recovering-host" || phase === "startup";
+}
+
 function withPhase(current: Pick<DeliveryProgressRecord, "phaseHistory" | "phaseHistoryDropped"> | null, phase: DeliveryPhase): Pick<DeliveryProgressRecord, "phaseHistory" | "phaseHistoryDropped"> {
   const history = [...current?.phaseHistory ?? [], phase].sort((left, right) => left.at.localeCompare(right.at));
   const dropped = Math.max(0, history.length - DELIVERY_PHASE_HISTORY_LIMIT);
-  return { phaseHistory: history.slice(dropped), phaseHistoryDropped: (current?.phaseHistoryDropped ?? 0) + dropped };
+  // Keep the resume marker through a noisy drain. Its deadline is measured
+  // from the original admission and must survive a restart and history trim.
+  if (dropped && isHostResumePhase(history[0]!.phase) && !history.slice(dropped).some(step => isHostResumePhase(step.phase)))
+    history.splice(1, dropped);
+  else history.splice(0, dropped);
+  return { phaseHistory: history, phaseHistoryDropped: (current?.phaseHistoryDropped ?? 0) + dropped };
 }
 
-function parseRecord(json: string, db: BunDatabase): DeliveryProgressRecord | null {
+type ProgressRow = {
+  operation_id: string; conversation_id: string; original_key: string | null; terminal: number; record_json: string;
+};
+const RECORD_COLUMNS = "operation_id, conversation_id, original_key, terminal, record_json";
+const RECORD_BY_ID = `SELECT ${RECORD_COLUMNS} FROM delivery_progress WHERE operation_id = ?`;
+
+function parseRecord(row: ProgressRow, db: BunDatabase): DeliveryProgressRecord | null {
   try {
-    const value = parseSqliteJson(json, db) as DeliveryProgressRecord;
-    if (!value || typeof value.operationId !== "string" || !isDeliveryWaitReason(value.waitReason)) return null;
+    const value = parseSqliteJson(row.record_json, db) as DeliveryProgressRecord;
+    if (!value || value.operationId !== row.operation_id || value.conversationId !== row.conversation_id
+      || value.originalKey !== row.original_key || Number(!!value.terminal) !== row.terminal
+      || !isDeliveryWaitReason(value.waitReason)) return null;
     return value;
   } catch {
     return null;
@@ -266,6 +285,7 @@ export class DeliveryProgressStore implements DeliveryProgressSink {
         originalKey: note.originalKey ?? null,
         kind: note.kind ?? "send",
         waitReason: note.waitReason,
+        ...(note.waitReason === "awaiting-orchestrator" ? { orchestratorWaitAt: at } : {}),
         detail,
         attempt: note.attempted ? 1 : 0,
         admittedAt: note.admittedAt ?? null,
@@ -302,6 +322,7 @@ export class DeliveryProgressStore implements DeliveryProgressSink {
       originalKey: note.originalKey ?? current.originalKey,
       kind: note.kind ?? current.kind,
       waitReason: note.waitReason,
+      ...(note.waitReason === "awaiting-orchestrator" ? { orchestratorWaitAt: at } : {}),
       detail,
       attempt: current.attempt + (note.attempted ? 1 : 0),
       admittedAt: note.admittedAt ?? current.admittedAt,
@@ -342,6 +363,7 @@ export class DeliveryProgressStore implements DeliveryProgressSink {
     const at = new Date(this.now()).toISOString();
     this.put({
       ...current,
+      orchestratorWaitAt: undefined,
       ...withPhase(current, { phase: note.waitReason, reason: boundedDetail(note.detail), at }),
       conversationId,
       originalKey: note.originalKey ?? current.originalKey,
@@ -373,8 +395,13 @@ export class DeliveryProgressStore implements DeliveryProgressSink {
     // A live turn can extend an ordinary wait. A failed switch has its own
     // fixed bound from admission and remains authoritative across retries.
     if (current.deadlinePolicy === "failed-switch" && policy !== "failed-switch") return;
-    if (policy !== "failed-switch" && current.deadlinePolicy === "turn-boundary" && current.deadlineAt && deadlineAt
-      && Date.parse(current.deadlineAt) > Date.parse(deadlineAt)) return;
+    /* A renewed boundary stands until it passes. The in-turn ceiling falls
+       later, but it lasts only while a look sees the turn: written over the
+       boundary it left nothing once the turn ended, and the settlement sweep
+       closed the message before the queue could hand it over. */
+    const boundary = current.deadlinePolicy === "turn-boundary" && current.deadlineAt ? Date.parse(current.deadlineAt) : null;
+    if (policy !== "failed-switch" && boundary !== null && deadlineAt
+      && (boundary > Date.parse(deadlineAt) || (policy !== "turn-boundary" && boundary > this.now()))) return;
     this.put({ ...current, deadlineAt, deadlinePolicy: policy, updatedAt: new Date(this.now()).toISOString() });
   }
 
@@ -437,10 +464,10 @@ export class DeliveryProgressStore implements DeliveryProgressSink {
     try {
       if (!progressFileExists(this.filename)) return null;
       const db = this.connection();
-      const row = db.query<{ record_json: string }, [string]>(
-        "SELECT record_json FROM delivery_progress WHERE operation_id = ?",
+      const row = db.query<ProgressRow, [string]>(
+        RECORD_BY_ID,
       ).get(operationId);
-      return row ? parseRecord(row.record_json, db) : null;
+      return row ? parseRecord(row, db) : null;
     } catch {
       return null;
     }
@@ -457,11 +484,11 @@ export class DeliveryProgressStore implements DeliveryProgressSink {
     if (this.filename === null) return null;
     try {
       if (!progressFileExists(this.filename)) return null;
-      const row = this.connection().query<{ record_json: string }, [string]>(
-        "SELECT record_json FROM delivery_progress WHERE operation_id = ?",
+      const row = this.connection().query<ProgressRow, [string]>(
+        RECORD_BY_ID,
       ).get(operationId);
       if (!row) return null;
-      const record = parseRecord(row.record_json, this.connection());
+      const record = parseRecord(row, this.connection());
       if (!record) return undefined;
       this.records.set(operationId, record);
       this.trimMemory();
@@ -567,14 +594,14 @@ export class DeliveryProgressStore implements DeliveryProgressSink {
     if (this.filename !== null) {
       try {
         if (progressFileExists(this.filename)) {
-          const rows = this.connection().query<{ record_json: string }, [number]>(`
-            SELECT record_json FROM delivery_progress
+          const rows = this.connection().query<ProgressRow, [number]>(`
+            SELECT ${RECORD_COLUMNS} FROM delivery_progress
             WHERE terminal = 1 AND updated_at >= ?
               AND CASE WHEN json_valid(record_json)
                 THEN json_extract(record_json, '$.terminal.state') END = 'uncertain'
           `).all(this.now() - DELIVERY_PROGRESS_TERMINAL_RETENTION_MS);
           for (const row of rows) {
-            const record = parseRecord(row.record_json, this.connection());
+            const record = parseRecord(row, this.connection());
             if (record) uncertain.set(record.operationId, record);
           }
         }
@@ -749,12 +776,12 @@ export class DeliveryProgressStore implements DeliveryProgressSink {
       the ones its predecessor wrote. */
   /* Retained completions can outgrow the cache. Every open send must still
      be loaded; cold completed sends are read by operation id on demand. */
-  private loadedRows(): Array<{ record_json: string }> {
-    return this.connection().query<{ record_json: string }, [number, number]>(`
-      SELECT record_json FROM delivery_progress WHERE terminal = 0
+  private loadedRows(): Array<ProgressRow> {
+    return this.connection().query<ProgressRow, [number, number]>(`
+      SELECT ${RECORD_COLUMNS} FROM delivery_progress WHERE terminal = 0
       UNION ALL
-      SELECT record_json FROM (
-        SELECT record_json FROM delivery_progress
+      SELECT ${RECORD_COLUMNS} FROM (
+        SELECT ${RECORD_COLUMNS} FROM delivery_progress
         WHERE terminal = 1 AND updated_at >= ?
         ORDER BY updated_at DESC LIMIT ?
       )
@@ -790,7 +817,7 @@ export class DeliveryProgressStore implements DeliveryProgressSink {
   async loadCooperatively(assertActive: () => void = () => {}): Promise<void> {
     if (this.loaded || this.filename === null || this.now() < this.loadRetryAt) return;
     let db: BunDatabase;
-    let rows: Array<{ record_json: string }>;
+    let rows: Array<ProgressRow>;
     try {
       if (!progressFileExists(this.filename)) return;
       db = this.connection();
@@ -805,7 +832,7 @@ export class DeliveryProgressStore implements DeliveryProgressSink {
         if (this.loaded || this.db !== db) return;
         started = performance.now();
       }
-      records.push(parseRecord(row.record_json, db));
+      records.push(parseRecord(row, db));
     }
     this.adoptLoaded(records);
   }
@@ -822,7 +849,7 @@ export class DeliveryProgressStore implements DeliveryProgressSink {
       /* Retained completions can outgrow the cache. Every open send must still
          be loaded; cold completed sends are read by operation id on demand. */
       const db = this.connection();
-      this.adoptLoaded(this.loadedRows().map(row => parseRecord(row.record_json, db)));
+      this.adoptLoaded(this.loadedRows().map(row => parseRecord(row, db)));
     } catch (error) {
       this.loadRetryAt = this.now() + FLUSH_RETRY_MS;
       this.db?.close();
@@ -874,7 +901,7 @@ export function setDeliveryProgressStoreForTests(store: DeliveryProgressStore | 
 /**
  * One record read from the file, for a process that does not own the store
  * (the MCP receipt tool). Missing, unreadable or busy answers null: progress is
- * an explanation beside a receipt and decides nothing about it.
+ * available as delivery evidence only for an exact, validated record.
  */
 export function readDeliveryProgress(
   operationIds: readonly string[],
@@ -897,10 +924,10 @@ export function readDeliveryProgress(
     const Database = sqliteDatabase();
     db = observeSqlite(new Database(filename, { readonly: true, strict: true }), "delivery-progress");
     db.exec("PRAGMA busy_timeout = 0");
-    const read = db.query<{ record_json: string }, [string]>("SELECT record_json FROM delivery_progress WHERE operation_id = ?");
+    const read = db.query<ProgressRow, [string]>(RECORD_BY_ID);
     for (const operationId of operationIds.slice(0, 200)) {
       const row = read.get(operationId);
-      const record = row ? parseRecord(row.record_json, db) : null;
+      const record = row ? parseRecord(row, db) : null;
       if (record) found.set(operationId, record);
     }
   } catch {

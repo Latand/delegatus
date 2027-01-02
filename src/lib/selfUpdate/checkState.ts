@@ -13,6 +13,10 @@ export interface ManagedComparison {
 export interface CheckSlice {
   installed: Revision | null;
   available: Revision | null;
+  /** What automatic updates install: the newest revision green under their
+      own policy. Absent when the last check did not judge it; `available`
+      stands in then. */
+  autoTarget?: Revision | null;
   check: CheckState;
   managed?: ManagedComparison;
 }
@@ -31,6 +35,7 @@ export function applyCheck(previous: CheckSlice, outcome: CheckOutcome, now: Dat
     return {
       installed: outcome.installed ?? previous.installed,
       available: previous.available,
+      ...(previous.autoTarget !== undefined ? { autoTarget: previous.autoTarget } : {}),
       /* A reason of ours travels as a code the client words; git's own
          line travels as it was printed. */
       check: { ...previous.check, state: "failed", at, error: outcome.code ? null : outcome.error, errorCode: outcome.code ?? null, nextPollAt },
@@ -40,6 +45,7 @@ export function applyCheck(previous: CheckSlice, outcome: CheckOutcome, now: Dat
   return {
     installed: outcome.installed,
     available,
+    ...(outcome.autoTarget !== undefined ? { autoTarget: available ? outcome.autoTarget : null } : {}),
     check: {
       state: available ? "update-available" : "up-to-date",
       at,

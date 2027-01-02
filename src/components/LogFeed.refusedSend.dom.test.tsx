@@ -329,17 +329,20 @@ test("a refusal answered after the operator started the next message keeps the b
     expect(entry?.deliveryUncertain).toBeUndefined();
     const bubble = mounted.host.querySelector("[data-outbox-entry]")!;
     /* The reason reads in the interface language; the refusal's own sentence
-       is one tap behind it, never printed at the operator in English. */
+       is one tap behind it, in the bubble's menu, never printed at the
+       operator in English. */
     expect(bubble.querySelector("[data-outbox-status]")?.textContent)
       .toBe(translate("en", "outbox.failure.generic"));
-    const reason = bubble.querySelector<HTMLButtonElement>("[data-outbox-reason]")!;
-    expect(reason.getAttribute("title")).toBe(REASON);
-    expect(bubble.querySelector("[data-outbox-retry]")).not.toBeNull();
-    expect(bubble.querySelector("[data-outbox-clear]")).toBeNull();
-    /* Dropping it is still possible, one tap in, beside the raw reason. */
-    await settle(() => reason.click());
-    expect(bubble.querySelector("[data-outbox-raw]")?.textContent).toBe(REASON);
-    expect(bubble.querySelector("[data-outbox-cancel]")).not.toBeNull();
+    const indicator = bubble.querySelector<HTMLButtonElement>("[data-operator-delivery=lost] > button")!;
+    expect(indicator.getAttribute("title")).toBe(translate("en", "outbox.failure.generic"));
+    const menu = bubble.querySelector("[data-message-menu]")!;
+    expect(menu.querySelector("[data-outbox-retry]")).not.toBeNull();
+    expect(menu.querySelector("[data-outbox-clear]")).toBeNull();
+    /* The raw reason is behind one more press of its own. */
+    expect(menu.textContent).not.toContain(REASON);
+    await act(async () => menu.querySelector<HTMLButtonElement>("[data-menu-details]")!.click());
+    expect(menu.querySelector("[data-menu-technical]")?.textContent).toBe(REASON);
+    expect(menu.querySelector("[data-outbox-cancel]")).not.toBeNull();
     /* The newer words are untouched. */
     expect(mounted.host.querySelector("textarea")?.value).toBe("words typed while it was in flight");
   } finally { await act(async () => mounted.root.unmount()); }

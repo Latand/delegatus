@@ -6,7 +6,7 @@ import { NextRequest } from "next/server";
 import { writeTtsVoice } from "@/lib/ttsBackend";
 import { GET } from "./route";
 
-const names = ["XDG_CONFIG_HOME", "OPENAI_API_KEY", "ELEVENLABS_API_KEY", "FISH_AUDIO_API_KEY", "SONIOX_API_KEY", "LLV_TTS_ELEVENLABS_VOICE", "LLV_TTS_FISHAUDIO_VOICE", "LLV_TTS_SONIOX_VOICE", "LLV_TTS_SONIOX_MODEL"];
+const names = ["XDG_CONFIG_HOME", "OPENAI_API_KEY", "ELEVENLABS_API_KEY", "FISH_AUDIO_API_KEY", "SONIOX_API_KEY", "LLV_TTS_ELEVENLABS_VOICE", "LLV_TTS_SONIOX_VOICE", "LLV_TTS_SONIOX_MODEL"];
 const saved = names.map((name) => process.env[name]);
 const originalFetch = globalThis.fetch;
 let root: string;
@@ -44,12 +44,12 @@ test.each([400, 404])("ElevenLabs unknown lookup HTTP %i is visible", async (sta
   stub((url) => url.includes("/v2/") ? Response.json({ voices: [], has_more: false }) : Response.json({ detail: { status: "voice_not_found" } }, { status }));
   expect((await (await GET(request("elevenlabs"))).json()).selected.known).toBe(false);
 });
-test("Fish empty self list keeps default and resolves a public voice title", async () => {
-  writeTtsVoice("fishaudio", "public-voice");
-  stub((url) => url.includes("self=true") ? Response.json({ total: 0, items: [] }) : Response.json({ _id: "public-voice", title: "Public narrator", type: "tts", state: "trained", visibility: "public" }));
-  const body = await (await GET(request("fishaudio"))).json();
-  expect(body.voices.map((v: { id: string }) => v.id)).toEqual(["default", "public-voice"]);
-  expect(body.selected).toEqual({ id: "public-voice", name: "Public narrator", known: true });
+test("the retired Fish Audio is refused without a fetch, even with its key set", async () => {
+  const fetcher = stub(() => { throw new Error("must not fetch"); });
+  const response = await GET(request("fishaudio"));
+  expect(response.status).toBe(400);
+  expect(await response.json()).toEqual({ error: "invalid backend" });
+  expect(fetcher).not.toHaveBeenCalled();
 });
 test("Soniox follows configured model alias and merges paginated clones", async () => {
   process.env.LLV_TTS_SONIOX_MODEL = "alias"; writeTtsVoice("soniox", "custom");

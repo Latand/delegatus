@@ -5,9 +5,13 @@ import { claudeNativeUuid, nativeUuids } from "./transcriptUserRecords";
 
 export { CLAUDE_NATIVE_INPUT_LIMIT, claudeNativeUuid, nativeUuids } from "./transcriptUserRecords";
 
-/** CLI releases covered by the native replay and terminal-membership fixtures. */
+/** CLI releases that passed every installed-CLI case. A release absent here
+ * takes messages after the turn. scripts/verify-claude-native-delivery.ts
+ * checks a new release before it is added. */
+export const CLAUDE_NATIVE_DELIVERY_VERSIONS: readonly string[] = ["2.1.325", "2.1.334", "2.1.354", "2.1.358"];
+
 export function supportsClaudeNativeDelivery(version: string | null | undefined): boolean {
-  return version === "2.1.325" || version === "2.1.334";
+  return typeof version === "string" && CLAUDE_NATIVE_DELIVERY_VERSIONS.includes(version);
 }
 
 export interface ClaudeNativeWriter {
@@ -130,10 +134,19 @@ export function nativeInput(value: unknown): ClaudeNativeInput | null {
     ? { ...writer, version: 1, inputUuid: row.inputUuid, intent: "may-have-written" } : null;
 }
 
+// A turn can absorb several windows. Keep the replay/merge limit separate
+// from this bounded list of terminal identities.
+export const CLAUDE_NATIVE_RESULT_LIMIT = 512;
+
+function resultUuids(value: unknown): string[] | null {
+  return Array.isArray(value) && value.length > 0 && value.length <= CLAUDE_NATIVE_RESULT_LIMIT
+    && value.every(claudeNativeUuid) && new Set(value).size === value.length ? [...value] : null;
+}
+
 export function nativeResult(value: unknown): ClaudeNativeResult | null {
   const row = object(value);
   const writer = nativeWriter(value);
-  const inputs = nativeUuids(row?.inputUuids);
+  const inputs = resultUuids(row?.inputUuids);
   return row?.version === 1 && writer && inputs && claudeNativeUuid(row.resultUuid)
     && typeof row.turnId === "string" && row.turnId.length > 0 && row.turnId.length <= 512 && row.status === "completed"
     ? { ...writer, version: 1, inputUuids: inputs, resultUuid: row.resultUuid, turnId: row.turnId, status: "completed" } : null;
@@ -158,7 +171,7 @@ export function nativeResultMembers(states: readonly ClaudeDeliveryState[], proo
  * Other terminal branches retain uncertainty until independently verified. */
 export function nativeBoundary(frame: Record<string, unknown>, writer: ClaudeNativeWriter,
   turnId: string, states: readonly ClaudeDeliveryState[]): ClaudeNativeResult | null {
-  const inputs = nativeUuids(frame.user_message_uuids);
+  const inputs = resultUuids(frame.user_message_uuids);
   if (frame.type !== "result" || frame.session_id !== writer.sessionId || frame.parent_tool_use_id != null
     || frame.agent_id != null || frame.is_error === true || frame.aborted === true || frame.error != null
     || frame.subtype !== "success" || !claudeNativeUuid(frame.uuid) || !inputs

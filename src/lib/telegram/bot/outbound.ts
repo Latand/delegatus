@@ -7,6 +7,7 @@ import { openCurrentDatabase } from "@/lib/state/currentDatabase";
 import { stateLockAttempt, waitForStateLock } from "@/lib/state/lockWait";
 import { withViewerOperation } from "@/lib/viewerLoopMonitor";
 import type { TelegramPublishReceipt } from "@/lib/externalRelay/publish";
+import { agentsMayPost } from "./postingRule";
 
 export interface PublicationTarget { relayId: string; apiBase: string; targetId: string; ownerId: string }
 export interface OutboundMessage extends TelegramPublishReceipt {
@@ -92,6 +93,25 @@ const exists = (db: Database) => !!db.query("SELECT 1 FROM sqlite_master WHERE t
 
 export const isOutboundQuestion = (message: Pick<OutboundMessage, "origin" | "text">) => ["agent", "review", "poll"].includes(message.origin)
   && (/\?/.test(message.text) || /(?:^|\n)\s*\d+[a-z]?[).]\s+\S/u.test(message.text));
+
+type OutboundSubject = Pick<OutboundMessage, "origin" | "sendKey" | "target">;
+
+/** Exact receipt lookup for server-side publication joins. The message text
+ * stays in the outbound journal. A reference from the relay proves publication
+ * even while the bot worker is still settling its pending row. */
+export function outboundSubject(filename: string, botId: string, chatId: string, messageId: number,
+  topicId: number | null, before: number): Promise<OutboundSubject | null> {
+  if (!fs.existsSync(filename)) return Promise.resolve(null);
+  return outboundState(filename, false, db => {
+    if (!exists(db)) return null;
+    const row = db.query<{ origin: OutboundSubject["origin"]; sendKey: string; target: string | null },
+      [string, number | null, number, number]>(`SELECT json_extract(value_json, '$.origin') AS origin,
+        send_key AS sendKey, json_extract(value_json, '$.target') AS target FROM relay_outbound
+        WHERE key=? AND topic_id IS ? AND date<=? AND date>=? AND state IN ('pending', 'published')`)
+      .get(JSON.stringify([botId, chatId, messageId]), topicId, before, before - 30 * 86400);
+    return row ? { ...row, target: row.target === null ? null : parseSqliteJson(row.target, db) as PublicationTarget } : null;
+  });
+}
 
 export async function recordOutbound(filename: string, message: OutboundMessage): Promise<void> {
   await outboundState(filename, true, db => {
@@ -248,7 +268,7 @@ export function outboundPostingAllowed(filename: string, message: OutboundMessag
       "SELECT type, alias, post_allowed, bot_status FROM chats WHERE chat_id=?").get(message.chatId);
     if (!row) return false;
     if (row.type === "private" && message.chatId === message.target?.ownerId) return true;
-    return !!row.alias && row.post_allowed === 1 && (row.type === "private"
+    return agentsMayPost(row) && (row.type === "private"
       || (row.bot_status !== "left" && row.bot_status !== "kicked"));
   });
 }

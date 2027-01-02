@@ -857,3 +857,40 @@ test("the phone chart sheet keeps Tab inside itself", async () => {
   expect(back.defaultPrevented).toBe(true);
   expect(document.activeElement).toBe(last);
 });
+
+test.each(["en", "uk"] as const)("on the phone hidden accounts wait collapsed under the list and open in place in %s", async (locale) => {
+  const previous = getLocale();
+  setLocale(locale);
+  try {
+    const shown: Array<[string, boolean]> = [];
+    const hiddenValid = account({ id: "cl-hidden", label: "Hidden" });
+    const base = engineState("claude", [claudeMain, claudeLab], claudeMain.id, {
+      setInactive: async (id, inactive) => { shown.push([id, inactive]); return true; },
+    });
+    const { host } = await mount([{ ...base, inactive: [hiddenValid, claudeSecond] }]);
+    const list = host.querySelector("[data-mobile2-accounts-list]")!;
+    const toggle = list.querySelector<HTMLButtonElement>('[data-accounts-inactive-toggle="claude"]')!;
+    expect(toggle.getAttribute("aria-expanded")).toBe("false");
+    expect(toggle.textContent).toBe(`${translate(locale, "accounts.inactive.group")}2`);
+    expect(host.querySelector(`[data-mobile2-account="${hiddenValid.id}"]`)).toBeNull();
+    expect(host.querySelector("[data-account-inactive]")).toBeNull();
+
+    await click(toggle);
+    expect(host.querySelector(`[data-account-inactive="${claudeSecond.id}"] [data-account-show]`)).toBeNull();
+    await click(host.querySelector(`[data-account-show="${hiddenValid.id}"]`));
+    expect(shown).toEqual([[hiddenValid.id, false]]);
+  } finally { setLocale(previous); }
+});
+
+test("an open phone row offers Hide everywhere except on the default account", async () => {
+  const hidden: string[] = [];
+  const state = engineState("claude", [claudeMain, claudeLab], claudeMain.id, {
+    setInactive: async (id) => { hidden.push(id); return true; },
+  });
+  const { host } = await mount([state]);
+  await open(host, claudeMain.id);
+  expect(host.querySelector(`[data-account-hide="${claudeMain.id}"]`)).toBeNull();
+  await open(host, claudeLab.id);
+  await click(host.querySelector(`[data-account-hide="${claudeLab.id}"]`));
+  expect(hidden).toEqual([claudeLab.id]);
+});

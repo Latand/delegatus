@@ -1,25 +1,26 @@
+import type { ListLane } from "./archiveList";
 import { MERGE_REASONS } from "@/lib/forge/mergeReasons";
 import type { Pipeline } from "./types";
 
 type SuccessorKey = string;
-type MergeSuccessorIndex = {
-  targetPr: Map<SuccessorKey, Pipeline>;
-  targetBranch: Map<SuccessorKey, Pipeline>;
-  targetUnnumberedBranch: Map<SuccessorKey, Pipeline>;
-  mergePr: Map<SuccessorKey, Pipeline>;
+type MergeSuccessorIndex<T extends ListLane> = {
+  targetPr: Map<SuccessorKey, T>;
+  targetBranch: Map<SuccessorKey, T>;
+  targetUnnumberedBranch: Map<SuccessorKey, T>;
+  mergePr: Map<SuccessorKey, T>;
 };
 
 const targetPrKey = (repository: string, pr: number) => JSON.stringify([repository, pr]);
 const targetBranchKey = (repository: string, branch: string) => JSON.stringify([repository, branch]);
 
-function addOwner(index: Map<SuccessorKey, Pipeline>, key: SuccessorKey, candidate: Pipeline): void {
+function addOwner<T extends ListLane>(index: Map<SuccessorKey, T>, key: SuccessorKey, candidate: T): void {
   const current = index.get(key);
   if (!current || current.delivery!.epoch < candidate.delivery!.epoch) index.set(key, candidate);
 }
 
 /** Build one bounded owner lookup for a pipeline snapshot. */
-export function indexMergeSuccessors(lanes: readonly Pipeline[], deliveryAuthority = false): MergeSuccessorIndex {
-  const owners: MergeSuccessorIndex = {
+export function indexMergeSuccessors<T extends ListLane>(lanes: readonly T[], deliveryAuthority = false): MergeSuccessorIndex<T> {
+  const owners: MergeSuccessorIndex<T> = {
     targetPr: new Map(), targetBranch: new Map(), targetUnnumberedBranch: new Map(), mergePr: new Map(),
   };
   for (const candidate of lanes) {
@@ -42,16 +43,16 @@ export function indexMergeSuccessors(lanes: readonly Pipeline[], deliveryAuthori
 }
 
 /** A released delivery's merge belongs to the newer active or completed owner of its PR. */
-export function mergeSuccessor(lane: Pipeline, owners: MergeSuccessorIndex): Pipeline | undefined {
+export function mergeSuccessor<T extends ListLane>(lane: Pipeline, owners: MergeSuccessorIndex<T>): T | undefined {
   const delivery = lane.delivery;
   if (lane.state !== "completed" || !delivery || delivery.active) return undefined;
   return deliverySuccessor(lane, owners);
 }
 
-function deliverySuccessor(lane: Pipeline, owners: MergeSuccessorIndex): Pipeline | undefined {
+function deliverySuccessor<T extends ListLane>(lane: Pipeline, owners: MergeSuccessorIndex<T>): T | undefined {
   const delivery = lane.delivery;
   if (!delivery) return undefined;
-  const matches: Pipeline[] = [];
+  const matches: T[] = [];
   const target = delivery.target;
   const branchKey = targetBranchKey(target.repository, target.branch);
   if (target.pr == null) {
@@ -74,7 +75,7 @@ function deliverySuccessor(lane: Pipeline, owners: MergeSuccessorIndex): Pipelin
 
 /** Queue authority includes claims that have not reached merge admission yet.
  * Completion releases publication, so active:false alone does not revoke merge. */
-export function mergeWithdrawalReason(lane: Pipeline, owners: MergeSuccessorIndex): string | null {
+export function mergeWithdrawalReason(lane: Pipeline, owners: MergeSuccessorIndex<ListLane>): string | null {
   if (lane.state === "closed") return "Lane is closed";
   const delivery = lane.delivery;
   if (delivery?.disposition === "comparison") return "comparison lane does not own publication";

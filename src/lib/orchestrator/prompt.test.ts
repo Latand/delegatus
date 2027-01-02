@@ -7,6 +7,7 @@ import os from "node:os";
 import { expect, test } from "bun:test";
 
 import { OPERATOR_CORRECTION_RULE, ROLE_DEFAULTS, WORKING_RULES, WORKING_RULES_SHORT } from "@/lib/roles/defaults";
+import { seatTextLink } from "./seatText";
 import { launchOverheadBytes } from "./handoffDigest";
 import { loadRoleDefinitionsOrDefaults, loadRoleRegistrySnapshot, saveRoleMapping } from "@/lib/roles/store";
 import { resolveSpawnRole, roleSpawnPrompt } from "@/lib/roles/registry";
@@ -18,6 +19,7 @@ import {
   ORCHESTRATOR_BOARD_REPORT_HEADING,
   ORCHESTRATOR_INITIAL_STATUS_DIRECTIVE,
   ORCHESTRATOR_PROMPT_VERSION,
+  ORCHESTRATOR_SECRET_DIRECTIVE,
   ORCHESTRATOR_PROTOTYPE_DIRECTIVE,
   ORCHESTRATOR_REPORTS_AND_PROJECTS_DIRECTIVE,
   ORCHESTRATOR_REPORTS_AND_PROJECTS_HEADING,
@@ -46,7 +48,7 @@ test("the manager draft defaults to the Claude Opus alias on low effort through 
 /* Seats record the mandate version they were spawned on; `get_orchestrator` reports
    this constant as defaultPromptVersion, so an older seat reads as stale without a diff. */
 test("the default mandate advances and marks the previous seat stale", () => {
-  expect(ORCHESTRATOR_PROMPT_VERSION).toBe(80);
+  expect(ORCHESTRATOR_PROMPT_VERSION).toBe(83);
   /* #1720, and again #1760 — a seat already running keeps the mandate it was
      delivered, so the version bump is the only thing that surfaces a changed
      section until its next spawn, adoption or rotation. #1749 is the change
@@ -145,7 +147,10 @@ test("the default mandate advances and marks the previous seat stale", () => {
   expect(orchestratorMandateStale(77)).toBe(true);
   expect(orchestratorMandateStale(78)).toBe(true);
   expect(orchestratorMandateStale(79)).toBe(true);
-  expect(orchestratorMandateStale(80)).toBe(false);
+  expect(orchestratorMandateStale(80)).toBe(true);
+  expect(orchestratorMandateStale(81)).toBe(true);
+  expect(orchestratorMandateStale(82)).toBe(true);
+  expect(orchestratorMandateStale(83)).toBe(false);
 });
 
 test("Legatus mandates distinguish a passed final fix from a failed fixer", () => {
@@ -264,6 +269,13 @@ const PROMPT_FINGERPRINTS: Readonly<Record<number, string>> = {
   78: "9512d2db79ca4b9e268400ca77a599010ffbcac98f66b9d40c98273a89ffb024",
   79: "2abb471dbb7233967d5711224c76a185102b2aa5fbfd9c29c64cf3fb6bb1ec9e",
   80: "e2463c80242e05c14424f95ffc6f972341426e37137223cc307a61f1b7dd2a72",
+  // v81 drops the duty to point the operator's view with request_attention.
+  81: "0bb151564faf5a5cbc9afa48aea7bfc3795a0ef24999d2ffafc0cb4e470a991f",
+  // The chat-decision branch independently used v81 with fingerprint
+  // 784ba8a9cf6f0ebfb9b1a364b9bd7be9e46a1e3fc42e8a24b800001d7f9cd88c.
+  // v82 adds its line to main's mandate.
+  82: "c7b63f0f002649b1cf7fdc2194b0a25e0ad480fcc326ac592c2422d53a6dfe1b",
+  83: "fd09075a4411fca34d209ea1bd94e7859790931889d381a22f2ae7eea5da10f1",
 };
 
 /* v30: a proactive seat keeps accepted work moving, so the greeting says what
@@ -650,6 +662,29 @@ test("delivery replaces a role table the mandate already carries, so it is alway
   expect(orchestratorMandateForDelivery(fresh)).toBe(fresh);
 });
 
+test("delivery preserves quoted and standalone headings while replacing generated tables and links", () => {
+  const order = `Quote "${ORCHESTRATOR_ROLE_TABLE_HEADING}" verbatim.\n\n${ORCHESTRATOR_ROLE_TABLE_HEADING}\nKeep these instructions.`;
+  const stale = orchestratorRoleTable([]);
+  const linked = ORCHESTRATOR_ROLE_TABLE_HEADING + seatTextLink("previous-table");
+  const fresh = orchestratorMandateForDelivery([order, stale, linked, "Continue."].join("\n\n"));
+  expect(fresh).toStartWith(order);
+  expect(fresh).toBe(orchestratorMandateForDelivery(order + "\n\nContinue."));
+});
+
+test("delivery preserves orders adjacent to table rows, override notes and table links", () => {
+  const overridden = ROLE_DEFAULTS.map(role => ({ ...role, promptScaffold: "custom" }));
+  const stale = orchestratorRoleTable(overridden);
+  const linked = ORCHESTRATOR_ROLE_TABLE_HEADING + seatTextLink("previous-table");
+  const before = "Check the queue.";
+  const after = "- Hold the release.";
+  const expected = orchestratorMandateForDelivery(before + "\n" + after);
+  for (const section of [stale, linked, stale + "\n" + linked]) {
+    const fresh = orchestratorMandateForDelivery([before, section, after].join("\n"));
+    expect(fresh).toBe(expected);
+    expect(orchestratorMandateForDelivery(fresh)).toBe(fresh);
+  }
+});
+
 test("the role table keeps the delivered default inside the structured envelope", () => {
   const delivered = orchestratorMandateForDelivery(ORCHESTRATOR_SYSTEM_PROMPT);
   const section = delivered.slice(delivered.indexOf(ORCHESTRATOR_ROLE_TABLE_HEADING));
@@ -688,8 +723,9 @@ test("the role table keeps the delivered default inside the structured envelope"
      same 536 bytes take from a rotation's history. */
   /* v59 adds the correction duty once in rule 13, spending 250 bytes of the
      reserved history room; the actual structured envelope remains the bound. */
+  /* v82 adds the chat-decision line, 67 bytes. */
   expect(Buffer.byteLength(delivered)).toBeLessThan(MAX_STRUCTURED_TEXT_BYTES - 1_600);
-  expect(Buffer.byteLength(delivered) + launchOverheadBytes("spawn", { mode: "standard" })).toBeLessThan(MAX_STRUCTURED_TEXT_BYTES - 1_400);
+  expect(Buffer.byteLength(delivered) + launchOverheadBytes("spawn", { mode: "standard" })).toBeLessThan(MAX_STRUCTURED_TEXT_BYTES - 1_400 + 67);
 });
 
 /* docs/design/model-sizing-tiers.md §4: the seat sizes every lane, reads each
@@ -901,8 +937,8 @@ test("delivery replaces every rewritten v54 directive by exact match", () => {
   }
   for (const retired of ["suggest_replies", "Reply drafts"]) expect(v54).toContain(retired);
   for (const retired of ["suggest_replies", "Reply drafts", "reply draft"]) expect(delivered).not.toContain(retired);
-  /* Removing the section leaves one blank line between its neighbours. */
-  expect(delivered).toContain("Targets are typed by kind (conversation, stage, pipeline, task, draft, region, point) and the tool schema gives each shape and intent.\n\n## Delegatus's clock");
+  /* Removing a section leaves one blank line between its neighbours. */
+  expect(delivered).toMatch(/[^\n]\n\n## Delegatus's clock/);
   expect(delivered).not.toContain("\n\n\n");
   expect(orchestratorMandateForDelivery(delivered)).toBe(delivered);
   expect(orchestratorMandateWithRoleTable(v54, null)).toBe(orchestratorMandateWithRoleTable(orchestratorMandateWithRoleTable(v54, null), null));
@@ -950,6 +986,28 @@ test("delivery sends a v56 mandate's proposals to a decision form by exact match
   expect(orchestratorMandateForDelivery(delivered)).toBe(delivered);
   /* A bespoke mandate's own wording about proposals survives. */
   expect(orchestratorMandateForDelivery("Coordinate. Proposals are offered in chat.")).toContain("Proposals are offered in chat.");
+});
+
+/* A stored mandate keeps its text until a seat request composes a new intent.
+   The secret line used to be placed by the attention paragraph; that paragraph
+   is gone, so every shipped shape must still receive the line, once, and lose
+   the duty to move the operator's view. The v80 fixture is that default byte
+   for byte. */
+for (const version of [54, 55, 56, 57, 64, 65, 80]) test(`an upgraded v${version} mandate holds the secret line once and no duty to move the view`, () => {
+  const shipped = fs.readFileSync(path.join(import.meta.dir, `fixtures/mandate-v${version}.txt`), "utf8");
+  expect(createHash("sha256").update(shipped).digest("hex")).toBe(PROMPT_FINGERPRINTS[version]!);
+  const lines = (text: string) => text.split("\n");
+  const upgraded = orchestratorMandateUpgraded(shipped);
+  expect(lines(upgraded).filter((line) => line === ORCHESTRATOR_SECRET_DIRECTIVE)).toHaveLength(1);
+  expect(upgraded).not.toContain("request_attention");
+  /* The line stands right after the paragraph on the gateway's directives, which stays whole. */
+  const directives = lines(shipped).find((line) => line.includes("[bridge ref=<seq>]"))!;
+  expect(lines(upgraded)[lines(upgraded).indexOf(directives) + 1]).toBe(ORCHESTRATOR_SECRET_DIRECTIVE);
+  /* Every heading but the attention section's own survives, and a second upgrade changes nothing. */
+  const headings = (text: string) => lines(text).filter((line) => line.startsWith("## ") && !line.includes("(request_attention)"));
+  for (const heading of headings(shipped)) expect(headings(upgraded)).toContain(heading);
+  expect(orchestratorMandateUpgraded(upgraded)).toBe(upgraded);
+  if (version === 80) expect(upgraded).toBe(ORCHESTRATOR_SYSTEM_PROMPT);
 });
 
 /* docs/design/gpt-6-role-prompts.md §3.3, the operator's answer of

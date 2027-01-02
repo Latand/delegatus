@@ -23,16 +23,29 @@ export function logTail(log: string): string {
   } finally { fs.closeSync(fd); }
 }
 
+/** The log holds the run's output and the exit file holds its verdict. A
+ * stage can delete the log while the ticket and its exit stay intact. A missing log reads as an empty tail;
+ * every other refusal (symlink, hard link, foreign owner) still stands. */
+function tailUnlessRemoved(log: string): string {
+  try { return logTail(log); }
+  catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+    return "";
+  }
+}
+
 export function gateSnapshot(log: string): { state: string; code: number; tail: string } {
   const dir = directory(log);
   const owner = JSON.parse(fs.readFileSync(path.join(dir, "owner.json"), "utf8"));
   const ownerAlive = cpuOwnerStatus(owner) === "alive" && !cpuOwnerExited(owner);
-  const tail = logTail(log);
+  // Read the durable exit before the tail so a published verdict is never
+  // hidden behind an output file that disappeared after it was written.
   if (fs.existsSync(path.join(dir, "exit"))) {
     const result = fs.readFileSync(path.join(dir, "exit"), "utf8");
     if (!/^\d+\n$/.test(result) || Number(result) > 255) throw new Error("invalid gate exit record");
-    return { state: `finished exit=${Number(result)}`, code: Number(result), tail };
+    return { state: `finished exit=${Number(result)}`, code: Number(result), tail: tailUnlessRemoved(log) };
   }
+  const tail = tailUnlessRemoved(log);
   if (!ownerAlive) {
     throw new Error("gate recorder ownership unavailable; no exit result recorded");
   }

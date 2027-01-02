@@ -6,6 +6,7 @@ import path from "node:path";
 import { publicationCheckBinding, readPublicationCheckReceipt } from "../src/lib/git/publicationCheckReceipt";
 import { redactBounded } from "../src/lib/monitor/redact";
 import { installedGateAdmissionEnv } from "../src/lib/runtime/agentSignalSandbox";
+import { bindGateCheckRoot } from "../src/lib/runtime/gateCheckTool";
 import { CPU_QUEUE_MAX_WAIT_MS, CPU_QUEUE_SPACING_MS, CPU_QUEUE_STALE_GRACE_MS } from "../src/lib/runtime/cpuAdmission";
 import { withoutInheritedGate } from "../src/lib/testing/inheritedGateEnv";
 import { realExec } from "../src/lib/workflows/provision";
@@ -453,6 +454,33 @@ command -p git "$@"
   }
 }, 50_000);
 
+function recorderEnv(root: string) {
+  const binding = bindGateCheckRoot(root)!;
+  return {
+    TMPDIR: root,
+    LLV_GATE_CHECK_LAUNCH_ROOT: binding.root,
+    LLV_GATE_CHECK_ROOT: binding.physicalRoot,
+    LLV_GATE_CHECK_ROOT_DIRECTORY_IDENTITY: binding.rootDirectoryIdentity,
+  };
+}
+
+test.skipIf(process.platform !== "linux")("a nested recorded run keeps its log under an isolated TMPDIR", async () => {
+  const f = fixture();
+  try {
+    const outer = path.join(f.dir, "outer"), isolated = path.join(f.dir, "isolated");
+    fs.mkdirSync(outer);
+    fs.mkdirSync(isolated);
+    const inherited = { ...f.env, ...recorderEnv(outer) };
+    const log = path.join(isolated, "nested.log");
+    const result = await realExec("bash", ["scripts/gate-slot.sh", "--record", log, "echo", "nested output"],
+      process.cwd(), { ...inherited, ...recorderEnv(isolated),
+        LLV_GATE_BUN: process.execPath, LLV_GATE_RUNNER: "off", DELEGATUS_CPU_PRESSURE: "off" }, { timeoutMs: 20_000 });
+    expect(result.code, result.stderr).toBe(0);
+    expect(fs.readFileSync(log, "utf8")).toContain("nested output");
+    expect(fs.readdirSync(outer)).toEqual([]);
+  } finally { f.close(); }
+}, 25_000);
+
 test.skipIf(process.platform !== "linux").each([
   { cap: 1, mode: "drain" }, { cap: 2, mode: "drain" }, { cap: 6, mode: "drain" }, { cap: 1, mode: "deadline" },
   { cap: 2, mode: "recorder identity changed" },
@@ -473,7 +501,7 @@ test.skipIf(process.platform !== "linux").each([
   try {
     fs.mkdirSync(hook.writablePath("scripts/gate-runner"));
     const env: NodeJS.ProcessEnv = { ...hook.env, ...f.env, PATH: process.env.PATH, LLV_GATE_BUN: process.execPath,
-      LLV_GATE_SLOTS: String(cap), LLV_GATE_RUNNER: "off", TMPDIR: f.dir,
+      LLV_GATE_SLOTS: String(cap), LLV_GATE_RUNNER: "off", ...recorderEnv(f.dir),
       LLV_GATE_PUSH_DEADLINE: undefined, LLV_GATE_PUBLICATION_RECEIPT: undefined, LLV_GATE_SANDBOX_RECORD: undefined };
     withoutInheritedGate(env, { keepSandbox: true });
     const legacy = legacyGateTree(f.dir);
@@ -576,7 +604,7 @@ test.skipIf(process.platform !== "linux").each([
   }
 }, 60_000);
 
-test.skipIf(!hasUserManager).each([false, true])("the real publication preparer binds its bootstrap proof to the entry (mismatch: %s)", async mismatch => {
+test.skipIf(!hasUserManager).each([false, true])("the real publication preparer binds its bootstrap proof to the entry (mismatch: %p)", async mismatch => {
   const f = fixture(), roots: string[] = [], control = new AbortController();
   const { fixture: publicationFixture } = createPublicationFixtures(process.cwd(), roots);
   const hook = publicationFixture();

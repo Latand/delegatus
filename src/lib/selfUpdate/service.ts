@@ -1,10 +1,12 @@
 import { registerCleanerReleaseSweep, registerDiskPressureSweep } from "@/lib/state/diskPressureSweeps";
 import type { CleanerSlice } from "@/lib/cleaner/diskJournal";
 import { diskCleanerAllowed } from "@/lib/cleaner/diskState";
-import { checkoutAdmission } from "./deploymentAdmission";
+import { withViewerOperation } from "@/lib/viewerLoopMonitor";
+import { checkoutAdmission, DEPLOY_ADMISSION_WAIT_MS, DeploymentAdmissionBudget } from "./deploymentAdmission";
 import { assertApprovedRevision, DeploymentRevisionRefused, isRevisionPrefix } from "@/lib/runtime/canonicalRevision";
 import { resolveTrackedRevision } from "./git";
 import { prepareLauncherCredentials, releaseLauncherCredentials } from "../../../bin/launcher-credentials.mjs";
+import { managerOutcomeUnknown, restartIntentFile, withdrawRestartIntent, writeRestartIntent } from "../../../bin/restart-intent.mjs";
 import { cliRuntimeHostConfig } from "../../../bin/server-runtime.mjs";
 /* The self-update service (#2007): one per web process, behind the Update
    surface's routes. It holds the update check, and either the checkout
@@ -46,7 +48,7 @@ import type { ViewerDeploymentList, ViewerDeploymentReceipt, ViewerDeploymentReq
 
 import { failedUpdateId, launchUpdateAgent, productionUpdateAgentPorts, updateAgentView, type UpdateAgentPorts, type UpdateAgentResult } from "./agentFallback";
 import { applyCheck, initialCheck, type CheckSlice, type ManagedComparison, type ManagedServing } from "./checkState";
-import { CheckError, ensureCommit, targetOnCurrentBranch, trackedUpdateHistory, updateRange, type CheckInput, type CheckOutcome } from "./git";
+import { CheckError, ensureCommit, GREEN_SCAN_LIMIT, targetOnCurrentBranch, trackedUpdateHistory, updateRange, type CheckInput, type CheckOutcome } from "./git";
 import { readLauncherRecord, launcherControlFile, type LauncherProcess, type LauncherRecord, type LauncherRole } from "./launcher";
 import {
   DeploymentBusyError,
@@ -99,6 +101,7 @@ export interface RunnerPort {
 }
 
 export interface ServiceDeps {
+  admissionNow?(): number;
   now(): number;
   protectedWork?: WorkEvidence;
   env: Readonly<Record<string, string | undefined>>;
@@ -185,12 +188,20 @@ const SAVE_DELAY_MS = 1_000;
 const DEPLOYMENT_WATCH_MS = 1_000;
 const UNDESCRIBABLE_HOLD_MS = 30_000;
 const DEPLOY_BUSY_WAIT_MS = 1000;
-const DEPLOY_ADMISSION_WAIT_MS = 10_000;
 const LAUNCH_SETUP_WAIT_MS = 60_000;
 const LAUNCH_SETUP_CLEANUP_WAIT_MS = 1_000;
 
-function launchSetupRefusal(launchId: string): string {
-  return `Stage launch setup is still settling (launch ${launchId}). The Viewer was kept running.`;
+export function launchSetupRefusal(launchId: string, quiet?: Pick<QuietPorts, "launchSetupPipeline">): string {
+  const detail = `Stage launch setup is still settling (launch ${launchId}`;
+  const next = "The Viewer was kept running. Retry the deploy after setup settles.";
+  let pipeline;
+  try { pipeline = quiet?.launchSetupPipeline?.(launchId); }
+  catch {
+    return `${detail}). ${next} Ask the Delegatus operator to verify the owner and cleanup for this launch ID.`;
+  }
+  const owner = pipeline ? `pipeline ${pipeline.id}${pipeline.stageId ? `, stage ${pipeline.stageId}` : ""}` : "spawn";
+  const action = pipeline ? "Look up this launch ID in the pipeline's stage attempts" : "Check the original spawn result for this launch ID";
+  return `${detail}, owned by ${owner}). ${action}. ${next} If it stays blocked, ask the Delegatus operator to verify cleanup for this launch ID.`;
 }
 
 type CheckoutBusyReceipt = { state: "busy"; deploymentId?: string; revision?: string;
@@ -217,7 +228,7 @@ class Changes {
 
 class StaleApplyDispatch extends Error {}
 class LaunchSetupApplyRefusal extends StaleApplyDispatch {
-  constructor(readonly requestId: string, launchId: string) { super(launchSetupRefusal(launchId)); }
+  constructor(readonly requestId: string, launchId: string, quiet?: QuietPorts) { super(launchSetupRefusal(launchId, quiet)); }
 }
 
 export class SelfUpdateService {
@@ -442,7 +453,8 @@ export class SelfUpdateService {
     this.changes.emit();
     if (this.pollTimer) clearTimeout(this.pollTimer);
     this.pollTimer = null;
-    if (enabled) { this.ensureChecked(); void this.autoTick(); }
+    // The automatic target is judged by a check made while they are on.
+    if (enabled) { if (this.slice.autoTarget === undefined && this.slice.check.state !== "checking") void this.check(); else this.ensureChecked(); void this.autoTick(); }
     else this.schedulePoll();
     return { ok: true, ...(receiptId ? { replaySnapshot } : {}) };
   }
@@ -478,7 +490,9 @@ export class SelfUpdateService {
     if (this.disabledByAdmin) return { availability: "disabled-by-admin", enabled: false, off: null, phase: "idle", target: null, green: null, blockers: null, waitingSince: null, longWait: false, decision: null, drain: null };
     const built = snapshot.installed.sha;
     const target = auto.off ? (this.described.get(auto.off.target) ?? { ...UNKNOWN_REVISION, sha: auto.off.target, short: shortSha(auto.off.target) })
-      : auto.drain ? auto.drain.target : auto.managedPending?.target ?? this.slice.available ?? (built && (snapshot.serving.web?.sha !== built || snapshot.serving.runtimeHost?.sha !== built) ? snapshot.installed : null);
+      // With no green revision to install, the offered one and its verdict
+      // say what automatic updates wait for.
+      : auto.drain ? auto.drain.target : auto.managedPending?.target ?? this.autoAvailable() ?? this.slice.available ?? (built && (snapshot.serving.web?.sha !== built || snapshot.serving.runtimeHost?.sha !== built) ? snapshot.installed : null);
     const sha = target?.sha ?? null;
     const pending = auto.pending;
     const managedPending = auto.managedPending;
@@ -648,7 +662,7 @@ export class SelfUpdateService {
     if (!this.autoEnabled && !this.hasAutoCustody()) return;
     if ((await this.autoAvailability(decision)) !== "available" || (!this.autoEnabled && !this.hasAutoCustody()) || this.auto.pending) return;
     const staleBuilt = snapshot.installed.sha && (snapshot.serving.web?.short !== snapshot.installed.short || snapshot.serving.runtimeHost?.short !== snapshot.installed.short);
-    const target = this.auto.drain ? this.auto.drain.target : this.slice.available ?? ((staleBuilt || this.auto.waitingSince) ? snapshot.installed : null);
+    const target = this.auto.drain ? this.auto.drain.target : this.autoAvailable() ?? ((staleBuilt || this.auto.waitingSince) ? snapshot.installed : null);
     if (!target?.sha) return;
     const serves = (revision: Revision | null) => revision?.sha === target.sha || revision?.short === target.short;
     if (snapshot.installed.sha === target.sha && observedHealthy && serves(snapshot.serving.web) && serves(snapshot.serving.runtimeHost)) {
@@ -671,7 +685,7 @@ export class SelfUpdateService {
       if (snapshot.busy || this.checking || snapshot.check.state === "checking" || needsMemory()) return;
       green = await this.refreshGreen(target.sha, record.checkout!, green);
       const admissionSnapshot = await this.snapshot();
-      if (green.state !== "green" || (!this.autoEnabled && !this.hasAutoCustody()) || this.auto.pending || (!this.draining() && this.slice.available?.sha !== target.sha)
+      if (green.state !== "green" || (!this.autoEnabled && !this.hasAutoCustody()) || this.auto.pending || (!this.draining() && this.autoAvailable()?.sha !== target.sha)
         || this.active() || admissionSnapshot.busy || this.checking || admissionSnapshot.check.state === "checking" || needsMemory()) return;
       const runner = this.runnerFor(record);
       if (!this.auto.rollbackCaptured) {
@@ -771,12 +785,19 @@ export class SelfUpdateService {
     }
   }
 
+  /** The revision automatic updates install: the newest the last check found
+      green under the automatic policy, or the offered update when that check
+      did not judge one. A red or unfinished tip is never this target. */
+  private autoAvailable(): Revision | null {
+    return this.slice.autoTarget !== undefined ? this.slice.autoTarget : this.slice.available;
+  }
+
   private async autoGreen(target: string, repo: string, now: number): Promise<GreenVerdict> {
     let green = this.auto.green[target] ?? null;
     if (!green || (["pending", "unknown", "red", "untested-tree"].includes(green.state) && (!green.nextAt || Date.parse(green.nextAt) <= now))) {
       green = await this.greenReader.read(this.deps.remote, this.deps.branch, target, repo, green?.firstReadAt, ["red", "untested-tree"].includes(green?.state ?? ""));
       if (["pending", "unknown", "red", "untested-tree"].includes(green.state)) green = { ...green, nextAt: green.nextAt ?? new Date(now + 15 * 60_000).toISOString() };
-      this.auto = { ...this.auto, green: Object.fromEntries(Object.entries({ ...this.auto.green, [target]: green }).slice(-8)) };
+      this.auto = { ...this.auto, green: Object.fromEntries(Object.entries({ ...this.auto.green, [target]: green }).slice(-2 * GREEN_SCAN_LIMIT)) };
       this.saveAuto();
     }
     return green;
@@ -801,9 +822,9 @@ export class SelfUpdateService {
       current green main. Keep the cohort's hold and cumulative wait intact. */
   private async advanceFailedDrain(target: Revision, repo: string, now: number, managed = false): Promise<void> {
     const drain = this.auto.drain;
-    const candidate = this.slice.available;
+    const candidate = this.autoAvailable();
     const eligible = () => this.autoEnabled && !this.hasAutoCustody() && !this.checking
-      && this.slice.check.state === "update-available" && this.slice.available?.sha === candidate?.sha
+      && this.slice.check.state === "update-available" && this.autoAvailable()?.sha === candidate?.sha
       && this.auto.drain?.id === drain?.id && this.auto.drain?.target.sha === target.sha
       && this.auto.green[target.sha]?.state === "red"
       && this.runner?.state.state !== "running" && this.savedUpdate?.state !== "running";
@@ -837,7 +858,7 @@ export class SelfUpdateService {
       this.saveAuto();
     }
     if (!this.draining()) {
-      const revision = snapshot.mode === "checkout" && snapshot.installed.sha === target ? snapshot.installed : snapshot.available;
+      const revision = snapshot.mode === "checkout" && snapshot.installed.sha === target ? snapshot.installed : this.autoAvailable();
       if (revision?.sha === target) {
         const drain = { id: randomUUID(), target: revision, since: at, overranAt: null, blockers: null };
         // Checkpoint ownership before publishing persistent admission. Both
@@ -1067,7 +1088,7 @@ export class SelfUpdateService {
       // and do not admit a request. Re-enabling will re-check current policy.
       if (!this.autoEnabled) return;
       if ((this.slice.check.state === "update-available" || this.slice.check.state === "up-to-date")
-        && this.slice.available?.sha !== pending.target.sha) {
+        && this.autoAvailable()?.sha !== pending.target.sha) {
         // The host does not know this key and a successful check moved past
         // its target. No accepted transaction remains to own launch custody.
         // Recheck admission without resetting the cumulative wait.
@@ -1081,8 +1102,8 @@ export class SelfUpdateService {
     if (!this.autoEnabled) return;
     if ((await this.autoAvailability(decision)) !== "available" || !this.autoEnabled || managedActive(this.managed)
       || this.checking || snapshot.check.state === "checking") return;
-    const target = this.draining() ? this.auto.drain!.target : pending?.target ?? this.slice.available;
-    if (this.slice.check.state !== "update-available" || !target?.sha || (!this.draining() && this.slice.available?.sha !== target.sha)
+    const target = this.draining() ? this.auto.drain!.target : pending?.target ?? this.autoAvailable();
+    if (this.slice.check.state !== "update-available" || !target?.sha || (!this.draining() && this.autoAvailable()?.sha !== target.sha)
       || snapshot.installed.sha === target.sha
       || this.managed?.phase === "succeeded" && this.managed.target === target.sha) return;
     const now = this.deps.now();
@@ -1110,7 +1131,7 @@ export class SelfUpdateService {
     const finalSnapshot = await this.snapshot();
     const finalProbe = this.deps.quiet ? await probeQuiet(finalSnapshot, this.deps.quiet, this.deps.now(), this.draining(), "live") : null;
     this.autoBlockers = finalProbe?.blockers ?? null;
-    if (!this.quietAdmits(finalProbe) || (!this.draining() && finalSnapshot.available?.sha !== target.sha) || finalSnapshot.installed.sha === target.sha
+    if (!this.quietAdmits(finalProbe) || (!this.draining() && this.autoAvailable()?.sha !== target.sha) || finalSnapshot.installed.sha === target.sha
       || this.checking || finalSnapshot.check.state === "checking" || !this.autoEnabled) {
       this.auto = { ...this.auto, quietSince: null, lastBlockers: finalProbe?.blockers ?? this.auto.lastBlockers };
       this.saveAuto();
@@ -1126,7 +1147,7 @@ export class SelfUpdateService {
       const current = await this.decide();
       if (current.mode !== "managed" || (await this.autoAvailability(current)) !== "available" || !this.autoEnabled
         || managedActive(this.managed) || this.checking || this.slice.check.state !== "update-available"
-        || (!this.draining() && this.slice.available?.sha !== target.sha)) return;
+        || (!this.draining() && this.autoAvailable()?.sha !== target.sha)) return;
       green = await this.refreshGreen(target.sha, repo, green);
       const currentArtifact = await this.managedArtifactGreen(target.sha, repo, this.deps.now(), true);
       if (currentArtifact.state !== "green") {
@@ -1141,7 +1162,7 @@ export class SelfUpdateService {
       this.autoBlockers = admissionProbe?.blockers ?? null;
       if (activeRestartGate(gateFile, this.deps.now()) !== gateId || !reachable || green.state !== "green" || !this.quietAdmits(admissionProbe) || !this.autoEnabled || this.checking || this.active()
         || admissionSnapshot.check.state === "checking" || admissionSnapshot.installed.sha === target.sha
-        || (!this.draining() && (admissionSnapshot.available?.sha !== target.sha || this.slice.available?.sha !== target.sha))) {
+        || (!this.draining() && this.autoAvailable()?.sha !== target.sha)) {
         this.auto = { ...this.auto, quietSince: null, lastBlockers: admissionProbe?.blockers ?? this.auto.lastBlockers };
         this.saveAuto();
         return;
@@ -1325,7 +1346,7 @@ export class SelfUpdateService {
     // ApplyController alone releases its request's hold after serving proof.
     if (!lease?.persistent || lease.id === "unreadable" || lease.id === this.apply.current?.requestId
       || !/^[a-f0-9]{40}$/i.test(lease.target)) return;
-    const target = [this.auto.managedPending?.target, this.slice.available, this.slice.installed]
+    const target = [this.auto.managedPending?.target, this.slice.autoTarget, this.slice.available, this.slice.installed]
       .find(revision => revision?.sha === lease.target)
       ?? { ...UNKNOWN_REVISION, sha: lease.target, short: shortSha(lease.target) };
     const admitted = this.hasAutoCustody();
@@ -1549,14 +1570,33 @@ export class SelfUpdateService {
 
   private async checkInput(decision: ModeDecision): Promise<CheckInput | null> {
     const { remote, branch } = this.deps;
+    const github = !!githubRepositoryOfRemote(remote);
+    // Automatic updates judge with their own policy and persisted verdicts,
+    // and only while they are on: an install with them off reads no more of
+    // GitHub than its Update needs.
+    const auto = (repo: string, managed: boolean) => github && this.autoEnabled ? {
+      auto: async (sha: string) => {
+        const verdict = await this.autoGreen(sha, repo, this.deps.now());
+        return verdict.state === "green" && managed ? this.managedArtifactGreen(sha, repo, this.deps.now()) : verdict;
+      },
+    } : {};
     if (decision.mode === "checkout" && decision.record?.checkout) {
-      const installed = (await new ReleasePointer(decision.record.releasePointer, decision.record.checkout).current()).sha || "HEAD";
-      return { repo: decision.record.checkout, remote, branch, installed };
+      const repo = decision.record.checkout;
+      const installed = (await new ReleasePointer(decision.record.releasePointer, repo).current()).sha || "HEAD";
+      return { repo, remote, branch, installed, ...(github ? { green: {
+        // The policy Update's own admission applies, so what it offers passes.
+        manual: (sha: string) => this.greenReader.read(remote, branch, sha, repo, undefined, false, "manual-update"),
+        ...auto(repo, false),
+      } } : {}) };
     }
     if (decision.mode === "managed") {
       const revision = this.deps.web.revision;
       if (!revision) throw new CheckError("no-release-target", "The serving Viewer revision is unknown");
-      return { repo: await this.deps.prepareCheckRepo(), remote, branch, installed: revision, fetchInstalled: true };
+      // Update installs the selection scan's newest verified revision; the
+      // offered tip stays the scan's starting point.
+      const repo = await this.deps.prepareCheckRepo();
+      const green = auto(repo, true);
+      return { repo, remote, branch, installed: revision, fetchInstalled: true, ...("auto" in green ? { green } : {}) };
     }
     return null;
   }
@@ -1973,7 +2013,7 @@ export class SelfUpdateService {
       const blocked = quiet.launchSetupBlocker();
       if (!blocked) return;
       const remaining = deadline - performance.now();
-      if (remaining <= 0) throw new LaunchSetupApplyRefusal(intent.requestId, blocked);
+      if (remaining <= 0) throw new LaunchSetupApplyRefusal(intent.requestId, blocked, quiet);
       await new Promise<void>(resolve => setTimeout(resolve, Math.min(250, remaining)));
     }
   }
@@ -2003,7 +2043,7 @@ export class SelfUpdateService {
       || !record.launcher.startIdentity || !this.deps.processAlive(record.launcher.pid, record.launcher.startIdentity)
       || existsSync(record.requestFile) || this.deps.quiet && activity === null
       || activity !== quietDispatchVersion(this.deps.quiet, this.deps.now()) || blockingLaunch) {
-      if (blockingLaunch) throw new LaunchSetupApplyRefusal(applyIntent.requestId, blockingLaunch);
+      if (blockingLaunch) throw new LaunchSetupApplyRefusal(applyIntent.requestId, blockingLaunch, this.deps.quiet);
       throw new StaleApplyDispatch("Stale apply dispatch was refused; accepted custody is retained");
     }
     if (current.record.launcher.relaunch === 1) {
@@ -2029,7 +2069,7 @@ export class SelfUpdateService {
         || JSON.stringify(finalIntent) !== binding || JSON.stringify(this.apply.current) !== binding
         || this.deps.quiet && activity === null || activity !== quietDispatchVersion(this.deps.quiet, this.deps.now())
         || lateBlockingLaunch || existsSync(current.record.requestFile)) {
-        if (lateBlockingLaunch) throw new LaunchSetupApplyRefusal(intent.requestId, lateBlockingLaunch);
+        if (lateBlockingLaunch) throw new LaunchSetupApplyRefusal(intent.requestId, lateBlockingLaunch, this.deps.quiet);
         throw new StaleApplyDispatch("Stale credential preflight was refused; accepted custody is retained");
       }
       writeAtomic(launcherControlFile(current.record.requestFile, "trial"), {
@@ -2123,7 +2163,7 @@ export class SelfUpdateService {
           || this.deps.quiet && preflightActivity === null
           || preflightActivity !== quietDispatchVersion(this.deps.quiet, this.deps.now())
           || blockingLaunch || existsSync(record.requestFile))
-          return refuse(409, "cannot-restart", blockingLaunch ? launchSetupRefusal(blockingLaunch) : "Stale launcher preflight was refused; accepted custody is retained");
+          return refuse(409, "cannot-restart", blockingLaunch ? launchSetupRefusal(blockingLaunch, this.deps.quiet) : "Stale launcher preflight was refused; accepted custody is retained");
         if (!loads) {
           const previousEntry = this.deps.install ? this.deps.install.entry(record)
             : readFileSync(`/proc/${record.launcher.pid}/cmdline`, "utf8").split("\0").find(arg => arg.endsWith("/bin/cli.mjs"));
@@ -2156,9 +2196,13 @@ export class SelfUpdateService {
           try {
             if (this.deps.install) this.deps.install.run(action, recovery);
             else runInstallAction(action, undefined, recovery, { root, launcherPid: record.launcher.pid });
-          } catch {
-            rmSync(file, { force: true });
-            return refuse(503, "cannot-restart", "The service recovery was not accepted; update custody is retained");
+          } catch (error) {
+            // A queued helper still needs its plan. Observe the same bounded
+            // settlement after losing the submission reply.
+            if (!managerOutcomeUnknown(error)) {
+              rmSync(file, { force: true });
+              return refuse(503, "cannot-restart", "The service recovery was not accepted; update custody is retained");
+            }
           }
           // The helper runs outside this service's unit and completes even
           // after this Viewer exits. A surviving caller reads its settlement.
@@ -2193,7 +2237,7 @@ export class SelfUpdateService {
         return refuse(409, "cannot-restart", "Update custody changed while waiting for stage launch setup");
       }
       const blockingLaunch = this.deps.quiet?.launchSetupBlocker?.();
-      if (blockingLaunch) return refuse(409, "cannot-restart", launchSetupRefusal(blockingLaunch));
+      if (blockingLaunch) return refuse(409, "cannot-restart", launchSetupRefusal(blockingLaunch, this.deps.quiet));
       const previousEntry = this.deps.install ? this.deps.install.entry(record)
         : readFileSync(`/proc/${record.launcher.pid}/cmdline`, "utf8").split("\0").find(arg => arg.endsWith("/bin/cli.mjs"));
       if (!previousEntry || !this.deps.processAlive(record.launcher.pid, record.launcher.startIdentity!)) return refuse(409, "cannot-restart", "The launcher identity changed");
@@ -2203,13 +2247,27 @@ export class SelfUpdateService {
       writeDrain(this.drainFile, { id: intent.requestId, target: intent.target, since: intent.startedAt, until: this.deps.now() + DRAIN_LEASE_MS, persistent: true });
       this.apply.patch({ state: "switching", externalRestart: true });
     }
+    let restart: { file: string; requestId: string } | undefined;
     try {
+      // The service manager sends the same TERM for restart and stop. A
+      // launcher without execve needs the same proof as deploy recovery.
+      if (record && action.id === "restart-service") {
+        const file = restartIntentFile(launcherControlFile(record.requestFile, "launcher"));
+        const { requestId } = writeRestartIntent(file, record.launcher, "service-update", 90_000);
+        restart = { file, requestId };
+      }
       if (this.deps.install) this.deps.install.run(action);
       else {
         const root = record?.checkout ?? (record ? packageRoot(record) : decision.installRoot);
         runInstallAction(action, undefined, undefined, root ? { root, launcherPid: record?.launcher.pid } : undefined);
       }
     } catch (error) {
+      if (restart && managerOutcomeUnknown(error)) {
+        // The helper may already be queued. Keep its trial and apply custody
+        // until the replacement launcher reconciles the handoff.
+        return refuse(503, "cannot-restart", "Service restart outcome unknown. Update custody is retained");
+      }
+      if (restart) withdrawRestartIntent(restart.file, restart.requestId);
       if (record && action.id === "restart-service") {
         this.apply.restoreUntaken(record);
         const trialFile = launcherControlFile(record.requestFile, "trial");
@@ -2262,31 +2320,30 @@ export class SelfUpdateService {
 
   async deployRevision(request: ViewerDeploymentRequest, authorize?: () => void): Promise<CheckoutDeployResult> {
     const requestedRevision = request.trackedRevision ?? request.ref ?? request.revision;
-    const deadlineAt = Date.now() + DEPLOY_ADMISSION_WAIT_MS;
     let attempt = 0;
     const settled = await checkoutAdmission(this.deps.dir, request, authorize, generation => { attempt = generation; return null; });
     if (settled) return settled;
+    const budget = new DeploymentAdmissionBudget(this.deps.admissionNow);
     const busyHolderSettled = Symbol("busy-holder-settled");
     const finishBusy = (record: LauncherRecord): Promise<CheckoutBusyReceipt | ViewerDeploymentReceipt | typeof busyHolderSettled> => checkoutAdmission(
       this.deps.dir, request, authorize, () => {
         const deployment = checkoutDeployments(this.deps.dir).find(row => !row.terminal);
         if (deployment) return { state: "busy", deploymentId: deployment.deploymentId, revision: deployment.revision };
         return this.checkoutHolder(record) ?? busyHolderSettled;
-      }, { attempt, retireOnBusy: true, deadlineAt },
+      }, { attempt, retireOnBusy: true, budget },
     );
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    const timeout = new Promise<ViewerDeploymentReceipt>((resolve, reject) => {
-      // Arm the absolute budget before invoking any admission callback: a
-      // synchronous green or health adapter can stall this event loop.
-      timer = setTimeout(() => {
-        void checkoutAdmission(this.deps.dir, { ...request, reconcileOnly: true }, authorize,
-          (): never => { throw new Error("Reconciliation cannot admit a deployment"); }, { attempt }).then(resolve, reject);
-      }, Math.max(0, deadlineAt - Date.now()));
+    const timeout = Promise.withResolvers<ViewerDeploymentReceipt>();
+    let stopWatching = () => {};
+    const startWatching = () => budget.watch(() => {
+      // The lock either replays a concurrent admission or fences this
+      // generation. A timeout leaves the key available for a retry.
+      void checkoutAdmission(this.deps.dir, request, authorize,
+        (): never => { throw new Error("Timeout cannot admit a deployment"); }, { attempt, budget })
+        .then(timeout.resolve, timeout.reject);
     });
     // Serialize target resolution with admission so two exact requests cannot build together.
     const preceding = this.deploying;
     const run: () => Promise<CheckoutDeployResult> = async () => {
-      if (preceding) await preceding.catch(() => {});
       authorize?.();
       if (!/^[A-Za-z0-9_.:-]{1,200}$/.test(request.idempotencyKey)) throw new Error("Invalid deployment idempotency key");
       const previous = checkoutDeploymentByIdempotencyKey(this.deps.dir, request.idempotencyKey);
@@ -2328,7 +2385,7 @@ export class SelfUpdateService {
               const current = checkoutDeployments(this.deps.dir).find(row => row.deploymentId === active.deploymentId);
               if (!current || current.revision !== target) throw new Error("The deployment changed during admission");
               return joinDeployment(current);
-            }, { attempt, deadlineAt });
+            }, { attempt, budget });
           }
         }
         const settledBusy = await finishBusy(record);
@@ -2357,12 +2414,12 @@ export class SelfUpdateService {
         revision = await registryRevision();
         if (revision.sha !== target) throw new DeploymentRevisionRefused("The requested revision has no published package; deploy its published revision");
       }
-      const observedGreen = await this.installRevisionGreen(record, target, "exact-deploy");
+      const observedGreen = await withViewerOperation("self-update.deployment-checks", () => this.installRevisionGreen(record, target, "exact-deploy"));
       // Running CI remains pending after the automatic check-wait budget expires.
       const green: GreenVerdict = observedGreen.state === "checks-timeout" ? { ...observedGreen, state: "pending" } : observedGreen;
       if (green.state !== "green") return checkoutAdmission(this.deps.dir, request, authorize, () => ({ state: "refused" as const, revision: target, code: "deploy_not_green" as const,
         outcome: "not-executed" as const, evidence: "not-admitted" as const, nextAction: "retry-same-key" as const, retryable: true as const, green,
-        error: `The requested revision is not green (${green.state})${green.checks?.length ? `: ${green.checks.join(", ")}` : green.detail ? `: ${green.detail}` : ""}. Retry the same key once checks are green.` }), { attempt, refuse: true, deadlineAt });
+        error: `The requested revision is not green (${green.state})${green.checks?.length ? `: ${green.checks.join(", ")}` : green.detail ? `: ${green.detail}` : ""}.${budget.pauseDetail()} Retry the same key once checks are green.` }), { attempt, refuse: true, budget });
       const health = await this.deps.hostHealth().catch(() => null);
       const current = await this.decide();
       if (current.record?.launcher.pid !== record.launcher.pid || current.record.launcher.startIdentity !== record.launcher.startIdentity) throw new Error("The launcher changed during deployment admission");
@@ -2409,7 +2466,7 @@ export class SelfUpdateService {
           throw error;
         }
         return { state: "accepted" as const, deploymentId, revision: target, replayed: false };
-      }, { attempt, retireOnBusy: "deployment", deadlineAt });
+      }, { attempt, retireOnBusy: "deployment", budget });
       for (;;) {
         const receipt = await admit();
         if (receipt.state !== "busy" || !("holder" in receipt)) return receipt;
@@ -2423,17 +2480,24 @@ export class SelfUpdateService {
         }
       }
     };
-    const running = run().catch(async error => {
+    // The preceding request spends its own budget. Waiting for it is no part
+    // of this request's lookup, so the clock starts when its turn comes.
+    const turn = async () => {
+      if (preceding) await preceding.catch(() => {});
+      stopWatching = startWatching();
+      return run();
+    };
+    const running = turn().catch(async error => {
       if (!(error instanceof DeploymentRevisionRefused)) throw error;
       // A peer can admit while Git reads the branch. Replay its receipt, or
       // close this key under the admission lock before reporting a refusal.
       return checkoutAdmission(this.deps.dir, { ...request, reconcileOnly: true }, authorize,
         (): never => { throw new Error("Reconciliation cannot admit a deployment"); }, { attempt, closeError: error });
     });
-    const bounded = Promise.race([running, timeout]);
+    const bounded = Promise.race([running, timeout.promise]);
     this.deploying = bounded;
     try { return await bounded; } finally {
-      if (timer !== undefined) clearTimeout(timer);
+      stopWatching();
       if (this.deploying === bounded) this.deploying = null;
     }
   }

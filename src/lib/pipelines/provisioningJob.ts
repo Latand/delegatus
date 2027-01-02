@@ -105,6 +105,12 @@ export function resumeProvisioningJobsAfterFenceWithdrawal(ownsWriterAuthority: 
   return true;
 }
 
+/** Wait for this state root's running provisioning jobs to finish, without revoking them. */
+export async function waitForProvisioningJobsForTests(): Promise<void> {
+  const pool = pools.get(stateDir());
+  if (pool) await Promise.all([...pool.handles.values()].map(handle => handle.finished));
+}
+
 /** Each fixture owns one isolated state root and its remaining helper leases. */
 export async function settleProvisioningJobsForTests(): Promise<void> {
   const root = stateDir();
@@ -364,7 +370,12 @@ export function advanceProvisioningJob(row: Pipeline, ports: ProvisionPorts, hoo
     return prior.finished;
   }
   const clock = clockFor(ports), current = row.provisioningJob;
-  const at = cleanup ? 0 : current?.admittedAdd ? 0 : current?.retryAt ?? due(row.provisioningWait?.retryAfter);
+  // An admitted add is recovered at once, unless the job itself booked a
+  // backoff for it (a held Git lock); its ordinary wait is only the rollback
+  // horizon and never delays recovery.
+  const at = cleanup ? 0
+    : current?.admittedAdd ? current.status === "waiting" && current.retryAt !== undefined ? current.retryAt : 0
+    : current?.retryAt ?? due(row.provisioningWait?.retryAfter);
   if (at > clock.wallMs()) {
     schedule(pool, at, clock, ports);
     return;
@@ -710,12 +721,12 @@ async function runProvisioningJob(id: string, root: string, ports: ProvisionPort
     arm();
     read();
   };
-  const park = async (reason: string) => {
+  const park = async (reason: string, detail = reason) => {
     const bounded = reason.slice(0, 256);
     await write(current => {
       current.state = "needs_decision";
       current.pausedState = null;
-      current.stateDetail = bounded;
+      current.stateDetail = detail.slice(0, 256);
       current.dismissedAt = null;
       delete current.dismissedBy;
       delete current.dismissedNote;
@@ -1084,7 +1095,7 @@ async function runProvisioningJob(id: string, root: string, ports: ProvisionPort
     const timeout = error instanceof StepDeadline || signal.reason instanceof StepDeadline;
     const workerFailure = error instanceof ProvisionToolchainFailure && error.reason !== "private-install-unverified";
     if (!timeout && !workerFailure && !gitReason) {
-      await park(error instanceof ProvisionToolchainFailure ? error.reason : message);
+      await park(error instanceof ProvisionToolchainFailure ? error.reason : message, message);
       return true;
     }
     const now = clock.wallMs();

@@ -5,9 +5,10 @@ import { stateDir, statePath } from "@/lib/configDir";
 import type { LifecycleEvent } from "@/lib/lifecycle/journal";
 import { writeJsonDurably } from "@/lib/state/durableJson";
 import { withFileTransactionAttempt } from "@/lib/state/fileTransaction";
+import { coalescedStateStamp } from "@/lib/state/stateStamp";
 import { assertStateMutationAllowed } from "@/lib/state/stateMutationBarrier";
 import {
-  initializeStateCollections, readStateCollectionRevision, readStateCollectionRows, readStateImport, recordStateImportMirror, SqliteStateCollection, stateDatabaseSignature,
+  initializeStateCollections, readStateCollectionRevision, readStateCollectionRows, readStateImport, recordStateImportMirror, SqliteStateCollection,
 } from "@/lib/state/sqliteStateStore";
 
 /** Recovery's mapping, alias and journal event share the board's SQLite commit.
@@ -40,7 +41,7 @@ let cache: { signature: string; rows: WorktreeRecoveryRow[] } | undefined;
 /** Read-only, including before the first recovery: never initialize a database. */
 export function readWorktreeRecoveries(): readonly WorktreeRecoveryRow[] {
   const file = statePath("state.sqlite");
-  const signature = `${file}:${stateDatabaseSignature(file)}`;
+  const signature = `${file}:${coalescedStateStamp(file)?.stamp ?? "missing"}`;
   if (cache?.signature === signature) return cache.rows;
   const rows = (readStateCollectionRows(file, WORKTREE_RECOVERY_COLLECTION) ?? []).map(value => {
     const row = decode(value);

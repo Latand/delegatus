@@ -2214,10 +2214,10 @@ test("successor spawn preserves one canonical lineage edge and rejects self line
 test("engine output acknowledges before a slow unrelated consumer and checkpoints once in order", async () => {
   const journal = new RuntimeJournal(path.join(sandbox("output-ack"), "events.sqlite"));
   const checkpoints: string[] = [];
-  const markCompleted = journal.markConsumerCompleted.bind(journal);
-  const checkpoint = spyOn(journal, "markConsumerCompleted").mockImplementation((id, consumer) => {
-    checkpoints.push(id);
-    markCompleted(id, consumer);
+  const markCompleted = journal.markConsumerBatch.bind(journal);
+  const checkpoint = spyOn(journal, "markConsumerBatch").mockImplementation((ids, consumer) => {
+    checkpoints.push(...ids);
+    markCompleted(ids, consumer);
   });
   let started!: () => void;
   const consumerStarted = new Promise<void>((resolve) => { started = resolve; });
@@ -2404,9 +2404,9 @@ test.each([20_000, 2])("acknowledged engine events survive a crash with a %i-eve
   const journal = new RuntimeJournal(filename, { maxEvents });
   const events = journal.replay(0).events;
   const checkpoints: string[] = [];
-  const markCompleted = journal.markConsumerCompleted.bind(journal);
-  const checkpoint = spyOn(journal, "markConsumerCompleted").mockImplementation((id, consumer) => {
-    checkpoints.push(id); markCompleted(id, consumer);
+  const markCompleted = journal.markConsumerBatch.bind(journal);
+  const checkpoint = spyOn(journal, "markConsumerBatch").mockImplementation((ids, consumer) => {
+    checkpoints.push(...ids); markCompleted(ids, consumer);
   });
   let workflowCalls = 0;
   const host = new RuntimeHost(journal, {
@@ -2492,9 +2492,9 @@ test("first upgrade retains legacy pending events through epoch claim, crash and
     taskDeliveryAcknowledged: () => undefined,
   });
   const checkpoints: string[] = [];
-  const markCompleted = journal.markConsumerCompleted.bind(journal);
-  const checkpoint = spyOn(journal, "markConsumerCompleted").mockImplementation((id, consumer) => {
-    checkpoints.push(id); markCompleted(id, consumer);
+  const markCompleted = journal.markConsumerBatch.bind(journal);
+  const checkpoint = spyOn(journal, "markConsumerBatch").mockImplementation((ids, consumer) => {
+    checkpoints.push(...ids); markCompleted(ids, consumer);
   });
   try {
     const pending = journal.unconsumedEvents("orchestration");
@@ -3183,7 +3183,7 @@ test.each(["new send", "existing receipt"] as const)("staged first-prompt deadli
   try {
     await new Promise<void>(resolve => server.once("listening", resolve));
     const outgoing = command();
-    const client = new UnixRuntimeHostClient(socketPath, 2_000);
+    const client = new UnixRuntimeHostClient(socketPath);
     let beforeCount = 0;
     if (scenario === "existing receipt") {
       journal.executeOperation(outgoing);
@@ -3191,7 +3191,12 @@ test.each(["new send", "existing receipt"] as const)("staged first-prompt deadli
     }
     const deadline = 1_010;
     const sent = client.command(outgoing, () => { admittedBefore = clock < deadline; }, deadline);
-    await frameReceived;
+    // The injected journal clock drives the admission cutoff. Observe the RPC
+    // immediately so transport failures also settle the frame barrier.
+    await Promise.race([
+      frameReceived,
+      sent.then(() => { throw new Error("staged command completed before its frame was received"); }),
+    ]);
     expect(admittedBefore).toBeTrue();
     clock = deadline;
     continueHandler();

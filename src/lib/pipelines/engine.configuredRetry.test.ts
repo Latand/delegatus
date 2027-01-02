@@ -48,7 +48,7 @@ test.each(cases)(
       expect(original).toMatchObject({ effectiveRole: { engine: sourceEngine, model: sourceModel, effort: "high" },
         definition: { account: "account-a" } });
       h.durableTurns.set(original.agentPath!, { turn: "busy", message: null, lastRecordAt: Date.parse(h.ports.now()) });
-      if (action === "resume" || action === "retry-stage") expect((await patchPipeline(lane.id, { action: "pause" }, h.ports)).error).toBeUndefined();
+      if (action === "resume" || action === "retry-stage") expect((await patchPipeline(lane.id, { action: "pause", stopNow: true }, h.ports)).error).toBeUndefined();
       if (change !== "unchanged") {
         const overridden = await patchPipeline(lane.id, { action: "override-stage", stageId: "build",
           engine: "codex", model: "gpt-6-astra", effort: "xhigh",
@@ -171,7 +171,7 @@ test.each(["before-dispatch", "after-success"] as const)(
       await tickPipelines([], h.ports); await tickPipelines([], h.ports);
       const original = loadPipelines().find(row => row.id === lane.id)!.runs[0]!.attempts[0]!;
       h.durableTurns.set(original.agentPath!, { turn: "busy", message: null, lastRecordAt: Date.parse(h.ports.now()) });
-      expect((await patchPipeline(lane.id, { action: "pause" }, h.ports)).error).toBeUndefined();
+      expect((await patchPipeline(lane.id, { action: "pause", stopNow: true }, h.ports)).error).toBeUndefined();
       expect(await patchPipeline(lane.id, { action: "override-stage", stageId: "build", account: "account-b" }, h.ports))
         .toMatchObject({ graphEdit: { accountOverride: "account-b", appliesFromAttempt: 2 } });
       if (when === "before-dispatch") {

@@ -271,6 +271,15 @@ test("telegram_bot_send_document forwards the document with the caller capabilit
   await bindings().telegram_bot_send_document({ clientRequestId: "doc-1", chat: "team-reports", document, format: "html", topicId: 5, replyToMessageId: 2, silent: true, conversationId: "forged" });
   expect(dispatched[0]).toMatchObject({ pathname: "/api/telegram/bot/agent", body: { op: "send_document", clientRequestId: "doc-1", chat: "team-reports", document, format: "html", topicId: 5, replyToMessageId: 2, silent: true }, headers: { [VIEWER_SPAWN_CAPABILITY_HEADER]: CAPABILITY } });
   expect(dispatched[0]!.body).not.toHaveProperty("conversationId");
+  expect(dispatched[0]!.body).not.toHaveProperty("operatorOrder");
+});
+
+test("telegram_bot_send_document forwards an operator order as given, leaving the sender to the route", async () => {
+  const document = { path: "/sandbox/handoff/key.txt" };
+  const operatorOrder = { quote: "send me the key as a file", via: "owner_relay" };
+  await bindings().telegram_bot_send_document({ clientRequestId: "doc-ordered", chat: "owner", document, operatorOrder });
+  expect(dispatched[0]).toMatchObject({ pathname: "/api/telegram/bot/agent", body: { op: "send_document", chat: "owner", document, operatorOrder },
+    headers: { [VIEWER_SPAWN_CAPABILITY_HEADER]: CAPABILITY } });
 });
 
 test.each([

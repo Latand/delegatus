@@ -25,14 +25,25 @@ import { translate } from "@/lib/i18n";
 export type RowEngine = "claude" | "codex";
 export type RowSet = "core" | "edge";
 type Raw = Record<string, unknown> & { id: string; label: string };
-type Model = Record<RowEngine, { active: string; accounts: Raw[] }>;
+type Model = Record<RowEngine, { active: string; accounts: Raw[]; inactive?: Raw[] }>;
 
 const HOUR = 3_600;
 const DAY = 24 * HOUR;
 const clock = () => Math.floor(Date.now() / 1000);
 
-/** The accounts of one set, as `GET /api/accounts` sends them. */
-export function accountRowModel(set: RowSet): Model {
+/** The accounts of one set, as `GET /api/accounts` sends them; `hidden` adds the accounts the operator hid. */
+export function accountRowModel(set: RowSet, hidden = false): Model {
+  const model = rowModel(set);
+  if (!hidden) return model;
+  const signedIn = (plan: string) => ({ authPresent: true, authHealth: "authenticated", auth: { state: "authenticated", plan }, plan, kind: "managed", loginPending: false, loginState: "authenticated", deviceAuth: null, limits: null });
+  const signedOut = { authPresent: false, authHealth: "signed_out", auth: { state: "signed_out", plan: null }, kind: "managed", loginPending: false, loginState: "idle", deviceAuth: null, limits: null };
+  // One whose sign-in still holds (Show), one whose subscription ended (Sign in).
+  model.claude.inactive = [{ id: "old-team", label: "old-team", ...signedIn("max") }, { id: "lapsed", label: "lapsed", ...signedOut }];
+  model.codex.inactive = [{ id: "spare-plus", label: "spare-plus", ...signedIn("plus") }, { id: "expired-seat", label: "expired-seat", ...signedOut }];
+  return model;
+}
+
+function rowModel(set: RowSet): Model {
   const NOW = clock();
   const iso = (secondsAgo: number) => new Date((NOW - secondsAgo) * 1000).toISOString();
   const week = (left: number, resetsIn: number) => ({ usedPercent: 100 - left, resetsAt: NOW + resetsIn, windowMinutes: 10_080, observedAt: NOW - 8 * 60, source: "account" });
@@ -108,8 +119,8 @@ export function accountRowRoutes() {
     noHistory: new Set<string>(["reserve"]),
     calls: [] as Call[],
     model: accountRowModel("core"),
-    reset(set: RowSet, next: string | null = null) {
-      control.set = set; control.next = next; control.model = accountRowModel(set);
+    reset(set: RowSet, next: string | null = null, hidden = false) {
+      control.set = set; control.next = next; control.model = accountRowModel(set, hidden);
       control.refuse = { spend: false, remove: false }; control.calls = [];
     },
   };
@@ -145,6 +156,19 @@ export function accountRowRoutes() {
       claude: { nextChosenAccountId: control.next },
       codex: { nextChosenAccountId: control.next },
     } }),
+    /* Hide and Show: the row moves between the list and the inactive group. */
+    "/api/accounts/inactive": async (request) => {
+      const body = await record(request, null, "/inactive");
+      const engine: RowEngine = body?.engine === "codex" ? "codex" : "claude";
+      const side = control.model[engine];
+      const from = body?.inactive ? side.accounts : side.inactive ?? [];
+      const index = from.findIndex((row) => row.id === body?.accountId);
+      if (index < 0) return Response.json({ code: "unknown_account" }, { status: 404 });
+      const [row] = from.splice(index, 1);
+      if (body?.inactive) side.inactive = [...side.inactive ?? [], row!];
+      else side.accounts.push(row!);
+      return Response.json({ engine, accountId: row!.id, inactive: body?.inactive === true });
+    },
     "/api/accounts/codex/spend-credits": async (request) => {
       const body = await record(request, "codex", "/spend-credits");
       if (control.refuse.spend) return Response.json({ error: "refused" }, { status: 503 });
@@ -222,6 +246,8 @@ export type RowState = {
   /** The project's next pick the scene marks, for the next-for-unpinned note. */
   next?: string;
   refuse?: Partial<{ spend: boolean; remove: boolean }>;
+  /** The model carries accounts the operator hid, at the bottom of each engine's list. */
+  hidden?: boolean;
   /** The frame holds a height change half way, so it is not waited out. */
   inMotion?: boolean;
   /** Drives the page into the state and returns the selector of the element that defines it. */
@@ -248,7 +274,7 @@ async function pressTool(page: Page, id: string, tool: string) {
 }
 
 /** States that only open, close or read: they send nothing. */
-const QUIET_STATES = new Set(["rest", "opened", "details", "details-reset", "free", "claude-row", "status", "status-opened", "status-opened-no-data", "long-id", "next-for-unpinned", "open-no-data", "open-stale-read", "reset-confirm", "reset-confirm-long", "one-closes-as-another-opens", "long-names-codex", "long-names-claude", "provider-error", "signing-in-codex", "signing-in-claude"]);
+const QUIET_STATES = new Set(["hide-action", "inactive-collapsed", "inactive-open", "inactive-open-codex", "rest", "opened", "details", "details-reset", "free", "claude-row", "status", "status-opened", "status-opened-no-data", "long-id", "next-for-unpinned", "open-no-data", "open-stale-read", "reset-confirm", "reset-confirm-long", "one-closes-as-another-opens", "long-names-codex", "long-names-claude", "provider-error", "signing-in-codex", "signing-in-claude"]);
 
 export const ROW_STATES: RowState[] = [
   { id: "rest", set: "core", engine: "codex", run: async () => `${rowOf("night-shift")} [data-account-default-mark]` },
@@ -295,6 +321,22 @@ export const ROW_STATES: RowState[] = [
   { id: "long-names-codex", set: "edge", engine: "codex", run: async () => `${rowOf("long-name")} [data-account-name]` },
   { id: "long-names-claude", set: "edge", engine: "claude", run: async () => `${rowOf("long-claude")} [data-account-name]` },
   { id: "provider-error", set: "edge", engine: "claude", run: async (page) => { await openRow(page, "bad-provider"); return `${rowOf("bad-provider")} [data-account-provider-edit]`; } },
+  // The operator's Hide on an open row that is not the default, and the hidden accounts collapsed, then open, at the bottom.
+  { id: "hide-action", set: "core", engine: "claude", hidden: true, run: async (page) => { await openRow(page, "backup"); return `[data-account-hide="backup"]`; } },
+  { id: "inactive-collapsed", set: "core", engine: "claude", hidden: true, run: async () => `[data-accounts-inactive-toggle="claude"]` },
+  { id: "inactive-open", set: "core", engine: "claude", hidden: true, run: async (page) => {
+    await page.locator(`[data-accounts-inactive-toggle="claude"]`).click();
+    return `[data-account-inactive="lapsed"]`;
+  } },
+  { id: "inactive-open-codex", set: "core", engine: "codex", hidden: true, run: async (page) => {
+    await page.locator(`[data-accounts-inactive-toggle="codex"]`).click();
+    return `[data-account-inactive="expired-seat"]`;
+  } },
+  { id: "after-hide", set: "core", engine: "claude", hidden: true, run: async (page) => {
+    await pressTool(page, "backup", "[data-account-hide]");
+    await page.waitForFunction(() => document.querySelector(`[data-account-toggle="backup"]`) === null);
+    return `[data-accounts-inactive-toggle="claude"]`;
+  } },
   { id: "one-closes-as-another-opens", set: "core", engine: "codex", inMotion: true, run: async (page) => {
     await openRow(page, "studio");
     await page.locator(toggleOf("team-seat")).click();
@@ -533,7 +575,7 @@ export async function captureAccountRowFrames(options: FrameOptions): Promise<{ 
   const only = options.only?.filter(Boolean) ?? [];
   const states = ROW_STATES.filter((state) => only.length === 0 || only.some((needle) => state.id.includes(needle)));
   for (const width of widths) for (const locale of ["uk", "en"] as const) for (const theme of ["light", "dark"] as const) for (const state of states) {
-    routes.control.reset(state.set, state.next ?? null);
+    routes.control.reset(state.set, state.next ?? null, state.hidden ?? false);
     Object.assign(routes.control.refuse, state.refuse ?? {});
     const key = `${surface}-${width}-${locale}-${theme}-${state.id}`;
     const query = `scenario=account-row&surface=${surface}&engine=${state.engine}${state.next ? `&next=${state.next}` : ""}`;
@@ -554,6 +596,7 @@ export async function captureAccountRowFrames(options: FrameOptions): Promise<{ 
       const sent = routes.control.calls.slice(before);
       if (QUIET_STATES.has(state.id) && sent.length > 0) mine.push(`opening sent ${sent.map((call) => call.method + call.path).join(", ")}`);
       if (state.id === "after-default" && !sent.some((call) => call.path.endsWith("/active"))) mine.push("Make default did not reach the route");
+      if (state.id === "after-hide" && !sent.some((call) => call.path === "/api/accounts/inactive" && (call.body as { inactive?: unknown } | null)?.inactive === true)) mine.push("Hide did not reach the route");
       const shown = (reading.facts.credits as string[]).sort().join(",");
       const wanted = creditsExpected(routes.control.model, state.engine).filter((id) => state.id !== "delete-refused" || id !== "studio").sort().join(",");
       if (!phone && shown !== wanted) mine.push(`credits show on [${shown}], the rule says [${wanted}]`);

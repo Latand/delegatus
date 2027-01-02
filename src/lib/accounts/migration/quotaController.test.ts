@@ -15,7 +15,7 @@ process.env.LLV_STATE_DIR = path.join(QUOTA_SANDBOX, "state");
 
 const { AgentRegistry } = await import("@/lib/agent/registry");
 const { withAccountMutationLock, withAccountMutationLockAsync } = await import("@/lib/accounts/accountMutation");
-const { QuotaController, codexObservationFromProbe, durableQuotaObservation } = await import("./quotaController");
+const { QuotaController, claudeQuotaObservation, codexObservationFromProbe, durableQuotaObservation } = await import("./quotaController");
 const { recordLiveObservation } = await import("../liveLimits");
 const { selectHeadlessAccount } = await import("../headlessSelection");
 
@@ -87,7 +87,7 @@ test("a timed-out account retains its probe slot while a spare keeps committing 
   } finally { registry.close(); fs.rmSync(root, { recursive: true, force: true }); jest.useRealTimers(); }
 });
 
-test.each(["session", "weekly"] as const)("partial Claude observations cannot create verified headroom in %s", async omitted => {
+test.each(["session", "weekly"] as const)("a Claude observation without a %s window keeps the exhausted one read before it", async omitted => {
   const registry = new AgentRegistry(path.join(QUOTA_SANDBOX, `partial-${omitted}.json`));
   const now = Date.parse("2026-07-12T10:00:00Z");
   const account: ClaudeAccount = { id: "fixture-primary", label: "Fixture", home: QUOTA_SANDBOX,
@@ -103,7 +103,8 @@ test.each(["session", "weekly"] as const)("partial Claude observations cannot cr
   const pick = () => selectHeadlessAccount([account, verified], registry.quotaObservations("claude"), null, [], now, undefined, undefined, "seat");
   try {
     recordLiveObservation(partial, "managed", { registry });
-    expect(pick()).toEqual({ kind: "unavailable" });
+    // The weekly window alone is enough; without it capacity stays unknown.
+    expect(pick()).toEqual(omitted === "session" ? { kind: "available", accountId: account.id } : { kind: "unavailable" });
     registry.recordQuotaObservation(durableQuotaObservation(reading(account.id, now - 1_000,
       omitted === "session" ? 100 : 15, omitted === "weekly" ? 100 : 15), "fixture"));
     recordLiveObservation(reading(verified.id, now, 40, 40), "managed", { registry });
@@ -993,6 +994,60 @@ test("quota visibility remains fresh when automatic balancing is disabled", asyn
   }
 });
 
+test("a signed-out active Claude account is marked for login while every other account keeps its cadence", async () => {
+  /* 2026-12-18: the active Claude account's subscription ended and its login
+     died. Its readings must say so, and must never hold back the others. */
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "llv-quota-claude-dead-"));
+  try {
+    const registry = new AgentRegistry(path.join(root, "registry.json"));
+    const account = (id: string, createdAt: number): ClaudeAccount => ({ id, label: id, kind: "managed",
+      home: path.join(root, id), projectsDir: path.join(root, id, "projects"), authPresent: true, createdAt });
+    const accounts = [account("account-a", 1), account("account-b", 2), account("account-c", 3)];
+    let current = Date.parse("2026-12-18T18:45:00.000Z");
+    const statusReads: string[] = [];
+    const controller = new QuotaController(registry, {
+      list: () => accounts,
+      active: () => "account-a",
+      credentialIdentity: (_engine, candidate) => `fixture-${candidate.id}`,
+      async probe(engine, candidate, now) {
+        if (candidate.id === "account-a") {
+          // The real Claude reader, given the CLI's answer for a dead login.
+          return await claudeQuotaObservation(candidate as ClaudeAccount, now, {
+            authStatus: async home => { statusReads.push(path.basename(home)); return { loggedIn: false }; } });
+        }
+        // An access token the provider no longer accepts reads as a failed probe.
+        if (candidate.id === "account-c" && now > Date.parse("2026-12-18T18:50:00.000Z")) throw new Error("credentials missing access token");
+        return { engine, accountId: candidate.id, authenticated: true, authCheckedAt: now,
+          limits: { session: { usedPercent: 10, resetsAt: null }, weekly: { usedPercent: 40, resetsAt: null }, plan: "max",
+            capturedAt: Math.floor(now / 1000) },
+          provenance: { source: "live" as const, reason: null, staleSince: null }, observedAt: now };
+      },
+    }, "boot-claude-dead-active", () => current);
+    const routing = registry.engineRouting("claude").revision;
+
+    for (let tick = 0; tick < 3; tick += 1) {
+      expect(await controller.tick("claude")).toBe("done");
+      const rows = registry.snapshot().quotaObservations.claude;
+      expect(rows["account-a"]).toMatchObject({ authenticated: false, authCheckedAt: new Date(current).toISOString(), limits: null,
+        provenance: { source: "unavailable", reason: "live authentication check failed" } });
+      expect(rows["account-b"]).toMatchObject({ authenticated: true, observedAt: new Date(current).toISOString(),
+        limits: { weekly: { usedPercent: 40 } } });
+      current += 5 * 60_000;
+    }
+    expect(statusReads).toEqual(["account-a", "account-a", "account-a"]);
+    // The failing account keeps its last reading, marked as carried forward.
+    expect(registry.snapshot().quotaObservations.claude["account-c"]).toMatchObject({ authenticated: true,
+      observedAt: "2026-12-18T18:50:00.000Z", limits: { weekly: { usedPercent: 40 } },
+      provenance: { source: "cache", reason: "quota-probe-failed" } });
+    // Observation alone never moves work between accounts.
+    expect(registry.engineRouting("claude").revision).toBe(routing);
+    expect(Object.values(registry.snapshot().migrationIntents)).toHaveLength(0);
+    expect(registry.autoBalancePolicy("claude").sustain).toBeNull();
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test("a failed probe keeps the last known limits instead of blanking them", async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "llv-quota-carry-"));
   try {
@@ -1040,9 +1095,10 @@ test("a hung probe times out without delaying or blanking the other accounts", a
       { id: "managed", label: "Managed", kind: "managed", home: "/homes/managed", sessionsDir: "/homes/managed/sessions", authPresent: true, loginPane: null, createdAt: 1 },
     ];
     const controller = new QuotaController(registry, {
-      list: () => accounts,
+      list: () => [...accounts, { ...accounts[0]!, id: "account-c" }],
       active: () => "default",
       async probe(engine, account, now) {
+        if (account.id === "account-c") throw new Error("read failed");
         if (account.id === "default") return await new Promise<never>(() => { /* wedged provider */ });
         return {
           engine,
@@ -1055,7 +1111,14 @@ test("a hung probe times out without delaying or blanking the other accounts", a
         };
       },
     }, "boot-hung-probe-test", () => Date.parse("2026-07-10T12:00:00.000Z"), 50);
-    await controller.tick("codex");
+    expect(controller.unsettledForMs()).toBe(0);
+    expect(await controller.tick("codex")).toBe("done");
+    // The engine's read settled; only the wedged account's probe is still held.
+    const held = controller.unsettledForMs();
+    expect(held).toBeGreaterThanOrEqual(45);
+    expect(await controller.tick("codex")).toBe("done");
+    expect(controller.unsettledForMs()).toBeGreaterThan(held);
+    expect(registry.quotaObservations("codex").find(row => row.accountId === "account-c")?.provenance.reason).toBe("quota-probe-failed");
     expect(registry.snapshot().quotaObservations.codex.default?.provenance).toMatchObject({ source: "unavailable", reason: "quota-probe-timeout" });
     expect(registry.snapshot().quotaObservations.codex.managed?.limits?.session?.usedPercent).toBe(40);
   } finally {
@@ -1434,7 +1497,7 @@ test("a Codex tick batches only authenticated live observations into forward his
     const controller=new QuotaController(registry,probe,"fixture-boot",()=>now);
     await controller.tick("codex");
     const history=readHistory();
-    expect(history.series[`codex|${ids[0]}|weekly`]).toEqual([{t:now/1000,remaining:75}]);
+    expect(history.series[`codex|${ids[0]}|weekly`]).toEqual([{t:now/1000,remaining:75,resetsAt:now/1000+3600}]);
     // A transcript window is revocable custody evidence; the backfill rereads it.
     expect(history.series[`codex|${ids[1]}|weekly`]).toBeUndefined();
     expect(history.series[`codex|${ids[2]}|weekly`]).toBeUndefined(); expect(history.series[`codex|${ids[3]}|weekly`]).toBeUndefined();
@@ -1446,4 +1509,42 @@ test("a Codex tick batches only authenticated live observations into forward his
     expect(readHistory()).toEqual(history);
     registry.close();
   } finally {fs.rmSync(root,{recursive:true,force:true});}
+});
+
+test("a hung Codex probe admits only owned session windows after the weekly reset", async () => {
+  const { attributeQuotaFixture } = await import("@/lib/limitsQuota.fixture");
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "quota-reset-"));
+  try {
+    const registry = new AgentRegistry(path.join(root, "registry.json"));
+    const sessionsDir = path.join(root, "sessions");
+    const day = path.join(sessionsDir, "2026", "12", "19");
+    fs.mkdirSync(day, { recursive: true });
+    const file = path.join(day, "rollout.jsonl");
+    const account: CodexAccount = { id: "fixture", label: "Fixture", kind: "managed", home: root,
+      sessionsDir, authPresent: true, loginPane: null, createdAt: 0 };
+    const reset = Date.parse("2026-12-19T22:00:00Z");
+    const before = reset - 86_400_000;
+    const after = reset + 60_000;
+    const probe: QuotaProbePort = {
+      list: () => [account], active: () => account.id,
+      async probe(engine, candidate, now) {
+        if (now !== before) return new Promise<never>(() => {});
+        return { engine, accountId: candidate.id, authenticated: true, authCheckedAt: now, observedAt: now,
+          limits: { session: null, weekly: { usedPercent: 100, resetsAt: reset / 1000 }, plan: "pro", capturedAt: now / 1000 },
+          provenance: { source: "live", reason: null, staleSince: null } };
+      },
+    };
+    await new QuotaController(registry, probe, "prior", () => before).tick("codex");
+    fs.writeFileSync(file, JSON.stringify({ timestamp: new Date(after).toISOString(), type: "event_msg",
+      payload: { type: "token_count", rate_limits: { limit_id: "codex",
+        primary: { used_percent: 1, window_minutes: 10080, resets_at: reset / 1000 + 604800 } } } }) + "\n");
+    const pass = () => new QuotaController(registry, probe, "successor", () => after + 1000, 10).tick("codex");
+    const read = () => registry.quotaObservations("codex")[0];
+    await pass();
+    expect(read()?.limits?.weekly?.usedPercent).toBe(100);
+    attributeQuotaFixture(file, account.id);
+    await pass();
+    expect(read()).toMatchObject({ observedAt: new Date(after).toISOString(), authCheckedAt: new Date(before).toISOString(),
+      provenance: { source: "transcript" }, limits: { weekly: { usedPercent: 1 } } });
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
 });

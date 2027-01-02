@@ -3,15 +3,17 @@ import { execFileSync, spawn } from "node:child_process";
 import { closeSync, fsyncSync, existsSync, mkdtempSync, readFileSync, realpathSync, statSync, writeFileSync, renameSync, mkdirSync, rmSync, unlinkSync, lstatSync, rmdirSync, symlinkSync } from "node:fs";
 import { openGateRecording, publishGateExit } from "./gate-wait";
 import { GATE_CHECK_ROOT_ENV } from "../src/lib/runtime/gateCheckRecord";
+import { cpuPriorityFromEnv } from "../src/lib/runtime/cpuPriority";
 import { configuredGateLockDirectory } from "../src/lib/runtime/cpuAdmission";
 import { homedir, tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { basename, dirname, isAbsolute, join } from "node:path";
 import { createHash, randomUUID } from "node:crypto";
-import { MERGE_BATCH_BRANCH_PREFIX, mergeBatchTitle } from "../src/lib/forge/mergeBatchTitle";
+import { BATCH_BRANCH_PREFIX, isMergeBatchHead, isMergeBatchRunBranch, mergeBatchTitle } from "../src/lib/forge/mergeBatchTitle";
 import { recordWorktreeProvenance } from "../src/lib/pipelines/worktreeProvenance";
 import type { GithubRunner } from "../src/lib/monitor/githubEvidence";
 import { redactBounded } from "../src/lib/monitor/redact";
-import { parseReport, testNameFilter, type TestRun, type TestSite } from "./local-gate-tests";
+import { recordStageBatchGate, stageBatchGateRecorded } from "../src/lib/git/stageAttemptGuard";
+import { compareTests, parseReport, testNameFilter, type TestRun, type TestSite } from "./local-gate-tests";
 import { isolatedEnvironment } from "./local-gate";
 import { batchTests, gatePlan, isBrowserTest, reviewedTestReader, selectTreeTests, type GatePlan, type TreeTestFile } from "./gate-plan";
 import { isDeclaredRepository } from "../bin/forge-app-token.mjs";
@@ -30,24 +32,46 @@ const suiteIdentity = (site: TestSite) => site.suitePath ?? site.suite;
 const testIdentity = (site: TestSite) => site.kind === "error" ? JSON.stringify([site.file, "<file fault>"])
   : JSON.stringify([site.file, suiteIdentity(site), site.name, site.occurrence ?? 0]);
 const namesakeIdentity = (site: TestSite) => JSON.stringify([site.file, suiteIdentity(site), site.name]);
+// A focused or confirmation report needs registration evidence before a
+// passing namesake can clear a specific failure.
+const observedIdentity = (site: TestSite) => site.ambiguous
+  ? site.registrationIdentity && JSON.stringify([namesakeIdentity(site), site.registrationIdentity])
+  : testIdentity(site);
+const recordedIdentity = (site: TestSite) => observedIdentity(site)
+  ?? JSON.stringify([testIdentity(site), site.registrationFingerprint, site.sourceLine]);
 export const INCOMPLETE_FILE = "<incomplete file: no usable report>";
 export const fileFault = (file: string, name: string): TestSite => ({ file, suite: "", name, kind: "error" });
 /** A complete focused report without the requested case proves absence, even
  * when the full file aborts. Skipped and unreported cases prove nothing. */
 type BatchTestRun = TestRun & { absent?: TestSite[]; registered?: TestSite[] };
+const detectorSource = (corpus: false | Record<string, string>, file: string) =>
+  corpus && Object.hasOwn(corpus, file) ? Buffer.from(corpus[file]!, "base64").toString("utf8") : undefined;
 
-/** Native main's failures and file faults are pre-existing. A file main could
- * not complete is compared on completed cases and cases proven absent from
- * main's registered inventory by a focused rerun (see `mainCases`). */
+/** Failures matched on native main and its file faults are pre-existing.
+ * When main cannot complete a file, use completed cases and cases proven
+ * absent from main's registered inventory by a focused rerun (see `mainCases`). */
 export function compareBatchTests(base: BatchTestRun, candidate: TestRun) {
-  const failed = new Set(base.failures.map(testIdentity));
-  const passed = new Set(base.passed.map(testIdentity));
-  const absent = new Set(base.absent?.map(testIdentity));
+  const baseCompleted = new Set(base.completed), candidateCompleted = new Set(candidate.completed);
+  const hasCompletePair = (site: TestSite) => site.kind === "test" && baseCompleted.has(site.file) && candidateCompleted.has(site.file);
+  // The shared matcher consumes complete-report failures in candidate order.
+  const matched = compareTests(base, candidate).preexisting.filter(hasCompletePair);
+  let nextMatch = 0;
+  const failed = new Set(base.failures.filter(site => !site.ambiguous).map(testIdentity));
+  const passed = new Set(base.passed.map(observedIdentity));
+  const absent = new Set(base.absent?.map(recordedIdentity));
   const incomplete = new Set(base.failures.filter(site => site.name === INCOMPLETE_FILE).map(site => site.file));
   const result = { preExisting: [] as TestSite[], introduced: [] as TestSite[], uncompared: [] as TestSite[] };
   for (const site of candidate.failures) {
-    if (failed.has(testIdentity(site))) result.preExisting.push(site);
-    else if (site.kind === "test" && incomplete.has(site.file) && !passed.has(testIdentity(site)) && !absent.has(testIdentity(site))) result.uncompared.push(site);
+    if (hasCompletePair(site)) {
+      if (matched[nextMatch] === site) {
+        nextMatch++;
+        result.preExisting.push(site);
+      } else result.introduced.push(site);
+      continue;
+    }
+    const observed = observedIdentity(site);
+    if (!site.ambiguous && failed.has(testIdentity(site))) result.preExisting.push(site);
+    else if (site.kind === "test" && incomplete.has(site.file) && !(observed && passed.has(observed)) && !absent.has(recordedIdentity(site))) result.uncompared.push(site);
     else result.introduced.push(site);
   }
   return result;
@@ -72,14 +96,16 @@ export const UNATTRIBUTABLE_RULE = "rule: no removal clears it, so nothing narro
 /** Missing, skipped and unreported assertions are no observation at all:
  * they provide neither passing nor failing evidence. */
 function observed(run: TestRun, test: TestSite): "pass" | "fail" | "unreported" {
-  if (run.failures.some(site => testIdentity(site) === testIdentity(test))) return "fail";
+  const identity = observedIdentity(test);
+  if (!identity) return "unreported";
+  if (run.failures.some(site => observedIdentity(site) === identity)) return "fail";
   if (test.kind === "error") return run.completed.includes(test.file) ? "pass" : "unreported";
-  return run.passed.some(site => testIdentity(site) === testIdentity(test)) ? "pass" : "unreported";
+  return run.passed.some(site => observedIdentity(site) === identity) ? "pass" : "unreported";
 }
 /** A removal that does not report the case did not clear it. */
 const removalOutcome = (run: TestRun, test: TestSite): "pass" | "fail" => observed(run, test) === "pass" ? "pass" : "fail";
 const addUnique = (sites: TestSite[], additions: TestSite[]) => {
-  for (const site of additions) if (!sites.some(other => testIdentity(other) === testIdentity(site))) sites.push(site);
+  for (const site of additions) if (!sites.some(other => recordedIdentity(other) === recordedIdentity(site))) sites.push(site);
 };
 /** The parsed report's own registrations, with the ancestry and occurrence
  * numbering its failures and passes use. */
@@ -100,9 +126,9 @@ async function confirmBatchTests(base: BatchTestRun, candidate: TestRun,
 ): Promise<{ decision: BatchTestDecision; confirmed: ConfirmedFailure[] }> {
   const probed = new Set<string>();
   const compare = async (run: TestRun) => {
-    const sites = compareBatchTests(base, run).uncompared.filter(site => !probed.has(testIdentity(site)));
+    const sites = compareBatchTests(base, run).uncompared.filter(site => !probed.has(recordedIdentity(site)));
     if (!mainCases || !sites.length) return compareBatchTests(base, run);
-    for (const site of sites) probed.add(testIdentity(site));
+    for (const site of sites) probed.add(recordedIdentity(site));
     const focused = await mainCases(sites);
     base = { ...base, failures: [...base.failures, ...focused.failures], passed: [...base.passed, ...focused.passed],
       absent: [...base.absent ?? [], ...focused.absent ?? []] };
@@ -113,7 +139,7 @@ async function confirmBatchTests(base: BatchTestRun, candidate: TestRun,
   addUnique(decision.preExisting, comparison.preExisting);
   addUnique(decision.uncompared!, comparison.uncompared);
   record?.(decision);
-  const pending = new Map<string, ConfirmedFailure>(comparison.introduced.map(test => [testIdentity(test), { test, confirmation: [], unreported: 0 }]));
+  const pending = new Map<string, ConfirmedFailure>(comparison.introduced.map(test => [recordedIdentity(test), { test, confirmation: [], unreported: 0 }]));
   const files = [...new Set(comparison.introduced.map(test => test.file))];
   if (!files.length) return { decision, confirmed: [] };
   // A late discovery can already have passed in an earlier candidate sample.
@@ -132,7 +158,7 @@ async function confirmBatchTests(base: BatchTestRun, candidate: TestRun,
       else entry.confirmation.push(outcome);
     }
     for (const test of discovered.introduced) {
-      if (!pending.has(testIdentity(test))) pending.set(testIdentity(test), { test, confirmation: [], unreported: 0 });
+      if (!pending.has(recordedIdentity(test))) pending.set(recordedIdentity(test), { test, confirmation: [], unreported: 0 });
     }
     if ([...pending.values()].every(entry => entry.confirmation.length >= MAX_TEST_CONFIRMATIONS)) break;
   }
@@ -241,9 +267,9 @@ export async function attributeBatchTests(base: BatchTestRun, candidate: TestRun
   const affected = [...new Set(confirmed.map(test => test.file))];
   const removals: { removed: number[]; run: TestRun }[] = [];
   for (const pr of prs) removals.push({ removed: [pr], run: await without([pr], affected, confirmed) });
-  const evidence = new Map(confirmed.map(test => [testIdentity(test),
+  const evidence = new Map(confirmed.map(test => [recordedIdentity(test),
     removals.map((entry): TestObservation => ({ removed: entry.removed, outcome: removalOutcome(entry.run, test) }))]));
-  const cleared = (test: TestSite) => evidence.get(testIdentity(test))!.some(entry => entry.outcome === "pass");
+  const cleared = (test: TestSite) => evidence.get(recordedIdentity(test))!.some(entry => entry.outcome === "pass");
   // Several independent changes can keep the same assertion red after each
   // single removal. One all-removed sample serves every such failure; one that
   // clears there finds a minimal clearing removal set, retaining unrelated PRs.
@@ -253,11 +279,11 @@ export async function attributeBatchTests(base: BatchTestRun, candidate: TestRun
   const origins = held.length && options.memberTests ? await options.memberTests(held) : { preExisting: [], added: [] };
   addUnique(decision.preExisting, origins.preExisting);
   for (const { test, confirmation } of failures) {
-    const samples = evidence.get(testIdentity(test))!;
+    const samples = evidence.get(recordedIdentity(test))!;
     if (held.includes(test)) {
       samples.push({ removed: [...prs], outcome: removalOutcome(all!, test) });
-      const added = origins.added.find(entry => testIdentity(entry.test) === testIdentity(test));
-      if (added?.prs.length && !origins.preExisting.some(site => testIdentity(site) === testIdentity(test))) {
+      const added = origins.added.find(entry => recordedIdentity(entry.test) === recordedIdentity(test));
+      if (added?.prs.length && !origins.preExisting.some(site => recordedIdentity(site) === recordedIdentity(test))) {
         decision.attributed.push({ test, prs: added.prs, reason: "member-specific: adds the failing test", confirmation, removals: samples });
       }
       continue;
@@ -277,9 +303,9 @@ export async function attributeBatchTests(base: BatchTestRun, candidate: TestRun
     decision.attributed.push({ test, prs: responsible, reason, confirmation, removals: samples });
   }
   const unresolved = held.filter(test => ![...decision.preExisting, ...decision.attributed.map(entry => entry.test)]
-    .some(site => testIdentity(site) === testIdentity(test)));
+    .some(site => recordedIdentity(site) === recordedIdentity(test)));
   if (unresolved.length) decision.unattributed = failures.filter(entry => unresolved.includes(entry.test))
-    .map(({ test, confirmation }) => ({ test, confirmation, prs: [], reason: UNATTRIBUTABLE_RULE, removals: evidence.get(testIdentity(test))! }));
+    .map(({ test, confirmation }) => ({ test, confirmation, prs: [], reason: UNATTRIBUTABLE_RULE, removals: evidence.get(recordedIdentity(test))! }));
   else delete decision.unattributed;
   options.record?.(decision);
   if (unresolved.length) {
@@ -448,7 +474,31 @@ export function nextRefresh(count: number): number {
 }
 
 export function git(cwd: string, args: string[], input?: string, env?: NodeJS.ProcessEnv): string {
-  return execFileSync("git", args, { cwd, input, env, encoding: "utf8", stdio: ["pipe", "pipe", "pipe"], maxBuffer: 16 * 1024 * 1024 }).trimEnd();
+  try {
+    return execFileSync("git", args, { cwd, input, env, encoding: "utf8", stdio: ["pipe", "pipe", "pipe"], maxBuffer: 16 * 1024 * 1024 }).trimEnd();
+  } catch (error) {
+    // Callers read the exit status; the report names the command.
+    throw Object.assign(error as Error, { gitArgs: args });
+  }
+}
+
+/** What the operator reads when a command stops: the failing command's own
+ * words, its cause, and nothing that names an account, a secret or a home. */
+export function failureReport(error: unknown, command: string): string {
+  // Each part is redacted alone: a home path hides the rest of its line. A
+  // remote URL can carry its credential as user information.
+  const safe = (text: unknown) => redactBounded(String(text ?? "").replace(/([a-z][a-z0-9+.-]*:\/\/)[^\s/@]+@/gi, "$1[redacted]@"), 8_000);
+  const describe = (failure: unknown): string => {
+    if (!(failure instanceof Error)) return safe(failure);
+    const child = failure as Error & { gitArgs?: string[]; status?: number | null; signal?: string | null; stdout?: unknown; stderr?: unknown };
+    const own = "stdout" in failure
+      ? `${child.gitArgs ? `git ${child.gitArgs.map(safe).join(" ")}` : "Child command"} failed (${child.signal ? `signal ${child.signal}` : `exit ${child.status ?? "unknown"}`}): `
+        + ([safe(child.stderr), safe(child.stdout)].filter(Boolean).join("\n") || "no output")
+      : safe(failure.message);
+    return failure.cause === undefined ? own : `${own}\nCause: ${describe(failure.cause)}`;
+  };
+  return `${describe(error)}\n`
+    + (error instanceof Error && "stdout" in error ? `Next step: the run state is kept. Clear the cause above, then run ${command} again.\n` : "");
 }
 
 export function patchId(cwd: string, base: string, head: string): string {
@@ -488,7 +538,30 @@ export type RunState = {
   revalidationExhausted?: true;
   validationHistory?: Pick<Validation, "candidate" | "tip" | "members" | "carried">[];
   testInventories?: { candidate: Candidate; baseline: BatchTestRun; decisions: BatchTestDecision[]; refusal?: string }[];
+  /** Hosted runs on member lanes cancelled once the batch carrying them was pushed. */
+  laneRunCancellations?: LaneRunCancellation[];
 };
+export type LaneRunCancellation = { tip: string; at: string; lanes: { number: number; head: string; cancelled: number[]; notCancelled: number[]; unread?: true }[] };
+export type WorkflowRun = { id?: unknown; status?: unknown; path?: unknown; head_sha?: unknown; head_branch?: unknown };
+
+/** States in which a workflow run still holds or waits for a runner. */
+const ACTIVE_RUN_STATES = new Set(["queued", "in_progress", "waiting", "pending", "requested"]);
+/** The merge boundary's own checks keep running on a lane: the merger re-reads
+ * a member's required checks at every republication, and a cancelled privacy
+ * run would read as red there. */
+export const LANE_RUNS_KEPT = new Set([".github/workflows/privacy-publication.yml", ".github/workflows/privacy-tracker-audit.yml"]);
+
+/** The runs a published batch makes redundant: still active, on the member's
+ * own branch, for exactly the head the batch carries, from a workflow other
+ * than the privacy checks. A run whose workflow cannot be named is kept. */
+export function laneRunsToCancel(runs: readonly WorkflowRun[], lane: { branch: string; head: string }): number[] {
+  const ids = runs.filter(run => typeof run.id === "number" && Number.isSafeInteger(run.id) && run.id > 0
+    && run.head_branch === lane.branch && run.head_sha === lane.head
+    && typeof run.status === "string" && ACTIVE_RUN_STATES.has(run.status)
+    && typeof run.path === "string" && run.path.startsWith(".github/workflows/")
+    && !LANE_RUNS_KEPT.has(run.path.replace(/@.*$/, ""))).map(run => run.id as number);
+  return [...new Set(ids)];
+}
 export type CommandResult = { code: number; output: string; report?: string };
 export type CommandRunner = (cwd: string, args: string[], env?: NodeJS.ProcessEnv) => Promise<CommandResult>;
 
@@ -511,12 +584,18 @@ function gateCannotRun(gate: Gate, result: CommandResult): boolean {
 
 export const commandRunner: CommandRunner = (cwd, args, env = process.env) => new Promise((done, reject) => {
   const child = spawn(args[0]!, args.slice(1), { cwd, env, stdio: ["ignore", "pipe", "pipe"] });
-  let output = "";
-  const append = (chunk: Buffer) => { output = (output + chunk.toString()).slice(-1024 * 1024); };
-  child.stdout.on("data", append);
-  child.stderr.on("data", append);
+  let output = "", stdout = "";
+  const append = (current: string, chunk: Buffer) => (current + chunk.toString()).slice(-1024 * 1024);
+  // Keep the combined log for failures and gates. A gh warning can split
+  // even a single URL or JSON document across stdout chunks.
+  const github = args[0] === "gh";
+  child.stdout.on("data", chunk => {
+    output = append(output, chunk);
+    if (github) stdout = append(stdout, chunk);
+  });
+  child.stderr.on("data", chunk => { output = append(output, chunk); });
   child.on("error", reject);
-  child.on("close", (code) => done({ code: code ?? 1, output }));
+  child.on("close", code => done({ code: code ?? 1, output: github && code === 0 ? stdout : output }));
 });
 
 /** Every gate command runs inside one machine-wide slot, CPU-pressure
@@ -566,6 +645,15 @@ function prepareCorpusPath(cwd: string, path: string, createdDirectories: string
   return current;
 }
 
+function batchReference(repository: string, url: string) {
+  const match = /^https:\/\/github\.com\/([\w.-]+\/[\w.-]+)\/pull\/([1-9]\d*)$/.exec(url);
+  const number = Number(match?.[2]);
+  if (match?.[1]?.toLowerCase() !== repository.toLowerCase() || !Number.isSafeInteger(number)) {
+    throw new Error("Invalid batch PR URL");
+  }
+  return { number, url: `https://github.com/${repository}/pull/${number}` };
+}
+
 const PR_FIELDS = "number,title,body,state,isDraft,baseRefName,headRefOid,headRefName,headRepository,reviewDecision";
 const BATCH_FIELDS = "number,url,state,baseRefName,headRefName,headRefOid,mergeStateStatus,statusCheckRollup,mergeCommit,reviewDecision";
 
@@ -604,7 +692,9 @@ function reviewVotes(decision: unknown, raw: string, head?: string) {
 // Private projection of the seat's project-scoped reads. An explicit empty
 // owner differs from a missing lookup. Never infer a review from queue state.
 type LaneAttempt = { state: string; verdict: string | null; provenance?: string | null };
+type MergeHolder = NonNullable<import("../src/lib/pipelines/types").Pipeline["mergeHeldBy"]>;
 type Lane = {
+  mergeHeldBy?: MergeHolder;
   id: string; ownerId: string; repository: string; number: number; branch: string;
   state?: string; lastPassedCommit?: string;
   // Only an explicit null certifies that the graph defines no review stage.
@@ -626,7 +716,40 @@ function laneCoversHead(lane: Lane, head: string): boolean {
     && !!review.stageId && activation.stageId === review.stageId && Number.isSafeInteger(review.n) && activation.attempt === review.n;
 }
 
-export type LaneSnapshot = { repository: string; pulls: Record<number, { held: boolean; owner: Lane | null }> };
+export type LaneSnapshot = { repository: string; pulls: Record<number, { held: boolean; mergeHeldBy: MergeHolder | null; owner: Lane | null }> };
+
+/** The stage launch pins the serving instance's SQLite database even when
+ * the shell's own LLV_STATE_DIR is an empty sandbox. Independent mergers
+ * can supply the same installation binding as the publication gate. */
+function liveBatchHolds(repository: string, numbers: number[]): Set<number> {
+  if (!numbers.length) return new Set();
+  if (!numbers.every(number => Number.isSafeInteger(number) && number > 0)) throw new Error("Invalid or changing open PR list");
+  const database = cpuPriorityFromEnv().database;
+  const managed = process.env.LLV_STAGE_GIT_RECEIPT || process.env.LLV_SPAWN_CAPABILITY;
+  const directory = database ? dirname(database) : process.env.LLV_GATE_STATE_DIR ?? (managed ? undefined : process.env.LLV_STATE_DIR);
+  if (!directory || !isAbsolute(directory) || (database && basename(database) !== "state.sqlite")) {
+    throw new Error("Missing live merge hold authority");
+  }
+  try {
+    const raw = execFileSync(process.execPath, [join(import.meta.dir, "merge-batch-holds.ts"), repository, ...numbers.map(String)], {
+      env: { ...process.env, DELEGATUS_STATE_DIR: undefined, LLV_STATE_OWNER: "tool", LLV_STATE_DIR: directory },
+      encoding: "utf8", timeout: 15_000, stdio: ["ignore", "pipe", "pipe"],
+    });
+    const result: unknown = JSON.parse(raw);
+    if (Array.isArray(result) && result.every(number => numbers.includes(number))) return new Set(result);
+  } catch { /* No verified answer, no forge write. */ }
+  throw new Error("Cannot verify live merge holds");
+}
+
+function batchHold(snapshot: LaneSnapshot, number: number): string | null {
+  const evidence = snapshot.pulls[number];
+  if (typeof evidence?.held !== "boolean" || evidence.owner === undefined) throw new Error("Missing lane lookup for #" + number);
+  if (evidence.held) return "live merge or refresh";
+  if (evidence.owner?.mergeHeldBy || evidence.mergeHeldBy) return "merge held";
+  // A snapshot predating explicit holds cannot attest to a predecessor's release.
+  if (evidence.mergeHeldBy !== null) throw new Error("Missing merge hold lookup for #" + number);
+  return null;
+}
 type Picked = { number: number; head: string; branch: string; source: "lane" | "approval"; lane?: string };
 type Handoff = { diagnostic?: string; number: number; head: string; lane?: string; action: "integration" | "fix"; reason: string };
 export type Selection = {
@@ -661,7 +784,8 @@ function mainResult(repo: string, main: string, head: string): string | null {
 
 function validationMatches(state: RunState): boolean {
   const receipt = state.gated;
-  if (!receipt || !sameMembership(receipt.members, membershipOf(state))) return false;
+  if (!receipt || receipt.decisions.some(decision => decision.uncompared?.length)
+    || !sameMembership(receipt.members, membershipOf(state))) return false;
   const latest = receipt.carried?.at(-1) ?? { main: receipt.candidate.main, tip: receipt.tip };
   return latest.main === state.base && latest.tip === state.tip
     && sameCandidate(receipt.candidate, { main: receipt.candidate.main, prs: candidateOf(state).prs });
@@ -676,9 +800,10 @@ export class MergeBatch {
       const result = await this.run(repo, ["gh", ...args]);
       if (result.code && args.includes("--include")) {
         const status = /^HTTP\/\d+(?:\.\d+)? (403|404|405|409|422)\b/.exec(result.output)?.[1];
-        if (status) throw new MergeRefused(`GitHub refused the merge (HTTP ${status})`);
+        const reason = /"message"\s*:\s*"((?:[^"\\]|\\.)*)"/.exec(result.output)?.[1];
+        if (status) throw new MergeRefused(`GitHub refused the merge (HTTP ${status})${reason ? `: ${redactBounded(reason, 500)}` : ""}`);
       }
-      if (result.code) throw new Error("GitHub command failed; no merge verdict can be established");
+      if (result.code) throw new Error(`GitHub command failed; no merge verdict can be established. gh ${args.slice(0, 2).join(" ")} (exit ${result.code}): ${redactBounded(result.output, 2_000) || "no output"}\nThe run state is kept. Clear this cause, then run the same command again.`);
       return result.output.trim();
     });
   }
@@ -698,7 +823,7 @@ export class MergeBatch {
   read(): RunState {
     const state = JSON.parse(readFileSync(this.stateFile, "utf8")) as RunState;
     if (state.version !== 3 || realpathSync(state.repo) !== realpathSync(this.repo)
-      || !/^merge-batch\/[a-f0-9-]{36}$/.test(state.branch)
+      || !isMergeBatchRunBranch(state.branch)
       || git(state.work, ["rev-parse", "--path-format=absolute", "--git-common-dir"]) !== git(this.repo, ["rev-parse", "--path-format=absolute", "--git-common-dir"])) {
       throw new Error("Batch state does not belong to this repository");
     }
@@ -837,10 +962,9 @@ export class MergeBatch {
 
   private async eligibility(snapshot: LaneSnapshot, view: PrView, required: RequiredCheck[]): Promise<Picked | string> {
     const { number, headRefOid: head, headRefName: branch } = view;
-    const evidence = snapshot.pulls[number];
-    if (typeof evidence?.held !== "boolean" || evidence.owner === undefined) throw new Error("Missing lane lookup for #" + number);
-    if (evidence.held) return "live merge or refresh";
-    const lane = evidence.owner;
+    const hold = batchHold(snapshot, number);
+    if (hold) return hold;
+    const lane = snapshot.pulls[number]!.owner;
     if (lane !== null && (!lane.id || lane.id !== lane.ownerId || lane.repository !== snapshot.repository
       || lane.number !== number || lane.branch !== "refs/heads/" + branch)) throw new Error("Unverified delivery owner for #" + number);
     const votes = await this.votes(snapshot.repository, number, view.reviewDecision, head);
@@ -869,6 +993,7 @@ export class MergeBatch {
         + "pullRequests(first:100,after:$endCursor,states:OPEN,baseRefName:\"main\") { nodes { number state isDraft baseRefName headRefName headRefOid reviewDecision } pageInfo { hasNextPage endCursor } } } }",
       "--jq", ".data.repository.pullRequests.nodes[] | @json"]);
     const views = raw.split("\n").filter(Boolean).map(line => JSON.parse(line) as PrView).sort((a, b) => a.number - b.number);
+    const held = liveBatchHolds(repository, views.map(view => view.number));
     const seen = new Set<number>();
     const excluded: Selection["excluded"] = [];
     const candidates: Picked[] = [];
@@ -882,7 +1007,8 @@ export class MergeBatch {
       seen.add(number);
       const pin = limit?.find(pair => pair.number === number);
       const result = limit && !pin ? "outside scope" : pin && !view.headRefOid.startsWith(pin.reviewed) ? "head moved"
-        : view.headRefName.startsWith(MERGE_BATCH_BRANCH_PREFIX) ? "batch branch"
+        : isMergeBatchHead(view.headRefName) ? "batch branch"
+        : held.has(number) ? "merge held"
         : await this.eligibility(snapshot, view, required);
       if (typeof result === "string") excluded.push({ number, reason: result });
       else {
@@ -934,8 +1060,15 @@ export class MergeBatch {
           }
         };
         await verify(true);
+        if (liveBatchHolds(repository, [candidate.number]).size || batchHold(this.lanes(repository), candidate.number)) {
+          throw new Error("Draft eligibility changed, reselect #" + candidate.number);
+        }
         await this.gh(["pr", "ready", String(candidate.number), "--repo", repository]);
         await verify(false);
+      }
+      const latest = this.lanes(repository);
+      for (const pr of candidates) {
+        if (batchHold(latest, pr.number)) throw new Error("Eligibility changed, reselect #" + pr.number);
       }
       writeFileSync(this.stateFile + ".selection", JSON.stringify(result), { mode: 0o600 });
     }
@@ -973,6 +1106,18 @@ export class MergeBatch {
     }
   }
 
+  private assertReleased(state: RunState, repository: string) {
+    // Automatic batches always use selection. A manual run can also carry
+    // trusted evidence and must respect it when present.
+    const members = state.rows.filter(row => row.status === "clean");
+    const held = liveBatchHolds(repository, members.map(row => row.number));
+    const snapshot = state.selected || existsSync(join(dirname(this.stateFile), "merge-batch-lanes.json"))
+      ? this.lanes(repository) : null;
+    for (const row of members) {
+      if (held.has(row.number) || (snapshot && batchHold(snapshot, row.number))) throw new Error("Eligibility changed, reselect #" + row.number);
+    }
+  }
+
   private async checkSelected(state: RunState, repository: string) {
     if (!state.selected) return;
     if (repository !== state.selected.repository) throw new Error("Selection repository changed");
@@ -989,8 +1134,21 @@ export class MergeBatch {
     }
   }
 
+  /** The stage guard admits a batch push only with this receipt. A carried
+   * tip gets one only when the tip it replaces had one. */
+  private recordStageGate(state: RunState, carriedFrom?: string) {
+    const directory = process.env.LLV_STAGE_GIT_RECEIPT;
+    if (!directory || (carriedFrom && !stageBatchGateRecorded(directory, carriedFrom))) return;
+    recordStageBatchGate(directory, { branch: state.branch, main: state.base, tip: state.tip, members: candidateOf(state).prs });
+  }
+
   private requireGate(state: RunState) {
-    if (!state.selected) return;
+    if (!state.selected) {
+      if (process.env.LLV_STAGE_GIT_RECEIPT && membershipOf(state).length && !validationMatches(state)) {
+        throw new Error("A pipeline stage publishes only a gated batch. Run gate --local, then land");
+      }
+      return;
+    }
     this.verifyHandoffs(state.handoffs ?? []);
     if (membershipOf(state).length && !validationMatches(state)) throw new Error("Selected membership needs gate --local through delegatus-heavy");
   }
@@ -1008,7 +1166,7 @@ export class MergeBatch {
     const base = git(this.repo, ["rev-parse", "origin/main"]);
     if (selected && selected.main !== base) throw new Error("Main changed, reselect");
     const root = mkdtempSync(join(dirname(this.stateFile), "merge-batch-"));
-    const branch = `${MERGE_BATCH_BRANCH_PREFIX}${randomUUID()}`;
+    const branch = `${BATCH_BRANCH_PREFIX}${randomUUID()}`;
     const work = join(root, "checkout");
     git(this.repo, ["worktree", "add", "-b", branch, work, base]);
     // The worktree sweep removes only checkouts with a record of who made them.
@@ -1033,6 +1191,7 @@ export class MergeBatch {
     }
     if (selected && state.rows.some(row => row.status !== "clean")) throw new Error("Reviewed head changed, reselect");
     if (selected) await this.checkSelected(state, selected.repository);
+    else if (existsSync(join(dirname(this.stateFile), "merge-batch-lanes.json"))) this.assertReleased(state, await this.repository());
     await this.rebuild(state);
     return state;
   }
@@ -1085,6 +1244,7 @@ export class MergeBatch {
       row.status = "clean"; row.detail = "";
     }
     state.tip = git(state.work, ["rev-parse", "HEAD"]);
+    if (state.selected) this.assertReleased(state, state.selected.repository);
     this.routeExclusions(state);
     delete state.building;
     if (previousMembers && !sameMembership(previousMembers, membershipOf(state))) this.revalidate(state);
@@ -1194,17 +1354,19 @@ export class MergeBatch {
           + focus.names.map(name => name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("|") + ")$", "--pass-with-no-tests"] : undefined;
         const result = await this.gateCommand(cwd, { id: "tests", args: ["bun", "test", `./${file}`], report: true, filter }, corpus);
         let parsed: ReturnType<typeof parseReport> | undefined;
-        try { parsed = parseReport(result.report ?? "", result.output, file, cwd); }
+        const source = detectorSource(corpus, file);
+        try { parsed = parseReport(result.report ?? "", result.output, file, cwd, false, source); }
         catch {
           // A complete JUnit report keeps its cases when only the console's
           // between-test diagnostics could not be read.
           try {
-            parsed = parseReport(result.report ?? "", "", file, cwd);
+            parsed = parseReport(result.report ?? "", "", file, cwd, false, source);
             parsed.failures.push(fileFault(file, "<between-tests error> unidentified diagnostics"));
           } catch { sample.failures.push(fileFault(file, INCOMPLETE_FILE)); }
         }
         if (parsed) {
           addUnique(sample.registered ??= [], registeredTests(parsed));
+          if (parsed.skipped?.length) (sample.skipped ??= []).push(...parsed.skipped);
           if ((result.code === 0) !== (parsed.failures.length === 0)) parsed.failures.push(fileFault(file, `<runner exit ${result.code} disagrees with report>`));
           sample.failures.push(...parsed.failures); sample.passed.push(...parsed.passed); sample.completed.push(file);
           continue;
@@ -1234,7 +1396,7 @@ export class MergeBatch {
       try {
         const filter = [...testNameFilter(sites), ...guard ? [`--preload=${guard}`] : []];
         const result = await this.gateCommand(cwd, { id: "tests", args: ["bun", "test", `./${file}`], report: true, filter }, corpus);
-        const parsed = parseReport(result.report ?? "", result.output, file, cwd, true);
+        const parsed = parseReport(result.report ?? "", result.output, file, cwd, true, detectorSource(corpus, file));
         // Bun exits 1 when a filter matches nothing. Its complete JUnit still
         // lists registered cases, including skipped ones; retain their identities.
         const noMatch = result.code === 1 && !parsed.failures.length && !parsed.passed.length
@@ -1246,38 +1408,50 @@ export class MergeBatch {
     };
     try {
       if (alone) {
-        const [site] = sites;
-        const occurrence = site!.occurrence ?? 0;
+        const site = sites[0]!;
+        const identity = observedIdentity(site);
+        const matches = (other: TestSite) => identity !== undefined && observedIdentity(other) === identity;
+        const atOccurrence = (other: TestSite) => testIdentity(other) === testIdentity(site);
         const executedCases = (parsed: { failures: TestSite[]; passed: TestSite[] }) => {
           const executed = [...parsed.failures, ...parsed.passed].sort((a, b) => (a.occurrence ?? 0) - (b.occurrence ?? 0));
-          return executed.some(other => namesakeIdentity(other) !== namesakeIdentity(site!)) ? undefined : executed;
+          return executed.some(other => namesakeIdentity(other) !== namesakeIdentity(site)) ? undefined : executed;
         };
         // JUnit numbers a skipped namesake while the preload counts only
         // executed cases. A probe that lets no body run tells them apart.
         const probe = await run(-1);
         if (probe) addUnique(sample.registered ??= [], probe.registered);
-        if (probe && !probe.registered.some(other => testIdentity(other) === testIdentity(site!))) {
-          (sample.absent ??= []).push(site!);
+        if (probe && !probe.registered.some(other => matches(other) || atOccurrence(other))) {
+          (sample.absent ??= []).push(site);
           return true;
         }
         const probed = probe && !probe.passed.length ? executedCases(probe) : undefined;
-        const index = probed?.findIndex(other => other.occurrence === occurrence) ?? -1;
+        const index = probed?.findIndex(matches) ?? -1;
         if (index < 0) return false;
         const parsed = await run(index);
-        const executed = parsed && executedCases(parsed);
-        if (executed?.[index]?.occurrence !== occurrence) return false;
-        (parsed!.failures.includes(executed[index]!) ? sample.failures : sample.passed).push(executed[index]!);
+        const executed = parsed && executedCases(parsed)?.[index];
+        if (!executed || !matches(executed)) return false;
+        (parsed!.failures.includes(executed) ? sample.failures : sample.passed).push(executed);
         return true;
       }
       const parsed = await run();
       if (!parsed) return false;
       addUnique(sample.registered ??= [], parsed.registered);
-      const named = new Set(sites.map(testIdentity));
-      sample.failures.push(...parsed.failures.filter(site => named.has(testIdentity(site))));
-      sample.passed.push(...parsed.passed.filter(site => named.has(testIdentity(site))));
+      const named = new Set(sites.flatMap(site => {
+        const identity = observedIdentity(site);
+        return identity === undefined ? [] : [identity];
+      }));
+      const executed = new Set<string>();
+      for (const outcome of ["failures", "passed"] as const) {
+        for (const site of parsed[outcome]) {
+          const identity = observedIdentity(site);
+          if (identity === undefined || !named.has(identity)) continue;
+          sample[outcome].push(site);
+          executed.add(identity);
+        }
+      }
       // Missing cases need their own inventory probe: a skipped or aborting
       // namesake cannot certify absence for another requested case.
-      return sites.every(site => [...parsed.failures, ...parsed.passed].some(other => testIdentity(other) === testIdentity(site)));
+      return sites.every(site => executed.has(observedIdentity(site) ?? ""));
     } catch (error) {
       if (error instanceof GateUnavailable) throw error;
       return false; // The named cases cannot complete and stay unreported.
@@ -1411,7 +1585,7 @@ export class MergeBatch {
 
   private async movedTests(state: RunState, baseline: BatchTestRun, sites: TestSite[]) {
     const tests = sites.filter(site => site.kind === "test"
-      && !baseline.registered?.some(other => testIdentity(other) === testIdentity(site)));
+      && !baseline.registered?.some(other => namesakeIdentity(other) === namesakeIdentity(site)));
     if (!tests.length) return;
     // Reviewed deletions and rename sources retain templates whose expanded
     // runtime names never appear literally in source. Sample those native-main
@@ -1469,8 +1643,6 @@ export class MergeBatch {
     // another main file must never suppress a regression that removal clears.
     await this.movedTests(state, baseline, tests);
     addUnique(result.preExisting, compareBatchTests(baseline, { failures: tests, passed: [], completed: [], elapsedMs: 0 }).preExisting);
-    addUnique(result.preExisting, tests.filter(site => !baseline.passed.some(other => testIdentity(other) === testIdentity(site))
-      && baseline.failures.some(other => other.kind === "test" && other.file !== site.file && other.name === site.name)));
     const pending = tests.filter(site => !result.preExisting.includes(site));
     if (!pending.length) return result;
     const native = await this.testSubject(state, [...new Set(pending.map(site => site.file))], undefined, false, { sites: pending, only: true });
@@ -1478,8 +1650,16 @@ export class MergeBatch {
     addUnique(baseline.absent ??= [], native.absent ?? []);
     addUnique(baseline.registered ??= [], native.registered ?? []);
     addUnique(result.preExisting, compareBatchTests(baseline, { failures: pending, passed: [], completed: [], elapsedMs: 0 }).preExisting);
+    // A same-file registration takes precedence, including registrations
+    // recovered by the focused report when the full native sample aborted.
+    const nativeNames = new Set(baseline.registered?.map(namesakeIdentity));
+    const nativeAbsent = new Set(baseline.absent?.map(recordedIdentity));
+    const completed = new Set(baseline.completed);
+    addUnique(result.preExisting, pending.filter(site => !nativeNames.has(namesakeIdentity(site))
+      && (completed.has(site.file) || nativeAbsent.has(recordedIdentity(site)))
+      && baseline.failures.some(other => other.kind === "test" && other.file !== site.file && other.name === site.name)));
     const absent = pending.filter(site => !result.preExisting.includes(site)
-      && baseline.absent!.some(other => testIdentity(other) === testIdentity(site)));
+      && nativeAbsent.has(recordedIdentity(site)));
     for (const row of state.rows.filter(row => row.status === "clean")) {
       const changed = new Set(git(state.work, ["diff", "--name-only", "-z", row.reviewBase, row.head, "--"]).split("\0"));
       const owned = absent.filter(site => changed.has(site.file));
@@ -1493,9 +1673,9 @@ export class MergeBatch {
         // merged. Inventory growth identifies every contributing member for
         // that namesake group without equating those tree-local ordinals.
         const count = (run: BatchTestRun) => run.registered?.filter(site => namesakeIdentity(site) === namesakeIdentity(test)).length ?? 0;
-        if (!before.absent?.some(site => testIdentity(site) === testIdentity(test))
+        if (!before.absent?.some(site => recordedIdentity(site) === recordedIdentity(test))
           || count(after) <= count(before)) continue;
-        let entry = result.added.find(entry => testIdentity(entry.test) === testIdentity(test));
+        let entry = result.added.find(entry => recordedIdentity(entry.test) === recordedIdentity(test));
         if (!entry) result.added.push(entry = { test, prs: [] });
         entry.prs.push(row.number);
       }
@@ -1510,7 +1690,8 @@ export class MergeBatch {
     // observations. This sample has no lifetime beyond this candidate tuple.
     const baseline = await this.testSubject(state, files);
     const ensureUsable = (sample: BatchTestRun) => {
-      if (state.selected && sample.failures.some(site => site.name === INCOMPLETE_FILE || site.ambiguous
+      // Complete duplicate-name inventories go through registration matching.
+      if (state.selected && sample.failures.some(site => site.name === INCOMPLETE_FILE || (site.ambiguous && !sample.completed.includes(site.file))
         || site.name.startsWith("<runner exit "))) throw new Error("Incomplete or ambiguous batch test evidence");
       return sample;
     };
@@ -1531,10 +1712,10 @@ export class MergeBatch {
             memberTests: sites => this.memberTests(state, baseline, sites),
             record: decision => { validation.decisions[index] = decision; this.save(state); },
           });
-        if (state.selected && decision.uncompared?.length) throw new Error("Native main could not establish test identity");
         for (const entry of decision.attributed) state.attributionLog.push({ ...entry, candidate: validation.candidate, source: detector.source });
         this.save(state);
         if (decision.attributed.length) return false;
+        if (decision.uncompared?.length) throw new Error("Native main could not establish test identity");
       }
       return true;
     } catch (error) {
@@ -1656,6 +1837,7 @@ export class MergeBatch {
       this.assertTip(state);
       if (!sameCandidate(validation.candidate, candidateOf(state))) throw new Error("Candidate changed during validation");
       state.gated = validation;
+      this.recordStageGate(state);
       this.save(state);
       if (await this.refresh(state) && !state.gated && !state.selected) continue;
       return state;
@@ -1700,6 +1882,22 @@ export class MergeBatch {
     }
   }
 
+  private async existingBatch(state: RunState, repository: string) {
+    const rows = JSON.parse(await this.gh(["pr", "list", "--repo", repository, "--head", state.branch,
+      "--base", "main", "--state", "open", "--limit", "2",
+      "--json", "number,url,state,baseRefName,headRefName,headRefOid,isCrossRepository"]));
+    if (Array.isArray(rows) && rows.length === 0) return null;
+    const pr = rows?.[0];
+    if (!Array.isArray(rows) || rows.length !== 1 || pr?.state !== "OPEN" || pr.isCrossRepository !== false
+      || pr.baseRefName !== "main" || pr.headRefName !== state.branch || pr.headRefOid !== state.tip
+      || typeof pr.url !== "string") {
+      throw new Error("Cannot verify existing batch PR");
+    }
+    const reference = batchReference(repository, pr.url);
+    if (pr.number !== reference.number) throw new Error("Cannot verify existing batch PR");
+    return reference;
+  }
+
   private async publish(state: RunState, repository: string): Promise<boolean> {
     this.assertCandidate(state);
     this.requireGate(state);
@@ -1709,33 +1907,75 @@ export class MergeBatch {
     // Recheck the exact candidate and public body with the pinned main scanner
     // immediately before any push or PR edit.
     const candidatePrivacy = await this.trustedPrivacy(state, ["--check-commits", "--require-known-values"], state.work, state.base, true);
-    if (candidatePrivacy.code) throw new Error("Batch failed the trusted publication gate");
+    if (candidatePrivacy.code) throw new Error(`Batch failed the trusted publication gate: ${redactBounded(candidatePrivacy.output, 4_000)}\nReturn the finding to its pull request, then build a fresh batch.`);
     const bodyPrivacy = await this.trustedPrivacy(state, ["--require-known-values", "--paths", bodyFile], state.work, state.base, true);
-    if (bodyPrivacy.code) throw new Error("Batch PR body failed the publication gate");
+    if (bodyPrivacy.code) throw new Error(`Batch PR body failed the publication gate: ${redactBounded(bodyPrivacy.output, 4_000)}\nReturn the finding to its pull request, then build a fresh batch.`);
     await this.assertMachineForgePrincipal(repository);
     if (await this.refresh(state)) return false;
     this.assertCandidate(state);
     await this.checkSelected(state, repository);
+    this.assertReleased(state, repository);
     this.requireGate(state);
     this.assertTip(state);
+    const recovering = !!state.published && !state.batch;
     const push = ["push", ...(state.published ? [`--force-with-lease=refs/heads/${state.branch}:${state.published}`] : []),
       "origin", `${state.tip}:refs/heads/${state.branch}`];
     // Main's trusted scanner has already checked the exact candidate and body.
-    git(state.work, push, undefined, { ...process.env, LLV_SKIP_HOOKS: "1" });
+    try { git(state.work, push, undefined, { ...process.env, LLV_SKIP_HOOKS: "1" }); }
+    catch (error) {
+      // Main or a member can move between the refresh above and the push. The
+      // stage guard then stops it, and the rebuilt tip is pushed instead.
+      if (await this.refresh(state)) return false;
+      throw error;
+    }
     state.published = state.tip;
     this.save(state);
+    // Before the batch PR's own runs queue, free the runners its members hold.
+    await this.cancelLaneRuns(state, repository);
     await this.assertMachineForgePrincipal(repository);
     if (await this.refresh(state)) return false;
     this.assertCandidate(state);
-    if (!state.batch) {
-      const url = (await this.gh(["pr", "create", "--base", "main", "--head", state.branch, "--title", title, "--body-file", bodyFile])).trim();
-      if (!/^https:\/\/[^\s]+\/pull\/[1-9]\d*$/.test(url)) throw new Error("Invalid batch PR URL");
-      state.batch = { number: Number(url.split("/").at(-1)), url };
-    } else {
+    // A previous create may have succeeded before its response was saved.
+    if (recovering) state.batch = await this.existingBatch(state, repository);
+    this.assertReleased(state, repository);
+    if (state.batch) {
       await this.gh(["pr", "edit", String(state.batch.number), "--title", title, "--body-file", bodyFile]);
+    } else {
+      const output = await this.gh(["pr", "create", "--base", "main", "--head", state.branch, "--title", title, "--body-file", bodyFile]);
+      const urls = output.split("\n").map(line => line.trim()).filter(line => /^https?:\/\//i.test(line));
+      if (urls.length !== 1) throw new Error("Invalid batch PR URL");
+      state.batch = batchReference(repository, urls[0]!);
     }
     this.save(state);
     return true;
+  }
+
+  /** Cancel what the members' own branches still run for the heads this batch
+   * carries: the batch PR runs the full matrix on all of them at once, and
+   * lane runs queued ahead of it held its required checks back. Best effort:
+   * a refusal (a run that finished meanwhile) is recorded and never stops the
+   * publication. */
+  private async cancelLaneRuns(state: RunState, repository: string): Promise<void> {
+    const lanes: LaneRunCancellation["lanes"] = [];
+    for (const row of state.rows.filter(row => row.status === "clean")) {
+      const lane = { branch: row.view.headRefName, head: row.head };
+      const entry: LaneRunCancellation["lanes"][number] = { number: row.number, head: row.head, cancelled: [], notCancelled: [] };
+      lanes.push(entry);
+      let runs: WorkflowRun[];
+      try {
+        const output = await this.gh(["api", `repos/${repository}/actions/runs?branch=${encodeURIComponent(lane.branch)}&head_sha=${lane.head}&per_page=100`,
+          "--paginate", "--jq", ".workflow_runs[] | {id,status,path,head_sha,head_branch}"]);
+        runs = output.split("\n").filter(Boolean).map(line => JSON.parse(line) as WorkflowRun);
+      } catch { entry.unread = true; continue; }
+      for (const id of laneRunsToCancel(runs, lane)) {
+        try {
+          await this.gh(["api", `repos/${repository}/actions/runs/${id}/cancel`, "-X", "POST"]);
+          entry.cancelled.push(id);
+        } catch { entry.notCancelled.push(id); }
+      }
+    }
+    state.laneRunCancellations = [...state.laneRunCancellations ?? [], { tip: state.tip, at: this.now(), lanes }].slice(-MAX_MAIN_REFRESHES - 1);
+    this.save(state);
   }
 
   private async refresh(state: RunState): Promise<boolean> {
@@ -1748,6 +1988,7 @@ export class MergeBatch {
 
     this.assertCandidate(state);
     const receipt = state.gated;
+    const gatedTip = state.tip;
     const history = state.validationHistory;
     const members = membershipOf(state);
     const carry = validationMatches(state);
@@ -1762,6 +2003,7 @@ export class MergeBatch {
       carried.push({ main: state.base, tip: state.tip, at: this.now() });
       state.gated = { ...receipt, carried };
       state.validationHistory = history;
+      this.recordStageGate(state, gatedTip);
       this.save(state);
     }
     return true;
@@ -1996,6 +2238,7 @@ export class MergeBatch {
         // The patch chain was verified before the read and is immutable at
         // this SHA. Only the local checkout can have changed during the await.
         this.assertTip(state);
+        this.assertReleased(state, repository);
         state.mergeIntent = state.tip; this.save(state);
         try {
           await this.gh(["api", `repos/${repository}/pulls/${state.batch!.number}/merge`, "--hostname", "github.com",
@@ -2160,9 +2403,9 @@ export class MergeBatch {
 
 function testDecisionReport(decisions: BatchTestDecision[], log: AttributionRecord[]): string[] {
   const describe = (site: TestSite) => `${site.file} > ${site.suite} > ${site.name}${site.occurrence ? ` [occurrence ${site.occurrence}]` : ""}`.replace(/[\r\n]/g, " ");
-  const existing = new Map(decisions.flatMap(decision => decision.preExisting).map(site => [testIdentity(site), site]));
-  const intermittent = new Map(decisions.flatMap(decision => decision.intermittent).map(site => [testIdentity(site), site]));
-  const uncompared = new Map(decisions.flatMap(decision => decision.uncompared ?? []).map(site => [testIdentity(site), site]));
+  const existing = new Map(decisions.flatMap(decision => decision.preExisting).map(site => [recordedIdentity(site), site]));
+  const intermittent = new Map(decisions.flatMap(decision => decision.intermittent).map(site => [recordedIdentity(site), site]));
+  const uncompared = new Map(decisions.flatMap(decision => decision.uncompared ?? []).map(site => [recordedIdentity(site), site]));
   const unattributed = decisions.flatMap(decision => decision.unattributed ?? []);
   const attributed = log.filter(entry => !entry.stale), stale = log.filter(entry => entry.stale);
   const evidence = (entry: AttributionRecord) => `${entry.prs.map(number => `#${number}`).join(", ")}: ${entry.reason}: ${describe(entry.test)}; candidate failed; confirmations ${entry.confirmation.join(", ")}${entry.unreported ? ` (${entry.unreported} unreported)` : ""}; `
@@ -2191,6 +2434,7 @@ export function report(state: RunState): string {
       ...(validation.carried ?? []).map(entry => `  - Carried: main ${entry.main}; tip ${entry.tip}; at ${entry.at}`),
     ]), ...testDecisionReport(state.testInventories?.flatMap(inventory => inventory.decisions) ?? state.gated?.decisions ?? [], state.attributionLog ?? []),
     ...hostedAttributionReport(state),
+    ...laneRunReport(state),
     ...state.rows.flatMap(row => row.resolutionTests ? [
       "", `Resolution #${row.number}: ${row.resolutionTests.tip}; native main ${row.resolutionTests.main}; per-file comparison:`,
       ...row.resolutionTests.files.map(file => `- ${file}`),
@@ -2204,6 +2448,14 @@ export function report(state: RunState): string {
     ] : []),
     "", "Adapted reviewed detectors:", ...(state.gated?.adapted ?? []).map(entry => `- ${entry.source}: ${entry.file}: ${entry.reason}`),
     "", "Skipped test files:", ...(state.gated?.notApplicable ?? []).map(entry => `- ${entry.source}: ${entry.file}: ${entry.reason}`), ...(state.batch ? ["", state.batch.url] : [])].join("\n");
+}
+
+function laneRunReport(state: RunState): string[] {
+  const latest = state.laneRunCancellations?.at(-1);
+  if (!latest) return [];
+  return ["", `Lane runs cancelled at publication of ${latest.tip}:`, ...latest.lanes.map(lane => `- #${lane.number}@${lane.head}: `
+    + (lane.unread ? "runs could not be read" : `${lane.cancelled.length} cancelled`
+      + (lane.notCancelled.length ? `, ${lane.notCancelled.length} not cancelled (${lane.notCancelled.join(", ")})` : "")))];
 }
 
 function hostedAttributionReport(state: RunState): string[] {
@@ -2275,8 +2527,7 @@ if (import.meta.main) {
         process.stdout.write(output);
       }
     } catch (error) {
-      // Child-process failures may carry secret-bearing stdout/arguments.
-      output = error instanceof Error && !('stdout' in error) ? `${error.message}\n` : "Batch command failed; inspect the private worktree and run state.\n";
+      output = failureReport(error, command ?? "the command");
       process.stderr.write(output);
       process.exitCode = error instanceof GateUnavailable ? TEMPORARY_GATE_FAILURE : 1;
     } finally {

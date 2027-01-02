@@ -328,7 +328,7 @@ seed the language through storage and will keep working.
   `src/hooks/useTelegramBot.ts` and the operator-only route
   `src/app/api/telegram/bot/route.ts` (`connect`, `refresh`, `chat`,
   `remove`). It is drawn inside the Telegram panel
-  (`src/components/TelegramConnect.tsx`).
+  (`src/components/TelegramPanel.tsx`).
 - A project's catalog name is its local folder name (for this repository,
   the checkout's directory name), so it cannot head a public post. The
   public repository's name can.
@@ -994,6 +994,10 @@ Both answers are tested at the tool; the ask line is tested at the tick.
     `#2233`. Any other `#N` (an issue, or a PR the cache has not seen) stays
     `#N` as plain text; Telegram gives it no preview either. With no link or
     URL in the text, Telegram shows no preview.
+  - One exception since 26 December 2026: when the report chat is the paired
+    owner's own private chat, the copy adds one line linking the pull request (or
+    the task page) and the checked revision. A chat with any other reader keeps
+    the link-free copy (`relay-decision-handoff.md`).
   - `<blockquote expandable>` is in the Bot API's HTML formatting list, and
     `TelegramBotService.send` passes HTML through to Telegram with no local tag
     list, so the existing service carries it unchanged.
@@ -1013,13 +1017,16 @@ Both answers are tested at the tool; the ask line is tested at the tick.
   precedes chat titles and generic advice so the bound retains the cause. Both
   receipt replays and report-key replays retain it; a successful retry clears it.
 - **Failure and retry**: a retryable code (`rate_limited`, `network_failed`,
-  `timed_out`, `telegram_failed`) leaves `state: "failed"`, and calling
+  `timed_out`, `telegram_failed`, and the control ingress's
+  `mcp_evidence_unavailable`; `src/lib/bridge/reportRetry.ts`) leaves `state: "failed"`, and calling
   `bridge_report` again with the same key, still a replay for the log, re-sends
   the row's stored `telegram.html`, byte for byte, under the same bot receipt
   key. The bot service re-admits a confirmed refusal with no posted messages.
   `telegram.receiptAttempt` freezes the key's suffix separately from the
   bookkeeping attempt count; an older row keeps its existing `:r<n>` suffix.
-  A pending copy also recovers through that receipt. Once the row is stored,
+  An ingress 503 with `admission: "refused"` never reached the route and counts
+  no attempt; one without it may have posted, and the unchanged key answers from
+  the bot receipt. A pending copy also recovers through that receipt. Once the row is stored,
   the tool acknowledges its sequence even if Telegram bookkeeping is deferred;
   `destinations.telegram.bookkeeping.state: "pending"` identifies that deferral.
   The replay's own arguments are ignored:
@@ -1070,9 +1077,11 @@ Both answers are tested at the tool; the ask line is tested at the tick.
   a chosen chat that refuses posts says the reports reach the log only.
 - **Header name**, used by both copies and resolved by
   `reportHeaderName(project)` in `src/lib/projects/settings.ts`:
-  `reportTelegram.name` when the operator set one; else the project's GitHub
-  repository name capitalised, when it has a GitHub remote; else the project's
-  display name from the catalog. A project that skipped the step, like
+  `reportTelegram.name` when the operator set one; else the project's name by
+  the one server rule in `src/lib/projects/projectName.ts` (the name the
+  operator gave the project, the stored alias, the manual project, the scanner's
+  name, the recorded remote's repository, the folder), capitalised when it is
+  the GitHub repository's name. A project that skipped the step, like
   projects B–E today, therefore gets its repository or display name in its
   bridge-only reports. The display name can be a local folder name, which only
   the bridge copy carries: choosing a Telegram chat in the step requires a
@@ -1136,8 +1145,14 @@ program owns its updates through a webhook, and Delegatus must not read chats.
   `mobileNav`), whose × returns to the seat sheet. Both draw one body: a
   "Also to Telegram" switch, the line saying where reports go, the group
   picker over the chats the bot may post in, the add-by-id form, "Name in
-  reports", the public-group warning, and Save. It writes the project's
-  `reportTelegram` through `PUT /api/projects/settings`.
+  reports" and the public-group warning. Every edit writes the project's
+  `reportTelegram` through `PUT /api/projects/settings` as it is made: a group
+  when it is pressed, the name and a pasted link on blur, on Enter and when the
+  section closes. One writer per project sends the choices in order, one at a
+  time; only the latest waits, and a refusal shows for that latest choice and
+  brings the stored one back. A choice sent as the whole surface closes stays
+  with that writer: the next open shows it, and a refusal waits until a section
+  has shown it.
 - **Chat avatars** (operator request, 2026-12-15). Each group row shows a
   round avatar between its radio mark and its name: the chat's Telegram photo
   (`src/components/telegram/ChatAvatar.tsx`), or, without one, the chat's
@@ -1154,7 +1169,7 @@ program owns its updates through a webhook, and Delegatus must not read chats.
   `x-delegatus-avatar: placeholder`, and the row keeps its letter, so a
   missing photo never shows a broken image and the fixed-size box never moves.
 - **The opt-in stays explicit.** A project that never chose reads off.
-  Switching on writes nothing until a group is picked and saved; switching off
+  Switching on writes nothing until a group is picked; switching off
   on a project that posts stores "Log only"; switching off a draft writes
   nothing, so a never-set project stays never-set.
 - **Chats added by id** (telegram-bot-account.md, "Chats added by id"): the
@@ -1214,7 +1229,7 @@ mandates.
 | Language | ✓ | named in the wake lines | warning on mismatch (reports and task text) | headings in the interface language |
 | No private information | ✓ | a refused empty report leaves its key owed | warning per class; refusal when nothing is left | items with a hit dropped from both copies |
 | Telegram destination | ✓ | | destinations in the answer | posted by the Viewer to the operator's chosen chat, idempotently and silently, in the compact form |
-| No link previews | ✓ | | | no `<a>`, no URLs; known PRs as "PR N" |
+| No link previews | ✓ | | | no `<a>`, no URLs outside the owner's own chat; known PRs as "PR N" |
 | Skipped step | | | | bridge-only, header name from the fallback |
 
 ### 5.9 Files, one owner

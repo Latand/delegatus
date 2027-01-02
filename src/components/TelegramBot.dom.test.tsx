@@ -6,6 +6,7 @@ import { createRoot, type Root } from "react-dom/client";
 import type { TelegramBotState } from "@/hooks/useTelegramBot";
 import { translate } from "@/lib/i18n";
 import { DISCONNECTED_BOT_STATUS, type TelegramBotChatView, type TelegramBotStatusPayload } from "@/lib/telegram/bot/contracts";
+import { PERSON_BLOCKED_BOT, PERSON_NEVER_STARTED } from "@/lib/telegram/bot/postingRule";
 import { installActEnv } from "@/test-helpers/actEnv";
 
 import type { SettingsSub } from "./settings/openSettings";
@@ -53,7 +54,9 @@ function chat(overrides: Partial<TelegramBotChatView>): TelegramBotChatView {
 
 const CHATS = [
   chat({ alias: "team-reports", postAllowed: true, postable: true }),
-  chat({ chatId: "700000303", title: "Person A", type: "private", seesAllMessages: true }),
+  /* A person who opened the bot: open to agents with no name and nothing switched on. */
+  chat({ chatId: "700000303", title: "Person A", type: "private", seesAllMessages: true, postAllowed: true, postable: true }),
+  chat({ chatId: "-1000000000606", title: "Weekly Digest" }),
   /* A title with no latin letters suggests no alias. */
   chat({ chatId: "-1000000000505", title: "Реліз", type: "group" }),
 ];
@@ -116,7 +119,7 @@ const openChat = async (section: HTMLElement, chatId: string) => {
 };
 const switchOf = (section: HTMLElement) => section.querySelector<HTMLButtonElement>("[data-telegram-chat-switch]")!;
 const fieldFor = (section: HTMLElement, title: string) =>
-  section.querySelector<HTMLInputElement>(`input[aria-label="Alias agents use: ${title}"]`);
+  section.querySelector<HTMLInputElement>(`input[aria-label="Chat name for agents (optional): ${title}"]`);
 const openFolders = async (section: HTMLElement) => {
   await act(async () => section.querySelector<HTMLButtonElement>('[data-telegram-folders-row] [data-settings-row="link"]')!.click());
 };
@@ -131,7 +134,7 @@ test("paired clone groups stay visible and allowlisted while the bot token is di
   expect(toggle).not.toBeNull();
   expect(toggle.getAttribute("aria-checked")).toBe("false");
   await act(async () => toggle.click());
-  expect(saves).toEqual([["-1000000000101", "team-reports", true]]);
+  expect(saves).toEqual([["-1000000000101", "", true]]);
 });
 
 /* React's own onChange for the controlled field: order-independent across
@@ -154,28 +157,38 @@ async function tapAfterTyping(input: HTMLInputElement, button: HTMLButtonElement
   await act(async () => button.click());
 }
 
-test("switching on a chat with no alias adopts the suggested one in a single save", async () => {
+test("switching on a chat with no alias is one save with no alias, and no name row or hint stands in the way", async () => {
   const { saves, section } = await mount();
-  await openChat(section, "700000303");
-  /* Off and suggestible: no field to fill. */
-  expect(fieldFor(section, "Person A")).toBeNull();
+  await openChat(section, "-1000000000606");
+  expect(fieldFor(section, "Weekly Digest")).toBeNull();
+  expect(section.textContent).not.toContain("Only agents use it");
   const button = switchOf(section);
   expect(button.disabled).toBe(false);
   await act(async () => button.click());
-  expect(saves).toEqual([["700000303", "person-a", true]]);
+  expect(saves).toEqual([["-1000000000606", "", true]]);
 });
 
-test("an alias typed for a chat that suggests none, then the switch, is one save that allows posting", async () => {
+test("a chat whose title suggests nothing switches on the same way, with its switch enabled", async () => {
   const { saves, section } = await mount();
   await openChat(section, "-1000000000505");
-  const input = fieldFor(section, "Реліз")!;
+  expect(fieldFor(section, "Реліз")).toBeNull();
   const button = switchOf(section);
-  expect(button.disabled).toBe(true);
-  expect(section.textContent).toContain("Set an alias to allow posting");
-  await type(input, "Release");
   expect(button.disabled).toBe(false);
-  await tapAfterTyping(input, button);
-  expect(saves).toEqual([["-1000000000505", "release", true]]);
+  expect(section.textContent).not.toContain("Set an alias to allow posting");
+  await act(async () => button.click());
+  expect(saves).toEqual([["-1000000000505", "", true]]);
+});
+
+test("the name row of an allowed chat is optional, explains itself, and clearing it asks for a new name with posting still on", async () => {
+  const { saves, section } = await mount();
+  await openChat(section, "-1000000000101");
+  const input = fieldFor(section, "Team Reports")!;
+  expect(section.textContent).toContain("Only agents use it to address the chat; nobody in Telegram sees it.");
+  await type(input, "");
+  await act(async () => {
+    input.dispatchEvent(new dom.FocusEvent("focusout", { bubbles: true }) as unknown as Event);
+  });
+  expect(saves).toEqual([["-1000000000101", "", true]]);
 });
 
 test("renaming an allowed chat and switching it off is one save carrying both", async () => {
@@ -263,13 +276,11 @@ test("a chat's posting switch flips at once, only that chat waits, a second tap 
   try {
     await openChat(live.section, "-1000000000505");
     expect(switchOf(live.section).getAttribute("aria-checked")).toBe("false");
-    const field = fieldFor(live.section, "Реліз")!;
-    await type(field, "release");
-    await tapAfterTyping(field, switchOf(live.section));
+    await act(async () => switchOf(live.section).click());
     expect(switchOf(live.section).getAttribute("aria-checked")).toBe("true");
     expect(switchOf(live.section).disabled).toBe(true);
     await act(async () => switchOf(live.section).click());
-    expect(live.posts).toEqual([{ action: "chat", chatId: "-1000000000505", alias: "release", postAllowed: true }]);
+    expect(live.posts).toEqual([{ action: "chat", chatId: "-1000000000505", alias: "", postAllowed: true }]);
     /* Another chat's page does not wait. */
     await goBack(live.section);
     await openChat(live.section, "-1000000000101");
@@ -278,10 +289,10 @@ test("a chat's posting switch flips at once, only that chat waits, a second tap 
     await openChat(live.section, "-1000000000505");
     await live.answer(Response.json({ code: "alias_taken" }, { status: 409 }));
     expect(switchOf(live.section).getAttribute("aria-checked")).toBe("false");
-    /* The field returns to the stored (empty) alias, so the switch waits for one again. */
-    expect(fieldFor(live.section, "Реліз")!.value).toBe("");
-    expect(fieldFor(live.section, "Реліз")!.disabled).toBe(false);
-    expect(live.section.textContent).toContain("Another chat already uses that alias.");
+    /* Nothing is stored, so no name row is drawn and the switch is free to try again. */
+    expect(fieldFor(live.section, "Реліз")).toBeNull();
+    expect(switchOf(live.section).disabled).toBe(false);
+    expect(live.section.textContent).toContain("Another chat already uses that name.");
   } finally { live.restore(); }
 });
 
@@ -381,9 +392,7 @@ for (const order of ["the other chat answers first", "the refusal answers first"
       await act(async () => switchOf(section).click());
       await goBack(section);
       await openChat(section, RELEASE);
-      const field = fieldFor(section, "Реліз")!;
-      await type(field, "release");
-      await tapAfterTyping(field, switchOf(section));
+      await act(async () => switchOf(section).click());
       expect(await checks()).toEqual(["false", "true"]);
       expect(posts.map((post) => post.chatId)).toEqual(["-1000000000101", "-1000000000505"]);
       const releaseStored = { ...status, chats: status.chats.map((entry) => (entry.chatId === "-1000000000505" ? { ...entry, alias: "release", postAllowed: true, postable: true } : entry)) };
@@ -461,4 +470,113 @@ for (const posting of [true, false]) test(`reports refused in a chat whose posti
   expect(line).toBe(translate("en", posting ? "telegram.bot.reportsRefusedPosting" : "telegram.bot.reportsRefused", { names: "Atlas" }));
   expect(section.querySelector("[data-telegram-chat-switch]")!.getAttribute("aria-checked")).toBe(String(posting));
   if (posting) expect(line!.toLowerCase()).not.toContain("switch posting on");
+});
+
+/* ---- a private chat: open to agents, and the switch is a block ------------- */
+
+const PERSON = "700000303";
+const rowOf = (section: HTMLElement, chatId: string) => section.querySelector<HTMLElement>(`[data-telegram-chat-row="${chatId}"]`)!;
+const noteOf = (section: HTMLElement, chatId: string) => rowOf(section, chatId).querySelector("[data-settings-dot]")!.getAttribute("aria-label")!;
+
+test("a person's chat reads as posting with nothing set up, and switching it off is one save", async () => {
+  const { saves, section } = await mount();
+  const wordOf = (chatId: string) => rowOf(section, chatId).querySelector("[data-settings-row-value]")!.textContent;
+  expect(wordOf(PERSON)).toBe(translate("en", "settings.telegram.chat.personOpen"));
+  /* A group keeps its own words. */
+  expect(wordOf("-1000000000101")).toBe(translate("en", "settings.telegram.chat.posting"));
+  expect(wordOf("-1000000000606")).toBe(translate("en", "settings.telegram.chat.off"));
+  await openChat(section, PERSON);
+  const button = switchOf(section);
+  expect(button.getAttribute("aria-checked")).toBe("true");
+  expect(section.textContent).toContain(translate("en", "telegram.bot.privateOn"));
+  expect(section.querySelector("[data-telegram-chat-test]")).not.toBeNull();
+  await act(async () => button.click());
+  expect(saves).toEqual([[PERSON, "", false]]);
+});
+
+test("a person's chat turned off reads as off with its own words, and switching it on is one save", async () => {
+  const { saves, section } = await mount(undefined, { chats: [chat({ chatId: PERSON, title: "Person A", type: "private", alias: "person-a" })] });
+  expect(rowOf(section, PERSON).querySelector("[data-settings-row-value]")!.textContent).toBe(translate("en", "settings.telegram.chat.personOff"));
+  expect(noteOf(section, PERSON)).toContain(translate("en", "settings.telegram.chat.personOffNote"));
+  await openChat(section, PERSON);
+  expect(switchOf(section).getAttribute("aria-checked")).toBe("false");
+  expect(section.textContent).toContain(translate("en", "telegram.bot.privateOff"));
+  expect(section.querySelector("[data-telegram-chat-test]")).toBeNull();
+  await act(async () => switchOf(section).click());
+  expect(saves).toEqual([[PERSON, "person-a", true]]);
+});
+
+test("a person who blocked the bot, or never opened it, is named as the reason a post did not arrive", async () => {
+  const refusals = (reason: string, code: "forbidden" | "bot_not_in_chat") => ({ at: "2026-11-05T08:00:00.000Z", state: "refused" as const,
+    refusals: [{ bot: { name: "Report Bot", username: "report_test_bot" }, code, reason, source: "send" as const, at: "2026-11-05T08:00:00.000Z" }] });
+  const person = { type: "private" as const, postAllowed: true };
+  const { section } = await mount(undefined, { chats: [
+    chat({ ...person, chatId: "700000304", title: "Person B", lastDelivery: refusals(PERSON_BLOCKED_BOT, "forbidden") }),
+    chat({ ...person, chatId: "700000305", title: "Person C", lastDelivery: refusals(PERSON_NEVER_STARTED, "bot_not_in_chat") }),
+    chat({ ...person, chatId: "700000306", title: "Person D", member: false }),
+  ] });
+  expect(noteOf(section, "700000304")).toContain(translate("en", "settings.telegram.note.personBlocked"));
+  expect(noteOf(section, "700000305")).toContain(translate("en", "settings.telegram.note.personNeverStarted"));
+  await act(async () => section.querySelector<HTMLButtonElement>("[data-telegram-inactive-fold]")!.click());
+  expect(rowOf(section, "700000306").textContent).toContain(translate("en", "settings.telegram.chat.blockedBot"));
+  expect(rowOf(section, "700000306").textContent).not.toContain(translate("en", "settings.telegram.chat.notMember"));
+});
+
+test("the page of a person who stopped the bot names the cure once, and its switch promises no delivery", async () => {
+  const refused = (reason: string) => ({ at: "2026-11-05T08:00:00.000Z", state: "refused" as const,
+    refusals: [{ bot: { name: "Report Bot", username: "report_test_bot" }, code: "forbidden" as const, reason, source: "send" as const, at: "2026-11-05T08:00:00.000Z" }] });
+  const cases = [
+    { over: { member: false }, folded: true, line: translate("en", "telegram.bot.personBlockedLine") },
+    { over: { member: false, lastDelivery: refused(PERSON_BLOCKED_BOT) }, folded: false, line: translate("en", "telegram.bot.personBlocked") },
+    { over: { lastDelivery: refused(PERSON_BLOCKED_BOT) }, folded: false, line: translate("en", "telegram.bot.personBlocked") },
+    { over: { lastDelivery: refused(PERSON_NEVER_STARTED) }, folded: false, line: translate("en", "telegram.bot.personNeverStarted") },
+  ];
+  for (const { over, folded, line } of cases) {
+    const { section } = await mount(undefined, { chats: [chat({ chatId: PERSON, title: "Person A", type: "private", postAllowed: true, ...over })] });
+    if (folded) await act(async () => section.querySelector<HTMLButtonElement>("[data-telegram-inactive-fold]")!.click());
+    await openChat(section, PERSON);
+    const text = section.querySelector("[data-telegram-chat-page]")!.textContent!;
+    expect(text).toContain(line);
+    expect(text.split("pressing Start").length + text.split("press Start").length).toBe(3);
+    expect(text).toContain(translate("en", "telegram.bot.privateOnStopped"));
+    expect(text).not.toContain(translate("en", "telegram.bot.privateOn"));
+    expect(switchOf(section).getAttribute("aria-checked")).toBe("true");
+    await act(async () => root!.unmount());
+    root = null;
+    container!.remove();
+  }
+});
+
+test("a person the operator turned off reads so in the list even after a refused post", async () => {
+  const { section } = await mount(undefined, { chats: [chat({ chatId: PERSON, title: "Person A", type: "private", alias: "person-a", lastDelivery: { at: "2026-11-05T08:00:00.000Z", state: "refused",
+    refusals: [{ bot: { name: "Report Bot", username: "report_test_bot" }, code: "forbidden", reason: PERSON_BLOCKED_BOT, source: "send", at: "2026-11-05T08:00:00.000Z" }] } })] });
+  expect(rowOf(section, PERSON).querySelector("[data-settings-row-value]")!.textContent).toBe(translate("en", "settings.telegram.chat.personOff"));
+});
+
+test("a refused test post on a person's page names the person's side, and the same code on a group's page does not", async () => {
+  const lines: string[] = [];
+  for (const chatId of [PERSON, "-1000000000101"]) {
+    const posted: string[] = [];
+    let failure: TelegramBotState["failure"] = null;
+    const state = (): TelegramBotState => ({
+      status: { ...DISCONNECTED_BOT_STATUS, connected: true, receiving: "polling", chats: CHATS,
+        bot: { name: "Report Bot", username: "report_test_bot", canReadAllGroupMessages: false, canJoinGroups: true } },
+      busy: false, failure, refresh: async () => {}, connect: async () => {}, setChat: async () => {}, addChat: async () => null,
+      setDocumentRoots: async () => true, remove: async () => {},
+      testPost: async (reference) => { posted.push(reference); failure = { code: "forbidden" }; return false; },
+    });
+    container = document.createElement("div");
+    document.body.appendChild(container);
+    root = createRoot(container);
+    await act(async () => root!.render(<Paged state={state()} />));
+    await openChat(container, chatId);
+    await act(async () => container!.querySelector<HTMLButtonElement>("[data-telegram-chat-test]")!.click());
+    await act(async () => root!.render(<Paged state={state()} />));
+    lines.push(container.querySelector("[data-telegram-failure='forbidden']")!.textContent!);
+    expect(posted).toEqual([chatId === PERSON ? PERSON : "team-reports"]);
+    await act(async () => root!.unmount());
+    root = null;
+    container.remove();
+  }
+  expect(lines).toEqual([translate("en", "telegram.bot.err.person_unreachable"), translate("en", "telegram.bot.err.forbidden")]);
 });

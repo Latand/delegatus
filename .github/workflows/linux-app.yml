@@ -24,6 +24,7 @@ concurrency:
 
 jobs:
   scope:
+    if: (github.event_name != 'pull_request' || vars.LANE_PR_CHECKS != 'privacy-only' || !startsWith(github.head_ref, 'pipeline/') || github.event.pull_request.head.repo.full_name != github.repository)
     runs-on: ubuntu-latest
     outputs:
       run: ${{ steps.scope.outputs.run }}
@@ -44,7 +45,7 @@ jobs:
 
   pack:
     needs: scope
-    if: needs.scope.outputs.run == 'true'
+    if: ${{ (github.event_name != 'pull_request' || vars.LANE_PR_CHECKS != 'privacy-only' || !startsWith(github.head_ref, 'pipeline/') || github.event.pull_request.head.repo.full_name != github.repository) && (needs.scope.outputs.run == 'true') }}
     runs-on: ubuntu-latest
     timeout-minutes: 40
     steps:
@@ -58,7 +59,16 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 24
-      - run: bun install --frozen-lockfile
+      - name: Read the installer from the workflow revision for older releases
+        if: inputs.tag && needs.scope.outputs.revision != github.workflow_sha
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.workflow_sha }}
+          path: .github/workflow-source
+          sparse-checkout: scripts/ci-install.mjs
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+      - run: node ${{ inputs.tag && needs.scope.outputs.revision != github.workflow_sha && '.github/workflow-source/' || '' }}scripts/ci-install.mjs
       - name: Check manifest and Debian assembly
         env:
           HOME: ${{ runner.temp }}/linux-check/home
@@ -93,7 +103,7 @@ jobs:
   build:
     name: Linux app build
     needs: [scope, pack]
-    if: needs.scope.outputs.run == 'true'
+    if: ${{ (github.event_name != 'pull_request' || vars.LANE_PR_CHECKS != 'privacy-only' || !startsWith(github.head_ref, 'pipeline/') || github.event.pull_request.head.repo.full_name != github.repository) && (needs.scope.outputs.run == 'true') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 40
     steps:
@@ -111,7 +121,16 @@ jobs:
       - uses: oven-sh/setup-bun@v2
         with:
           bun-version: '1.4.0'
-      - run: bun install --frozen-lockfile
+      - name: Read the installer from the workflow revision for older releases
+        if: inputs.tag && needs.scope.outputs.revision != github.workflow_sha
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.workflow_sha }}
+          path: .github/workflow-source
+          sparse-checkout: scripts/ci-install.mjs
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+      - run: node ${{ inputs.tag && needs.scope.outputs.revision != github.workflow_sha && '.github/workflow-source/' || '' }}scripts/ci-install.mjs
       - uses: actions/download-artifact@v4
         if: inputs.mode != 'release'
         with:
@@ -150,7 +169,7 @@ jobs:
   smoke:
     name: Linux app smoke (${{ matrix.image }}, ${{ matrix.arch }})
     needs: [scope, build]
-    if: needs.scope.outputs.run == 'true'
+    if: ${{ (github.event_name != 'pull_request' || vars.LANE_PR_CHECKS != 'privacy-only' || !startsWith(github.head_ref, 'pipeline/') || github.event.pull_request.head.repo.full_name != github.repository) && (needs.scope.outputs.run == 'true') }}
     strategy:
       fail-fast: false
       matrix:

@@ -80,7 +80,19 @@ test("publication memory waits for heap plus 2 GiB and defers at 60 seconds", as
 test.skipIf(process.platform !== "linux").each(["types", "Viewer build"] as const)("portable publication memory defers the %s plan, then records its RSS and passes", compiler => {
   const f = compiler === "Viewer build" ? nativeFixture() : fixture();
   const buildLog = f.writablePath(".git/viewer-build");
+  const runtimeTests = ["scripts/runtime-smoke.test.ts", "src/lib/mcp/answerSizes.test.ts"];
   if (compiler === "Viewer build") {
+    // Successful preparation keeps the admitted log private. Record the two
+    // Bun test commands alongside the verifier stubs in the fixture's log.
+    for (const file of runtimeTests) {
+      fs.appendFileSync(f.writablePath(file), `
+        import fs from "node:fs";
+        import { fixtureWritePath } from ${JSON.stringify(f.writablePath("scripts/fixture-write-path.ts"))};
+        test("record runtime check", () => {
+          fs.appendFileSync(fixtureWritePath(${JSON.stringify(f.dir)}, process.env.HOOK_LOG),
+            JSON.stringify({ args: [${JSON.stringify(file)}], names: [] }) + "\\n");
+        });`);
+    }
     fs.writeFileSync(f.writablePath("package.json"), JSON.stringify({ scripts: { build: '"$HOOK_BUN" scripts/build-fixture.ts' } }));
     fs.writeFileSync(f.writablePath("scripts/build-fixture.ts"), `
       import fs from "node:fs";
@@ -115,8 +127,9 @@ test.skipIf(process.platform !== "linux").each(["types", "Viewer build"] as cons
   expect(prepared.status, prepared.stderr).toBe(0);
   if (compiler === "Viewer build") {
     expect(fs.readFileSync(buildLog, "utf8")).toBe("build\n");
-    for (const check of ["runtime verdict tests", "MCP size budgets", "Viewer runtime", "runtime host", "runtime negative controls"]) {
-      expect(prepared.stderr).toContain(`pre-push: ${check}`);
+    const executed = checks().map(file => path.basename(file));
+    for (const file of [...runtimeTests, "verify-viewer-runtime.ts", "verify-runtime-host.ts", "verify-bun-runtime-controls.ts"]) {
+      expect(executed).toContain(path.basename(file));
     }
     expect(checks()).toContain("scripts/local-gate-tests.ts");
     expect(checks()).not.toContain("tsc");

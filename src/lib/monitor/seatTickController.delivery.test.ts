@@ -22,6 +22,7 @@ import { wakeResponseEvidenceFromEvents, wakeResponseRecoveryKey, type SeatWakeR
 import { AgentRegistry } from "@/lib/agent/registry";
 import { captureProcessIdentity } from "@/lib/processIdentity";
 import { ensureSeatTickCard } from "./seatTickController";
+import type { SeatTickCard } from "./types";
 import { SEAT_LAUNCH_STRANDED_REASON } from "@/lib/orchestrator/seatRecords";
 
 // Terminal inbound failures survive fresh controller instances and enter the
@@ -834,6 +835,64 @@ test("a clear quota tick only closes a previously opened alarm and retries a ref
   expect(closeAttempts).toBe(2);
 });
 
+test.each(["en", "uk"] as const)("every tick card on the board names its projects and prints no key (%s)", async locale => {
+  const { recordProjectRemote } = await import("@/lib/projects/aliases");
+  const { updateOperatorSettings } = await import("@/lib/operator/settings");
+  const { seatTickSourceGapRef, SEAT_TICK_SETTINGS_REF } = await import("./cards");
+  const previous = process.env.LLV_STATE_DIR;
+  process.env.LLV_STATE_DIR = fs.mkdtempSync(path.join(SANDBOX, "card-names-"));
+  try {
+    expect(updateOperatorSettings({ locale })?.locale?.value).toBe(locale);
+    const [named, nameless, foreign] = ["1", "2", "3"].map(digit => `repo-${digit.repeat(32)}`) as [string, string, string];
+    recordProjectRemote({ project: named, canonicalRemote: "github.com/example/lantern-shop" });
+    recordProjectRemote({ project: foreign, canonicalRemote: "github.com/example/harbor" });
+    const settings = { enabled: false, wakeIntervalMs: 3_600_000, reason: null, until: null, updatedAt: new Date(NOW).toISOString() };
+    const cards: SeatTickCard[] = [
+      { ref: "seat-mcp-unavailable", kind: "mcp-unavailable", detail: "Fixture outage" },
+      { ref: seatTickSourceGapRef("children"), kind: "source-unreadable", detail: "Fixture children gap" },
+      { ref: seatTickSourceGapRef("pull-requests"), kind: "source-unreadable", detail: "Fixture pull request gap" },
+      { ref: "seat-tick-wake-unresolved", kind: "wake-unresolved", detail: "Fixture wake", instance: "wake-1" },
+      { ref: "seat-tick-stuck-interval", kind: "retry-guard", detail: "Fixture reason" },
+      { ref: SEAT_TICK_SETTINGS_REF, kind: "tick-settings", state: "open", detail: "fixture schedule",
+        settings: { ...settings, setBy: { kind: "manager", conversationId: null, seatEpoch: null, project: foreign } } },
+      { ref: "seat-tick-check-errors", kind: "check-errors", state: "open", detail: "latest failure: fixture" },
+      { ref: "orchestrator-unresolved", kind: "no-seat", detail: "the project has open work and no active orchestrator seat" },
+    ];
+    const texts = (project: string) => {
+      for (const card of cards) expect(ensureSeatTickCard(project, card, new Date(NOW).toISOString())).toBe(true);
+      const rows = loadTasks(statePath("tasks.json")).filter(task => task.project === project).map(task => task.text);
+      expect(rows).toHaveLength(cards.length);
+      for (const text of rows) expect(text).not.toMatch(/repo-[0-9a-f]{8}/);
+      return rows;
+    };
+    const lines = (rows: string[]) => rows.flatMap(text => text.split("\n")).filter(row => /^(Project|Проєкт) /.test(row)).map(row => row.split(".")[0]);
+    const word = locale === "uk" ? "Проєкт" : "Project";
+    const rows = texts(named);
+    expect(lines(rows)).toEqual([...Array(5).fill("Project lantern-shop"), `${word} lantern-shop`]);
+    expect(rows.join("\n")).toContain(locale === "uk" ? "чий власний проєкт — harbor." : "whose own project is harbor.");
+    expect(lines(texts(nameless))).toEqual([...Array(5).fill("Project Unnamed project"), locale === "uk" ? "Проєкт Проєкт без назви" : "Project Unnamed project"]);
+  } finally { process.env.LLV_STATE_DIR = previous; }
+});
+
+test("a settings card dismissed when cards still printed the key stays dismissed", async () => {
+  const { recordProjectRemote } = await import("@/lib/projects/aliases");
+  const { seatTickSettingsCardText, SEAT_TICK_SETTINGS_REF } = await import("./cards");
+  const { saveTasks } = await import("@/lib/tasks/store");
+  const { operatorTimeZone } = await import("@/lib/operator/settings");
+  const previous = process.env.LLV_STATE_DIR;
+  process.env.LLV_STATE_DIR = fs.mkdtempSync(path.join(SANDBOX, "card-legacy-"));
+  try {
+    const project = `repo-${"4".repeat(32)}`, at = new Date(NOW).toISOString();
+    recordProjectRemote({ project, canonicalRemote: "github.com/example/lantern-shop" });
+    const settings = { enabled: false, wakeIntervalMs: 3_600_000, reason: null, until: null, updatedAt: at, setBy: null };
+    const text = seatTickSettingsCardText({ ...settings, project, nameOf: key => key, detail: "fixture schedule",
+      schedule: { enabled: false, wakeIntervalMinutes: 60 }, locale: "uk", timeZone: operatorTimeZone() ?? undefined });
+    saveTasks([{ id: "legacy-card", project, status: "done", text, placement: "unplaced", assignments: [], createdAt: at, updatedAt: at }], statePath("tasks.json"));
+    expect(ensureSeatTickCard(project, { ref: SEAT_TICK_SETTINGS_REF, kind: "tick-settings", state: "open", detail: "fixture schedule", settings }, at)).toBe(true);
+    expect(loadTasks(statePath("tasks.json")).map(task => [task.id, task.status])).toEqual([["legacy-card", "done"]]);
+  } finally { process.env.LLV_STATE_DIR = previous; }
+});
+
 test("the first clear quota tick closes a standing alarm written before alarm tracking", async () => {
   const rig = harness({});
   const file = statePath("tasks.json");
@@ -851,50 +910,49 @@ test("the first clear quota tick closes a standing alarm written before alarm tr
 });
 
 test.each([
-  ["legatus", "claude", "rotate"],
-  ["legatus", "claude", "bound"],
-  ["legatus", "claude", "manual"],
-  ["legatus", "claude", "manual-failed"],
-  ["project", "claude", "rotate"],
+  ["legatus", "codex", "rotate"],
+  ["legatus", "codex", "bound"],
+  ["legatus", "codex", "manual"],
+  ["legatus", "codex", "manual-failed"],
   ["project", "codex", "rotate"],
-  ["project", "claude", "manual"],
+  ["project", "codex", "manual"],
   ["project", "claude", "binding-changed"],
-  ["project", "claude", "incumbent-unbound"],
+  ["project", "codex", "incumbent-unbound"],
   ["project", "claude", "wait"],
   ["legatus", "claude", "other-account"],
-  ["legatus", "claude", "weekly"],
-  ["legatus", "claude", "session"],
-  ["legatus", "claude", "manual-cut"],
-  ["project", "claude", "manual-cut"],
-  ["project", "claude", "manual-cut-failed"],
-  ["project", "claude", "reservation-threshold"],
-  ["project", "claude", "reservation-unbound"],
-  ["project", "claude", "stillborn"],
-  ["project", "claude", "dead-lineage"],
-  ["project", "claude", "transcript-outage"],
-  ["legatus", "claude", "transcript-outage"],
-  ["project", "claude", "transcript-outage-no-spare"],
-  ["legatus", "claude", "transcript-outage-no-spare"],
-  ["project", "claude", "weekly"],
+  ["legatus", "codex", "weekly"],
+  ["legatus", "codex", "session"],
+  ["legatus", "codex", "manual-cut"],
+  ["project", "codex", "manual-cut"],
+  ["project", "codex", "manual-cut-failed"],
+  ["project", "codex", "reservation-threshold"],
+  ["project", "codex", "reservation-unbound"],
+  ["project", "codex", "stillborn"],
+  ["project", "codex", "dead-lineage"],
+  ["project", "codex", "transcript-outage"],
+  ["legatus", "codex", "transcript-outage"],
+  ["project", "codex", "transcript-outage-no-spare"],
+  ["legatus", "codex", "transcript-outage-no-spare"],
+  ["project", "codex", "weekly"],
   ["project", "codex", "session"],
-  ["legatus", "claude", "no-candidate"],
-  ["project", "claude", "no-candidate"],
-  ["legatus", "claude", "partial-wait"],
-  ["project", "claude", "partial-wait"],
-  ["project", "claude", "busy-at-threshold"],
-  ["legatus", "claude", "stale-spares"],
-  ["project", "claude", "stale-spares"],
-  ["legatus", "claude", "native-closed"],
-  ["project", "claude", "native-closed"],
+  ["legatus", "codex", "no-candidate"],
+  ["project", "codex", "no-candidate"],
+  ["legatus", "codex", "partial-wait"],
+  ["project", "codex", "partial-wait"],
+  ["project", "codex", "busy-at-threshold"],
+  ["legatus", "codex", "stale-spares"],
+  ["project", "codex", "stale-spares"],
+  ["legatus", "codex", "native-closed"],
+  ["project", "codex", "native-closed"],
   ["project", "claude", "below-threshold"],
-  ["project", "claude", "unattributed"],
-  ["legatus", "claude", "unattributed-no-spare"],
-  ["project", "claude", "late-cut"],
+  ["project", "codex", "unattributed"],
+  ["legatus", "codex", "unattributed-no-spare"],
+  ["project", "codex", "late-cut"],
   ["project", "claude", "manual-frozen"],
   ["legatus", "claude", "manual-frozen-cancelled"],
   ["project", "claude", "manual-frozen-delivered"],
-  ["project", "claude", "stranded"],
-  ["project", "claude", "stranded-aged"],
+  ["project", "codex", "stranded"],
+  ["project", "codex", "stranded-aged"],
 ] as const)("%s %s quota rotation and input custody (%s)", async (kind, engine, scenario) => {
   const root = fs.mkdtempSync(path.join(SANDBOX, "quota-rotation-"));
   const previous = { LLV_STATE_DIR: process.env.LLV_STATE_DIR, LLV_CLAUDE_HOME: process.env.LLV_CLAUDE_HOME, LLV_CODEX_HOME: process.env.LLV_CODEX_HOME };
@@ -912,8 +970,9 @@ test.each([
   const outage = scenario.startsWith("transcript-outage");
   const invalidated = scenario === "reservation-threshold" || scenario === "reservation-unbound";
   const stillborn = scenario === "stillborn" || scenario === "dead-lineage";
-  const noSpare = scenario === "no-candidate" || scenario === "unattributed-no-spare" || scenario === "transcript-outage-no-spare";
+  // A fallback-only account with room never takes a seat, so this one parks too.
   const fallbackOnly = kind === "project" && scenario === "weekly";
+  const noSpare = fallbackOnly || scenario === "no-candidate" || scenario === "unattributed-no-spare" || scenario === "transcript-outage-no-spare";
   const manualFrozen = scenario.startsWith("manual-frozen");
   // The spawn admission reserves the launch, then its late guard refuses and
   // hands back dispatch custody with nothing queued (aged: on every replay).
@@ -958,9 +1017,10 @@ test.each([
       sample(best!, noSpare || fallbackOnly || scenario === "partial-wait" ? 100 : 15, 85, (scenario === "stale-spares" || lateCut) ? NOW - 10 * MINUTE : NOW),
       sample(alternate!, 40, scenario === "no-candidate" || fallbackOnly ? 100 : noSpare || scenario === "partial-wait" ? 95 : 10,
         (scenario === "stale-spares" || lateCut) ? NOW - 10 * MINUTE : NOW),
-      sample(reserve!, bound && !noSpare && !waitForSpare ? 0 : 100, 10),
+      sample(reserve!, bound && (fallbackOnly || !noSpare) && !waitForSpare ? 0 : 100, 10),
       sample(outside!, bound ? 0 : 100, 10),
-      sample(aged!, 0, scenario === "no-candidate" ? 100 : 0, NOW - 10 * MINUTE),
+      // Every account must be known exhausted before a reset can be named.
+      scenario === "no-candidate" ? sample(aged!, 0, 100) : sample(aged!, 0, 0, NOW - 10 * MINUTE),
     ]);
     const register = (artifact: string, accountId: string, state: "busy" | "idle" | "terminal" | "unknown") => {
       registry.reconcileConversations([{ engine, path: artifact, accountId,
@@ -999,7 +1059,7 @@ test.each([
       registry.upsert({ key: { engine, sessionId: registry.conversation(incumbent)!.generations[0]!.id },
         artifactPath: incumbentPath, cwd: root, accountId: main!, status: "idle", host: null,
         claimEpoch: 1, claimOwner: "fixture-writer", pendingAction: null,
-        structuredHost: { kind: "claude-broker", endpoint: "fixture:seat-host", process: captureProcessIdentity(process.pid),
+        structuredHost: { kind: engine === "claude" ? "claude-broker" : "codex-app-server", endpoint: "fixture:seat-host", process: captureProcessIdentity(process.pid),
           writerClaimEpoch: 1, eventCursor: 5, protocolVersion: "fixture", activeTurnRef: null, pendingAttention: [], activeFlags: [] } });
       expect(registry.seatTickConversation(incumbent)?.turn.state).toBe("unknown");
     }
@@ -1109,6 +1169,7 @@ test.each([
     const rig = harness({ now: NOW, settings, registry, seat: { ...completed.seat, conversationId: incumbent, path: incumbentPath } });
     rig.deps.sources!.seatFor = orchestratorSeatFor;
     rig.deps.sources!.now = Date.now;
+    const waits: string[] = [];
     rig.deps.sources!.recoverQuota = (key, rotate, report) => recoverSeatQuotaFromTick(key, async (body, _commands, actor, admission) => {
       if (++attempts === 1 && (scenario === "rotate" || scenario === "manual" || scenario === "manual-failed"
         || scenario === "manual-cut" || scenario === "manual-cut-failed" || scenario === "weekly")) {
@@ -1116,14 +1177,20 @@ test.each([
         await release.promise;
       }
       return rotate(body, commands, actor, admission);
-    }, report, ports, stranded ? (key, admission) => reconcileOrchestratorSeatLaunch(key, commands, admission) : undefined);
+    }, (detail, reason) => { waits.push(detail); report(detail, reason); }, ports, stranded ? (key, admission) => reconcileOrchestratorSeatLaunch(key, commands, admission) : undefined);
     const tick = () => runSeatTickCheck(project, rig.deps);
+    // Usage alone, a busy turn or an unread transcript never holds the seat's own wakes.
+    const expectWaiting = (detail: string, held = false) => {
+      expect(waits.at(-1)).toContain(detail);
+      if (held) expect(rig.journal.at(-1)?.detail).toContain(detail);
+      else expect(rig.journal.at(-1)?.detail ?? "").not.toContain("Seat quota recovery is waiting");
+    };
     if (lateCut) {
       writeIncumbent([...native.slice(0, 1), { type: "assistant", timestamp: iso(cut), message: {
         role: "assistant", stop_reason: "end_turn", content: [{ type: "text", text: "Result inspected." }],
       } }]);
       await tick();
-      expect(rig.journal.at(-1)?.detail).toContain("No allowed account");
+      expectWaiting("No allowed account");
       expect(readSeatQuotaObligation(project)).toBeNull();
       writeIncumbent(native);
       registry.recordQuotaObservations([sample(alternate!, 40, 10)]);
@@ -1180,7 +1247,20 @@ test.each([
         return;
       }
       expect(orchestratorSeatFor(project).pending?.intent).toMatchObject({ clientRequestId: strandedKey, error: null });
+      // The target's session reset passes after its last reading, so its room
+      // is unknown and nothing is dispatched. The reservation, the unanswered
+      // request and the queued input all wait for the next reading.
       setSystemTime(NOW + MINUTE);
+      await tick();
+      expect(strandedCalls).toHaveLength(2);
+      expectWaiting("No allowed account has verified capacity below 95%", true);
+      expect(registry.spawnReceiptForClientAttempt(strandedKey)).toMatchObject({ state: "starting", error: null });
+      expect(orchestratorSeatFor(project).pending?.intent).toMatchObject({ clientRequestId: strandedKey, error: null });
+      expect(readSeatQuotaObligation(project)?.state).toBe("owed");
+      expect(registry.heldDeliveryById(queued.id)?.state).toBe("assigned");
+      const reread = sample(alternate!, 40, 0, NOW + MINUTE);
+      reread.limits!.session!.resetsAt = (NOW + 61 * MINUTE) / 1000;
+      registry.recordQuotaObservations([reread]);
       await tick();
       // Inside the bound the tick replays its own key, which re-admits the
       // target and is refused again; nothing retires the reservation.
@@ -1205,10 +1285,10 @@ test.each([
       expect(launches).toEqual([]);
       expect(orchestratorSeatFor(project).active?.seatEpoch).toBe(sourceEpoch);
       if (scenario === "busy-at-threshold") {
-        expect(rig.journal.at(-1)?.detail).toContain("Waiting for the incumbent turn to finish");
+        expectWaiting("Waiting for the incumbent turn to finish");
         register(incumbentPath, main!, "terminal");
       } else {
-        expect(rig.journal.at(-1)?.detail).toContain("No allowed account has verified capacity below 95%");
+        expectWaiting("No allowed account has verified capacity below 95%", true);
         registry.recordQuotaObservations([sample(alternate!, 48, 10)]);
       }
     }
@@ -1221,7 +1301,7 @@ test.each([
       await tick();
       expect(launches).toEqual([]);
       expect(orchestratorSeatFor(project).active?.seatEpoch).toBe(sourceEpoch);
-      expect(rig.journal.at(-1)?.detail).toContain("No allowed account has verified capacity below 95%");
+      expectWaiting("No allowed account has verified capacity below 95%");
       registry.recordQuotaObservations([sample(alternate!, 48, 10, NOW + 1)]);
     }
     if (stillborn) {
@@ -1269,7 +1349,7 @@ test.each([
       expect(active.seatEpoch).toBe(sourceEpoch);
       expect(launches).toEqual([]);
       expect(attempts).toBe(0);
-      expect(rig.journal.at(-1)?.detail).toContain("Waiting to verify the incumbent turn");
+      expectWaiting("Waiting to verify the incumbent turn");
       expect(continuations).toEqual([]);
       writeIncumbent(native);
       await tick();
@@ -1308,9 +1388,12 @@ test.each([
       expect(readSeatQuotaObligation(project)?.state ?? null).toBe(scenario === "other-account" || reactiveWithoutRequest ? null : "owed");
       if (noSpare) {
         expect(attempts).toBe(0);
-        expect(rig.journal.at(-1)?.detail).toContain("No allowed account has verified capacity below 95%");
-        if (scenario === "no-candidate") expect(rig.journal.at(-1)?.detail).toContain(`Earliest known reset: ${iso(NOW + MINUTE)}`);
-        if (kind === "legatus") {
+        expectWaiting("No allowed account has verified capacity below 95%", !proactive);
+        if (scenario === "no-candidate") expect(waits.at(-1)).toContain(`Earliest known reset: ${iso(NOW + MINUTE)}`);
+        if (proactive) {
+          expect(rig.deps.readState!(project).quotaAlarm).toBeUndefined();
+          expect(rig.cards.some(({ card }) => card.ref === "seat-quota-recovery" && card.state === "open")).toBe(false);
+        } else if (kind === "legatus") {
           const alarm = () => rig.deps.readState!(project).quotaAlarm;
           expect(alarm()).toEqual({ seatEpoch: sourceEpoch, reason: "no-candidate" });
           setSystemTime(NOW + 1_000);
@@ -1320,7 +1403,8 @@ test.each([
           setSystemTime(NOW + 2_000);
           registry.recordQuotaObservation(sample(main!, 95, 30, Date.now()));
           await tick();
-          expect(alarm()).toEqual({ seatEpoch: sourceEpoch, reason: "no-candidate" });
+          // The account answers again, so usage at the threshold raises no alarm.
+          expect(alarm()).toBeUndefined();
         } else {
           expect(rig.cards.some(({ card }) => card.ref === "seat-quota-recovery" && card.detail.includes("No allowed account"))).toBe(true);
         }
@@ -1334,7 +1418,7 @@ test.each([
       }
       return;
     }
-    const target = scenario === "manual" || scenario === "manual-cut" || manualFrozen ? best : fallbackOnly ? reserve : alternate;
+    const target = scenario === "manual" || scenario === "manual-cut" || manualFrozen ? best : alternate;
     const failedManual = scenario === "manual-failed" || scenario === "manual-cut-failed";
     if (failedManual) {
       const failed = orchestratorSeatFor(project).history.find(({ seat }) => seat.intent.clientRequestId === "fixture-manual-rotation");

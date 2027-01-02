@@ -8,7 +8,7 @@ import type { DeviceAttentionView } from "@/lib/attention/service";
 import type { AttentionNotice, AttentionRequestV1, AttentionState, FocusResolutionKind, ReturnPoint } from "@/lib/attention/types";
 import { MAX_ECHOED_IDS } from "@/lib/attention/targetRecords";
 import { applyPipelineSnapshot, applyTaskSnapshot, revertPipelineSnapshot } from "@/hooks/useFiles";
-import { ringCrossProjectNotice } from "@/components/attention/crossProjectNotice";
+import { ringAgentNotice } from "@/components/attention/agentNotice";
 import { publishNotices } from "@/components/attention/phoneNotices";
 import { cleanTitle } from "@/lib/title";
 
@@ -111,8 +111,7 @@ export interface AttentionOffersHandle {
       received leaves the record at `accepted`, and a caller that cannot tell
       that from success goes on as though the operator were following. */
   arrive: (request: AttentionRequestV1, resolution: FocusResolutionKind) => Promise<PostOutcome>;
-  /** The directed device found the operator in another project when the move
-      would take effect: close the move without making it. */
+  /** The record directs this device at a move it does not make: close it. */
   standDown: (request: AttentionRequestV1) => Promise<PostOutcome>;
   /** Likewise: a return that never landed leaves the record `following`, so the
       way back is still on offer and must not be forgotten. */
@@ -256,10 +255,8 @@ export function useAttentionOffers({
   /** Whether this surface is on screen. Defaults to the document's own
       visibility; a sheet collapsed out of sight passes its own answer. */
   surfaceVisible?: () => boolean;
-  /** Whether a request must not move this view now: it names another project
-      than the one the operator is in (`requestCrossesProject`). Asked each time
-      a request is about to be offered, with the project open at that moment. A
-      held request is rung as the notification and never offered, so nothing
+  /** Whether a request may move no view (`requestMovesNoView`): every one an
+      agent raised. A held request is rung as the notification and never offered, so nothing
       here can turn it into a move. */
   holdsBack?: (request: AttentionRequestV1) => boolean;
 }): AttentionOffersHandle {
@@ -294,7 +291,11 @@ export function useAttentionOffers({
     if (!deviceId || !call) return null;
     try {
       const response = await call(`/api/attention?deviceId=${encodeURIComponent(deviceId)}${echoQuery(appliedRecords.current)}`);
-      if (!response.ok) return null;
+      if (!response.ok) {
+        // Chromium can leave an unread refusal open for the life of the tab.
+        await response.text();
+        return null;
+      }
       return await response.json() as DeviceAttentionView;
     } catch {
       /* A poll that cannot reach the server leaves the last known offer on
@@ -354,7 +355,10 @@ export function useAttentionOffers({
       if (!recordsOnly || !call) return;
       try {
         const response = await call(`/api/attention?records=only${echoQuery(appliedRecords.current)}`);
-        if (!response.ok) return;
+        if (!response.ok) {
+          await response.text();
+          return;
+        }
         const body = await response.json() as Pick<DeviceAttentionView, "records"> & { notices?: AttentionNotice[] };
         noteWithdrawals(applyPushedRecords(body.records ?? null, appliedRecords.current));
         /* The root agent's recent requests, as the phone's quiet notices
@@ -373,7 +377,7 @@ export function useAttentionOffers({
     noteWithdrawals(applyPushedRecords(first.records, appliedRecords.current));
     const pendingEntries = first.live.filter((entry) => entry.request.state === "pending");
     const held = pendingEntries.filter((entry) => heldBack.current(entry.request));
-    if (visible.current()) for (const entry of held) ringCrossProjectNotice(entry.request);
+    if (visible.current()) for (const entry of held) ringAgentNotice(entry.request);
     const pending = pendingEntries.find((entry) => !held.includes(entry));
     /* A surface nobody is looking at reads, but never claims the offer was
        shown: `pending` and `offered` are the difference between "no active

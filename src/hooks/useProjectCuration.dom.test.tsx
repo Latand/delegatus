@@ -113,3 +113,21 @@ test("a refused create leaves the files feed alone", async () => {
     globalThis.fetch = originalFetch;
   }
 });
+
+test("removal clears an unpolled creation and its crown through an alias, then allows recreation", async () => {
+  const { deleteProjectFiles } = await import("@/components/ProjectTrash");
+  const previous = globalThis.fetch;
+  globalThis.fetch = (async () => Response.json({ ok: true, project: "dir-old", displayName: "Garden", createdAt: 123 })) as unknown as typeof fetch;
+  const mounted = await mountCuration();
+  try {
+    await act(async () => { await mounted.curation().createProject("Garden", null); mounted.curation().toggleCrown("dir-old", true); });
+    expect(mounted.curation().createdCatalog).toHaveLength(1);
+    await act(async () => {
+      await deleteProjectFiles("repo-new", { revision: "seen", paths: [], retained: [] }, async () => Response.json({ ok: true, projects: ["repo-new", "dir-old"] }));
+    });
+    expect(mounted.curation().createdCatalog).toEqual([]);
+    expect(mounted.curation().crownedProjects.has("dir-old")).toBe(false);
+    await act(async () => { await mounted.curation().createProject("Garden", null); });
+    expect(mounted.curation().createdCatalog).toHaveLength(1);
+  } finally { mounted.unmount(); globalThis.fetch = previous; }
+});

@@ -153,7 +153,7 @@ export async function sweepEvidenceCopies(store: AttemptTempStore, options: Atte
   if (attemptTempRemaining() <= 0) return { adopted: 0, sourceAttributed: 0, checked: 0, inspected: 0, removed: 0, removedBytes: 0,
     errors: 0, unattributed: store.unattributedCopies() };
   return withFileTransactionAsync(store.filename + ".sweep", "attempt evidence copy admission", () => sweepOwnedCopies(store, options, policy),
-    { waitMs: attemptTempRemaining(10_000) });
+    { sweep: true, waitMs: attemptTempRemaining(10_000) });
 }
 
 async function sweepOwnedCopies(store: AttemptTempStore, options: AttemptTempSweepOptions, policy: { agentCopiesManagedSeparately?: boolean }) {

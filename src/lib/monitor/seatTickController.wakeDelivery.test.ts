@@ -1060,7 +1060,7 @@ test("a retired attempt is asked after on every check and taken back the moment 
   await runSeatTickCheck(PROJECT, taken.deps);
   const revocation = taken.journal.find((line) => line.verdict === "revoked")!;
   expect(revocation).toMatchObject({ seatEpoch: 7, delivery: { clientMessageId: entry.wake.clientMessageId, outcome: "withdrawn" } });
-  expect(taken.written.at(-1)!.retiredWakes).toEqual([]);
+  expect(taken.deps.readState!(PROJECT).retiredWakes).toEqual([]);
 
   /* A holder that cannot answer at all proves nothing either way, so the
      obligation stands and the next check asks again. */
@@ -1120,7 +1120,7 @@ test("a retired attempt the holder affirms it never kept is released unsent, nev
   const released = rig.journal.find((line) => line.verdict === "revoked")!;
   expect(released).toMatchObject({ seatEpoch: 7, delivery: { clientMessageId: entry.wake.clientMessageId, outcome: "unsent" } });
   expect(released.detail).toContain("never re-dispatched");
-  expect(rig.written.at(-1)!.retiredWakes).toEqual([]);
+  expect(rig.deps.readState!(PROJECT).retiredWakes).toEqual([]);
   /* One wake left this check, and it was not the retired payload. */
   expect(rig.sent).toHaveLength(1);
   expect(rig.sent[0]!.clientMessageId).not.toBe(entry.wake.clientMessageId);
@@ -1163,6 +1163,68 @@ test("a retired attempt outliving the wake interval is carded once, under its ow
   expect(rig.cards[0]!.card.detail).toContain("never re-sent");
   expect(rig.cards[0]!.card.detail).toContain("no longer holds back this project's wakes");
   expect(rig.written.at(-1)!.retiredWakes).toEqual([entry]);
+});
+
+/** Twenty attempts retired `days` ago, each answered only by a slow read. */
+function slowRetirements(days: number, wakeState: "unknown" | "retained" = "unknown") {
+  const seat = { conversationId: SUCCESSOR, seatEpoch: 8, path: null };
+  const at = (n: number) => new Date(NOW - days * 24 * 60 * MINUTE - (20 - n) * MINUTE).toISOString();
+  const entries = Array.from({ length: 20 }, (_, n) => ({ ...retiredEntry({ clientMessageId: `retired-${n}`, preparedAt: at(n) }), retiredAt: at(n) }));
+  const stateFile = path.join(fs.mkdtempSync(path.join(SANDBOX, "slow-retired-")), "state.json");
+  writeSeatTickState(PROJECT, { ...emptySeatTickState(), ...OVERDUE, seatEpoch: 8, retiredWakes: entries }, stateFile);
+  const asked: string[] = [];
+  /* A fresh controller per check, so nothing about the rotation is remembered in a process. */
+  const check = async (minutes: number, readMs = 5_000) => {
+    const rig = harness({ seat, pipelines: OPEN_LANE, stateFile, now: NOW + minutes * MINUTE, wakeState, withdrawal: "too-late" });
+    let clock = 0, next = 0;
+    const timers = new Map<number, { at: number; run: () => void }>();
+    Object.assign(rig.deps, { workBudgetMs: 75_000, workClock: () => clock, workScheduler: {
+      setTimeout: (run: () => void, delay: number) => { timers.set(++next, { at: clock + delay, run }); return next; },
+      clearTimeout: (id: number) => { timers.delete(id); },
+    } });
+    const answer = rig.deps.sources!.wakeState;
+    rig.deps.sources!.wakeState = async wake => {
+      asked.push(wake.clientMessageId);
+      clock += readMs;
+      for (const [id, timer] of timers) if (timer.at <= clock) { timers.delete(id); timer.run(); }
+      return answer(wake);
+    };
+    const record = await runSeatTickCheck(PROJECT, rig.deps);
+    return { rig, record, clock };
+  };
+  return { asked, check, row: () => readSeatTickState(PROJECT, stateFile) };
+}
+
+test("twenty old retired wakes with slow evidence reads neither stop the interval wake nor starve one another", async () => {
+  const f = slowRetirements(2);
+  const first = await f.check(0);
+  expect(first.record).toMatchObject({ verdict: "wake", delivery: { outcome: "delivered" } });
+  expect(first.rig.sent).toHaveLength(1);
+  expect(first.clock).toBeLessThanOrEqual(20_000);
+  for (let pass = 1; pass < 10; pass++) expect((await f.check(pass * 5)).record?.verdict).not.toBe("error");
+  expect(new Set(f.asked).size).toBe(20);
+  // Silence ended none of them.
+  expect(f.row().retiredWakes).toHaveLength(20);
+});
+
+test("a retired wake whose read outlasts its share gives way to the next one", async () => {
+  const f = slowRetirements(2);
+  for (let pass = 0; pass < 4; pass++) expect((await f.check(pass * 5, 40_000)).record?.verdict).not.toBe("error");
+  expect(f.asked).toEqual(["retired-0", "retired-1", "retired-2", "retired-3"]);
+  expect(f.row().retiredWakes).toHaveLength(20);
+});
+
+test("a retired wake past the retention age is released on that rule in the journal, unless its holder still has it", async () => {
+  const f = slowRetirements(8);
+  const lines: SeatTickRunRecord[] = [];
+  for (let pass = 0; pass < 10; pass++) lines.push(...(await f.check(pass * 5)).rig.journal);
+  expect(f.row().retiredWakes).toEqual([]);
+  const released = lines.filter(line => line.delivery?.outcome === "retention-expired");
+  expect(released).toHaveLength(20);
+  expect(released.every(line => line.verdict === "retired" && line.detail!.includes("whether it arrived stays unknown"))).toBe(true);
+  const held = slowRetirements(8, "retained");
+  await held.check(0);
+  expect(held.row().retiredWakes).toHaveLength(20);
 });
 
 /* The bound. A row that has reached it refuses to retire another attempt and
@@ -1335,7 +1397,7 @@ test("the retired release on affirmed absence turns on the transport call, never
     });
     await runSeatTickCheck(PROJECT, rig.deps);
     const unsent = rig.journal.find((line) => line.delivery?.clientMessageId === entry.wake.clientMessageId && line.delivery.outcome === "unsent");
-    expect([name, rig.written.at(-1)!.retiredWakes.length]).toEqual([name, released ? 0 : 1]);
+    expect([name, rig.deps.readState!(PROJECT).retiredWakes.length]).toEqual([name, released ? 0 : 1]);
     expect([name, unsent !== undefined]).toEqual([name, released]);
     /* Released or kept, the payload never goes out again under any key. */
     expect(rig.sent).toEqual([]);
@@ -1361,7 +1423,7 @@ test("a retired attempt the holder proves it never delivered is ended, and one i
   const line = ended.journal.find((entry) => entry.delivery?.clientMessageId === dropped.wake.clientMessageId)!;
   expect(line).toMatchObject({ verdict: "dropped", seatEpoch: 7, delivery: { outcome: "dropped" } });
   expect(line.detail).toContain("remain owed");
-  expect(ended.written.at(-1)!.retiredWakes).toEqual([]);
+  expect(ended.deps.readState!(PROJECT).retiredWakes).toEqual([]);
   expect(ended.written.at(-1)!.eventsThrough).toBe(12);
   expect(ended.written.at(-1)!.lastWakeAt).toBe(RECENT.lastWakeAt);
   expect(ended.sent).toEqual([]);
@@ -1954,7 +2016,7 @@ test("a wake retired on its age is taken back out of the queue that still holds 
   const revocation = taken.journal.find((line) => line.verdict === "revoked")!;
   expect(revocation).toMatchObject({ delivery: { clientMessageId: aged.wake.clientMessageId, outcome: "withdrawn" } });
   expect(revocation.detail).toContain("retired unresolved on its age bound was taken out of the queue holding it");
-  expect(taken.written.at(-1)!.retiredWakes).toEqual([]);
+  expect(taken.deps.readState!(PROJECT).retiredWakes).toEqual([]);
   /* And it is never sent again under its own key, whatever the holder answered. */
   expect(taken.sent.map((message) => message.clientMessageId)).not.toContain(aged.wake.clientMessageId);
 
@@ -2321,5 +2383,150 @@ test("the final wake admission rechecks engine denial after asynchronous prepara
     const result = await runSeatTickCheck(PROJECT, rig.deps);
     expect(effects).toBe(deny ? 0 : 1);
     if (deny) expect(result?.delivery?.outcome).toBe("seat-mcp-unavailable");
+  }
+});
+
+/* #5490: a successor receives its mandate while the incumbent is still the
+   designated seat, and the tick compared only the active seat before sending. */
+const successorIntent = (seatEpoch: number, error: string | null = null, at = NOW) =>
+  ({ project: PROJECT, seatEpoch, designatedAt: new Date(at).toISOString(), intent: { clientRequestId: "successor_fixture", mode: "spawn", error } }) as never;
+function launchRig(over: Parameters<typeof harness>[0] = {}) {
+  let pending: ReturnType<typeof successorIntent> | null = null;
+  const incumbent = { conversationId: CONVERSATION, seatEpoch: 7, path: "/srv/seat.jsonl", intent: { clientRequestId: "seat_fixture" } };
+  const rig = harness({ pipelines: OPEN_LANE, state: OVERDUE, seat: incumbent, ...over });
+  rig.deps.sources!.seatFor = () => ({ active: rig.seat as never, pending, history: [] });
+  return { rig, launch: (seatEpoch = 8, error: string | null = null, at = NOW) => { pending = successorIntent(seatEpoch, error, at); }, end: () => { pending = null; } };
+}
+
+test("the check that launches a successor sends the incumbent no wake, and a failed launch leaves the wake owed", async () => {
+  const actor = { kind: "gateway", conversationId: null, project: null, seatEpoch: null } as const;
+  const { rig, launch, end } = launchRig({ settings: { ...defaultSeatTickSettings(PROJECT),
+    autoRotate: { enabled: true, thresholdPercent: 50, updatedAt: new Date(NOW).toISOString(), setBy: actor, why: null } } });
+  let launches = 0;
+  rig.deps.sources!.seatContextUsage = () => ({ engine: "claude", model: "opus", tokens: 610_000, windowTokens: 1_000_000, estimated: false });
+  rig.deps.seatAutoRotation = { rotate: (async () => {
+    if (!launches++) { launch(); return { status: 202, body: { ok: true, accepted: true, code: "rotation_launch_pending" } }; }
+    return { status: 409, body: { ok: false, error: "fixture launch failed" } };
+  }) as never };
+  const first = await runSeatTickCheck(PROJECT, rig.deps);
+  expect(launches).toBe(1);
+  expect(rig.sent).toEqual([]);
+  expect(first?.delivery?.outcome).toBe("successor-pending");
+  expect(rig.written.at(-1)).toMatchObject({ outstandingWake: null, lastWakeAt: OVERDUE.lastWakeAt });
+  // The launch dies and leaves the slot. The held attempt replays its key, fails, and the incumbent is woken after all.
+  end();
+  const second = await runSeatTickCheck(PROJECT, rig.deps);
+  expect(launches).toBe(2);
+  expect(rig.sent).toHaveLength(1);
+  expect(rig.sent[0]).toMatchObject({ conversationId: CONVERSATION });
+  expect(second?.delivery?.outcome).toBe("delivered");
+});
+
+test("a successor launched while the wake is being prepared cancels the send", async () => {
+  const { rig, launch } = launchRig();
+  rig.deps.sources!.wakeResponseStart = async () => { launch(); return undefined; };
+  const record = await runSeatTickCheck(PROJECT, rig.deps);
+  expect(rig.sent).toEqual([]);
+  expect(record?.delivery?.outcome).toBe("successor-pending");
+  expect(rig.written.at(-1)?.outstandingWake ?? null).toBeNull();
+});
+
+test("a successor launched while the transport admits the wake stops it there", async () => {
+  const { rig, launch } = launchRig();
+  rig.deps.ownsTraffic = () => { launch(); return true; };
+  const record = await runSeatTickCheck(PROJECT, rig.deps);
+  expect(rig.sent).toEqual([]);
+  expect(record?.detail).toContain("successor-launch-pending");
+});
+
+test.each([["a failed launch's intent", 8, "launch failed"], ["an intent older than the seat", 6, null]] as const)("%s holds no wake", async (_name, epoch, error) => {
+  const { rig, launch } = launchRig();
+  launch(epoch, error);
+  await runSeatTickCheck(PROJECT, rig.deps);
+  expect(rig.sent).toHaveLength(1);
+});
+
+test("a refused wake is not re-dispatched while a successor launches, and goes out under its key once that launch fails", async () => {
+  const fixture = childFixture("successor-launch-redispatch");
+  setAgentRegistryForTests(fixture.registry);
+  fixture.spawn({ title: "owed worker", turn: "terminal" });
+  fixture.seed();
+  await runSeatTickCheck(fixture.project, childRig(fixture, { realWakeState: true, deliverWith: refuseBeforeReservation(503) }).deps);
+  const held = fixture.row().outstandingWake!;
+  expect(held).toMatchObject({ operationId: null, dispatch: { state: "refused" } });
+
+  const launching = childRig(fixture, { realWakeState: true, now: fixture.now + 5 * MINUTE });
+  launching.deps.sources!.seatFor = () => ({ active: fixture.seat as never, pending: successorIntent(fixture.seat.seatEpoch + 1, null, fixture.now), history: [] });
+  await runSeatTickCheck(fixture.project, launching.deps);
+  expect(launching.sent).toEqual([]);
+  expect(fixture.row().outstandingWake?.clientMessageId).toBe(held.clientMessageId);
+
+  const failed = childRig(fixture, { realWakeState: true, now: fixture.now + 10 * MINUTE });
+  await runSeatTickCheck(fixture.project, failed.deps);
+  expect(failed.sent).toHaveLength(1);
+  expect(failed.sent[0]).toMatchObject({ clientMessageId: held.clientMessageId });
+});
+
+test.each(["open", "throws"] as const)("a stuck successor releases wakes at the designation deadline with one card (%s)", async mode => {
+  const previous = process.env.LLV_STATE_DIR;
+  process.env.LLV_STATE_DIR = fs.mkdtempSync(path.join(SANDBOX, "late-card-"));
+  try {
+    const { rig, launch, end } = launchRig();
+    const { loadTasks } = await import("@/lib/tasks/store");
+    const notices = () => loadTasks(statePath("tasks.json")).filter(task => task.details?.includes("monitor-ref: seat-successor-late"));
+    delete rig.deps.ensureCard;
+    launch(8, null, NOW - 15 * MINUTE + 1);
+    if (mode === "throws") rig.deps.reconcileSeat = () => { throw new Error("launch unavailable"); };
+    await runSeatTickCheck(PROJECT, rig.deps);
+    expect(rig.sent).toHaveLength(0);
+    expect(notices().filter(task => task.status !== "done")).toHaveLength(0);
+    rig.deps.sources!.now = () => NOW + 1;
+    await runSeatTickCheck(PROJECT, rig.deps);
+    expect(rig.sent.map(message => message.conversationId)).toEqual([CONVERSATION]);
+    await runSeatTickCheck(PROJECT, rig.deps);
+    expect(notices().filter(task => task.status !== "done")).toHaveLength(1);
+    end();
+    await runSeatTickCheck(PROJECT, rig.deps);
+    expect(notices().filter(task => task.status !== "done")).toHaveLength(0);
+  } finally { process.env.LLV_STATE_DIR = previous; }
+});
+
+test("a late Legatus launch opens and resolves a notice on the Delegatus board", async () => {
+  // Use a durable file so the harness never reseeds a service project
+  // between the alarm write and its first completed check.
+  const stateFile = path.join(fs.mkdtempSync(path.join(SANDBOX, "late-legatus-")), "seat-tick.json");
+  const { rig, launch, end } = launchRig({ stateFile });
+  const notices: string[] = [];
+  rig.deps.ensureCard = (project, card) => {
+    if (card.ref === "seat-successor-late") notices.push(`${project}:${card.state}`);
+    return true;
+  };
+  launch(8, null, NOW - 15 * MINUTE);
+  await runSeatTickCheck("legatus:fixture", rig.deps);
+  end();
+  await runSeatTickCheck("legatus:fixture", rig.deps);
+  expect(notices).toEqual(["Delegatus:open", "Delegatus:resolved"]);
+});
+
+test("a tick alone settles a failed successor and wakes the seat even with rotation off", async () => {
+  const { productionSeatCommandDependencies, setSeatCommandDependenciesForTests } = await import("@/lib/orchestrator/seatCommand");
+  const previous = process.env.LLV_STATE_DIR;
+  process.env.LLV_STATE_DIR = fs.mkdtempSync(path.join(SANDBOX, "tick-settlement-"));
+  const at = new Date(NOW - MINUTE).toISOString();
+  try {
+    beginOrchestratorSeatIntent({ project: PROJECT, clientRequestId: "incumbent", mode: "existing", mandate: "Run.", conversationId: CONVERSATION, now: at });
+    completeOrchestratorSeatIntent({ project: PROJECT, clientRequestId: "incumbent", conversationId: CONVERSATION, path: null, now: at });
+    beginOrchestratorSeatIntent({ project: PROJECT, clientRequestId: "waiting", mode: "spawn", mandate: "Continue.", now: at });
+    setSeatCommandDependenciesForTests({ ...productionSeatCommandDependencies, now: () => new Date(NOW).toISOString(),
+      launchSettlement: () => ({ kind: "failed", error: "fixture launch ended" }) });
+    const rig = harness({ pipelines: OPEN_LANE, state: OVERDUE, seat: { conversationId: CONVERSATION, seatEpoch: 1, path: null } });
+    rig.deps.sources!.seatFor = orchestratorSeatFor;
+    await runSeatTickCheck(PROJECT, rig.deps);
+    expect(orchestratorSeatFor(PROJECT).pending).toBeNull();
+    expect(orchestratorSeatFor(PROJECT).history?.at(-1)?.seat.intent.error).toBe("fixture launch ended");
+    expect(rig.sent.map(message => message.conversationId)).toEqual([CONVERSATION]);
+  } finally {
+    setSeatCommandDependenciesForTests(null);
+    process.env.LLV_STATE_DIR = previous;
   }
 });

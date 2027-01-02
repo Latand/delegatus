@@ -3,6 +3,7 @@ import { expect, spyOn, test, crypto, fs, path, accountManager, engineModule, de
 import type { PipelinePorts } from "./engine.fixture";
 import { bindHostExitWriter, recordHostExit, recordHostStop, withHostStopOrigin } from "@/lib/runtime/hostExit";
 import { captureProcessIdentity } from "@/lib/processIdentity";
+import { bindAccountToProject } from "@/lib/accounts/projectBindings";
 import { RegistryWriterBusyError } from "@/lib/agent/registry";
 
 test("pipeline death evidence waits for the independent native waiter's receipt", async () => {
@@ -251,6 +252,54 @@ test("an automatically selected Claude stage remains eligible for ordinary conve
     });
     expect(settled.kind).toBe("settled");
     if (settled.kind === "settled") expect(settled.conversation.pinnedAccountId).toBeNull();
+  } finally {
+    resolveSpawn.mockRestore();
+    setAgentRegistryForTests(null);
+  }
+});
+
+
+test.each([false, true].flatMap(bound => [false, true].map(named => ({ bound, named }))))("a relaunched Claude stage follows a manual engine-wide switch unless its account was named (bound project: $bound, named: $named)", async ({ bound, named }) => {
+  const registry = new AgentRegistry(path.join(process.env.LLV_STATE_DIR!, `claude-relaunch-${bound}-${named}.json`));
+  setAgentRegistryForTests(registry);
+  const project = `repo-0000000000000000000000000000000${bound ? 2 : 1}`;
+  if (bound) for (const id of ["limited", "chosen"]) expect(bindAccountToProject("claude", id, project).ok).toBe(true);
+  const resolveSpawn = spyOn(accountManager, "resolveProjectSpawn").mockImplementation(() => ({
+    kind: "available",
+    account: {
+      engine: "claude", accountId: "limited", kind: "managed",
+      home: process.env.LLV_STATE_DIR!, transcriptRoot: process.env.LLV_STATE_DIR!, env: { NODE_ENV: "test" },
+    },
+  }));
+  try {
+    const reserve = async () => {
+      let launchId: string | null = null;
+      await expect(defaultPipelinePorts().spawnAgent({
+        role: { roleId: "builder", engine: "claude", model: "fable", effort: "high", access: "read-write", promptScaffold: "Builder guidance" },
+        runtimeProfile: { access: "read-write", sandbox: "full" },
+        cwd: process.env.LLV_STATE_DIR!, project,
+        requestedAccountId: "limited", ...(named ? {} : { accountChosenAutomatically: true }),
+        title: "Build scoped change · build", prompt: "Build", parentPath: null, clientAttemptId: `claude_relaunch_${bound}_${named}`,
+        membership: { kind: "pipeline", containerId: "claude-stage", role: "builder", slot: "build:2", stageId: "build", stageOrder: 0, round: 2, parentConversationId: null },
+        creatorConversationId: null,
+      }, reserved => { launchId = reserved.launchId; throw new Error("reservation captured"); })).rejects.toThrow("reservation captured");
+      return launchId!;
+    };
+    const launchId = await reserve();
+    const receipt = registry.snapshot().receipts[launchId]!;
+    expect(receipt).toMatchObject({ accountId: "limited", accountPin: named });
+    const settled = registry.stageStructuredSpawn(launchId, {
+      key: { engine: "claude", sessionId: crypto.randomUUID() },
+      artifactPath: path.join(process.env.LLV_STATE_DIR!, `claude-relaunch-${bound}-${named}.jsonl`),
+      cwd: process.env.LLV_STATE_DIR!, accountId: "limited", launchProfile: receipt.launchProfile,
+      status: "starting", host: null, structuredHost: null, claimEpoch: 0, claimOwner: null, pendingAction: "spawn",
+    });
+    if (settled.kind !== "settled") throw new Error("the relaunched stage did not settle");
+    const { id } = settled.conversation;
+    registry.commitMigrationIntent({ engine: "claude", targetId: "chosen", origin: "manual", scope: "all", requestId: "operator-switch",
+      expectedRevision: registry.engineRouting("claude").revision });
+    registry.requestConversationMigrationToActiveAccount(id);
+    expect(registry.conversation(id)!.migration?.targetId ?? null).toBe(named ? null : "chosen");
   } finally {
     resolveSpawn.mockRestore();
     setAgentRegistryForTests(null);

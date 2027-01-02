@@ -227,6 +227,7 @@ export const ACTION_LINES: Record<string, ActionLine> = {
   request_attention: input => `Asked to show the operator a ${text(input.kind) || "notice"}`,
   dismiss_attention: input => input.target ? "Cleared a needs-you flag" : null,
   set_form_deadline: () => "Set an answer deadline on a decision form",
+  record_operator_decision: () => "Recorded a decision from chat",
   suggest_replies: () => "Offered reply drafts",
   seat_tick_settings: input => writeFields(input, ["enabled", "wakeIntervalMinutes", "untilMinutes", "reason", "monitorPrompt", "replaceLine", "removeLine", "appendLine", "autonomy", "autonomyDecision", "release", "autoRotate"]) ? "Changed wake settings" : null,
   account_project_binding: input => ["add", "remove"].includes(text(input.action)) ? "Changed account binding" : null,

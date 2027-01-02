@@ -16,7 +16,12 @@ import { normalizeVoiceDeliveries } from "./voiceDelivery";
 
 export interface RuntimeEventStore {
   load(threadId: string): RuntimeEvent[];
+  /** Writes immediately. File-backed callers must join pendingSync before acknowledgement. */
   append(threadId: string, event: RuntimeEvent): void;
+  /** Join the kernel flush even when evidence originated in another process. */
+  syncExisting?(threadId: string): Promise<void>;
+  /** A snapshot of the sync covering seq (default: all writes so far). */
+  pendingSync?(threadId: string, seq?: number): Promise<void> | undefined;
   /** Visit the validated prefix without retaining it; return its final cursor. */
   scan?(threadId: string, visit: (event: RuntimeEvent) => void): Promise<number>;
   /** Canonical on-disk ledger file path when backed by files. */
@@ -61,6 +66,7 @@ type CachedLedger = { identity: LedgerIdentity; events: RuntimeEvent[] };
 const MAX_CACHED_LEDGER_BYTES = 64 * 1024 * 1024;
 const MAX_CACHED_LEDGERS = 64;
 const eventStoreGlobals = globalThis as typeof globalThis & {
+  __llvRuntimeEventSyncs?: Map<string, LedgerSync>;
   __llvRuntimeEventLedgers?: Map<string, CachedLedger>;
 };
 
@@ -225,6 +231,120 @@ function validEvent(value: unknown): value is RuntimeEvent {
     default:
       return false;
   }
+}
+
+// A journal producer cursor can advance even on a delta. Group text and
+// usage snapshots for up to 100 ms. Evidence brings the group forward.
+const STREAM_SYNC_MS = 100;
+const SYNC_TIMEOUT_MS = 30_000;
+
+type SyncBatch = PromiseWithResolvers<void> & {
+  fd: number;
+  file: LedgerIdentity;
+  first: number;
+  due: number;
+  timer?: ReturnType<typeof setTimeout>;
+  complete?: boolean;
+  failed?: boolean;
+};
+
+type LedgerSync = { active?: SyncBatch; pending?: SyncBatch };
+const ledgerSyncs = eventStoreGlobals.__llvRuntimeEventSyncs ??= new Map<string, LedgerSync>();
+
+function refusePending(queue: LedgerSync, error: unknown): void {
+  const batch = queue.pending;
+  if (!batch) return;
+  queue.pending = undefined;
+  clearTimeout(batch.timer);
+  batch.failed = true;
+  batch.reject(error);
+  try { fs.closeSync(batch.fd); } catch { /* the batch already failed */ }
+}
+
+// Each batch owns one open descriptor until its callback. Reopening by name
+// could sync a replacement. Only bytes written BEFORE submission get credit.
+function startSync(filename: string, queue: LedgerSync): void {
+  if (queue.active || !queue.pending) return;
+  const batch = queue.pending;
+  queue.pending = undefined;
+  queue.active = batch;
+  clearTimeout(batch.timer);
+  const fail = (error: unknown) => {
+    batch.failed = true;
+    batch.reject(error);
+    refusePending(queue, error);
+  };
+  // A stalled kernel operation cannot be cancelled by closing its fd.
+  // Keep ownership until the callback and refuse acknowledgements meanwhile.
+  batch.timer = setTimeout(() => fail(new Error("runtime event ledger sync timed out")), SYNC_TIMEOUT_MS);
+  const finish = (error: unknown) => {
+    clearTimeout(batch.timer);
+    if (!error && !batch.failed) {
+      try {
+        // Appends may extend the submitted prefix. A shorter or displaced
+        // ledger cannot back a cursor even when the descriptor synced.
+        const current = fs.fstatSync(batch.fd);
+        const onPath = fs.statSync(filename);
+        const { dev, ino, size } = batch.file;
+        if (current.dev !== dev || current.ino !== ino || current.size < size
+          || onPath.dev !== dev || onPath.ino !== ino || onPath.size < size) {
+          error = new Error("runtime event ledger changed during sync");
+        }
+      } catch (cause) {
+        error = new Error("runtime event ledger could not be verified during sync", { cause });
+      }
+    }
+    try { fs.closeSync(batch.fd); } catch (closeError) { error ??= closeError; }
+    if (error) fail(error);
+    else if (!batch.failed) {
+      batch.complete = true;
+      batch.resolve();
+    }
+    queue.active = undefined;
+    if (queue.pending) startSync(filename, queue);
+    else ledgerSyncs.delete(filename);
+  };
+  try { fs.fsync(batch.fd, finish); }
+  catch (error) { finish(error); }
+}
+
+function scheduleSync(filename: string, fd: number, file: LedgerIdentity, first: number, urgent: boolean): SyncBatch {
+  const queue: LedgerSync = ledgerSyncs.get(filename) ?? {};
+  ledgerSyncs.set(filename, queue);
+  const previous = queue.pending?.file;
+  if (previous && (previous.dev !== file.dev || previous.ino !== file.ino || previous.size > file.size)) {
+    refusePending(queue, new Error("runtime event ledger changed before sync"));
+  }
+  const prior = queue.pending;
+  if (prior) {
+    fs.closeSync(fd);
+    prior.file = file;
+    prior.first = Math.min(first, prior.first);
+  } else {
+    const batch: SyncBatch = { ...Promise.withResolvers<void>(), fd, file, first, due: performance.now() + STREAM_SYNC_MS };
+    queue.pending = batch;
+    // The writer also observes this rejection through pendingSync.
+    void batch.promise.catch(error => console.error("[runtime event ledger] sync failed", error));
+    // A busy descriptor already has its successor queued. Its completion
+    // starts that successor immediately, even after a slow successful sync.
+    if (!queue.active && !urgent) batch.timer = setTimeout(() => startSync(filename, queue), STREAM_SYNC_MS);
+  }
+  const batch = queue.pending!;
+  if (queue.active?.failed) refusePending(queue, new Error("runtime event ledger sync timed out"));
+  // A continuous reduction can keep the timer from running.
+  else if (urgent || performance.now() >= batch.due) startSync(filename, queue);
+  return batch;
+}
+
+/** Release also joins recovery writes and hosts still finishing startup. */
+export async function drainRuntimeEventSyncs(): Promise<void> {
+  while (ledgerSyncs.size) {
+    await Promise.all([...ledgerSyncs.values()].map(queue => (queue.pending ?? queue.active)!.promise));
+  }
+}
+
+function requiresDiskSync(event: RuntimeEvent): boolean {
+  return event.kind === "delta" ? event.codexSilence !== undefined : event.kind !== "limits";
 }
 
 /** Bytes per backwards step while looking for a record boundary. This bounds
@@ -857,6 +977,7 @@ type LedgerPin = {
 
 /** The durable tail this store owns for a ledger, under the file identity it was recorded at. */
 type LedgerTail = {
+  sync?: SyncBatch;
   lastSeq: number;
   bytes: number;
   identity: LedgerIdentity;
@@ -1132,8 +1253,30 @@ export class FileRuntimeEventStore implements RuntimeEventStore {
     }
   }
 
-  append(threadId: string, event: RuntimeEvent): void {
-    this.appendRecords(threadId, [event]);
+  async syncExisting(threadId: string): Promise<void> {
+    const waiting = this.tails.get(threadId)?.sync;
+    if (waiting && !waiting.complete) return waiting.promise;
+    const filename = this.filename(threadId);
+    const fd = fs.openSync(filename, "r+");
+    try {
+      return scheduleSync(filename, fd, ledgerIdentity(fs.fstatSync(fd)), 0, true).promise;
+    } catch (error) {
+      fs.closeSync(fd);
+      throw error;
+    }
+  }
+
+  pendingSync(threadId: string, seq = Infinity): Promise<void> | undefined {
+    const queue = ledgerSyncs.get(this.filename(threadId));
+    const own = this.tails.get(threadId)?.sync;
+    if (own?.failed && seq >= own.first) return own.promise;
+    const batch = queue?.pending && seq >= queue.pending.first ? queue.pending : queue?.active ?? own;
+    return batch && !batch.complete && seq >= batch.first ? batch.promise : undefined;
+  }
+
+  /** A recovery writer can reuse a validated scan under the session operation lock. */
+  append(threadId: string, event: RuntimeEvent, verifiedTail?: { identity: string; lastSeq: number }): void {
+    this.appendRecords(threadId, [event], verifiedTail);
   }
 
   appendPinnedBatch(threadId: string, events: readonly RuntimeEvent[]): void {
@@ -1141,12 +1284,12 @@ export class FileRuntimeEventStore implements RuntimeEventStore {
     if (events.length) this.appendRecords(threadId, events);
   }
 
-  private appendRecords(threadId: string, events: readonly RuntimeEvent[]): void {
+  private appendRecords(threadId: string, events: readonly RuntimeEvent[], verifiedTail?: { identity: string; lastSeq: number }): void {
     for (const event of events) if (!validEvent(event)) throw new Error("runtime event ledger append event is invalid");
     const pin = this.pins.get(threadId);
     const filename = this.filename(threadId);
-    // A ledger pinned with records must still exist at open time.
-    const required = pin && pin.prefixBytes + pin.appendedBytes > 0;
+    // A ledger pinned with records, or one a recovery writer scanned, must still exist at open time.
+    const required = verifiedTail !== undefined || pin && pin.prefixBytes + pin.appendedBytes > 0;
     if (!required) fs.mkdirSync(this.directory, { recursive: true, mode: 0o700 });
     let fd: number;
     try { fd = fs.openSync(filename, required ? fs.constants.O_RDWR | fs.constants.O_APPEND : "a+", 0o600); }
@@ -1154,10 +1297,19 @@ export class FileRuntimeEventStore implements RuntimeEventStore {
       if (pin && required && (error as NodeJS.ErrnoException).code === "ENOENT") throw pinnedRecordsLost(pin);
       throw error;
     }
+    let handedOff = false;
     try {
       const beforeStat = fs.fstatSync(fd);
       let beforeIdentity = ledgerIdentity(beforeStat);
       let tail = this.tails.get(threadId);
+      if (verifiedTail) {
+        if (ledgerIdentityStamp(beforeIdentity) !== verifiedTail.identity) throw new Error("runtime event ledger changed before recovery append");
+        const trailingByte = Buffer.alloc(1);
+        if (!beforeStat.size || fs.readSync(fd, trailingByte, 0, 1, beforeStat.size - 1) !== 1 || trailingByte[0] !== 0x0a) {
+          throw new Error("runtime event ledger has a partial recovery tail");
+        }
+        tail = { lastSeq: verifiedTail.lastSeq, bytes: beforeStat.size, identity: beforeIdentity };
+      }
       if (!tail || !sameLedgerIdentity(tail.identity, beforeIdentity) || pin && tail.racy && !this.ownTailHolds(fd, pin, tail, beforeStat)) {
         tail = pin ? this.reconcilePinnedTail(threadId, filename, fd, pin) : this.reconcileTail(threadId, filename, fd);
         beforeIdentity = tail.identity;
@@ -1172,20 +1324,21 @@ export class FileRuntimeEventStore implements RuntimeEventStore {
       if ((beforeStat.mode & 0o777) !== 0o600) fs.fchmodSync(fd, 0o600);
       const written = fs.writeSync(fd, lines);
       if (written !== Buffer.byteLength(lines)) throw new Error("runtime event ledger short write");
-      fs.fsyncSync(fd);
+      const current = fs.fstatSync(fd);
+      const nextIdentity = ledgerIdentity(current);
+      const sync = scheduleSync(filename, fd, nextIdentity, events[0]!.seq, events.some(requiresDiskSync));
+      handedOff = true;
       if (pin) { pin.appended.update(lines); pin.appendedBytes += written; pin.lastSeq = lastSeq; }
       for (const event of events) {
         if (!(event.kind === "turn-started" || event.kind === "turn-ended" || event.kind === "item") || !event.accountingAt) continue;
-        try { recordNativeTiming(this.directory, threadId, event, this.timingOverflow || this.timingGaps.has(threadId), `${fs.fstatSync(fd).dev}:${fs.fstatSync(fd).ino}`); this.timingGaps.delete(threadId); }
+        try { recordNativeTiming(this.directory, threadId, event, this.timingOverflow || this.timingGaps.has(threadId), `${beforeStat.dev}:${beforeStat.ino}`); this.timingGaps.delete(threadId); }
         catch {
           if (this.timingGaps.size < 128) this.timingGaps.add(threadId); else this.timingOverflow = true;
           console.warn("[accounting] native timing observation unavailable");
         }
       }
-      const current = fs.fstatSync(fd);
-      const nextIdentity = ledgerIdentity(current);
       // The write itself cannot certify the prefix against a concurrent rewrite.
-      const nextTail: LedgerTail = { lastSeq, bytes: current.size, identity: nextIdentity, racy: !!pin, own: !!pin };
+      const nextTail: LedgerTail = { sync, lastSeq, bytes: current.size, identity: nextIdentity, racy: !!pin, own: !!pin };
       this.tails.set(threadId, nextTail);
       const cached = ledgerCache().get(filename);
       if (cached && sameLedgerIdentity(cached.identity, beforeIdentity) && (cached.events.at(-1)?.seq ?? 0) === tail.lastSeq) {
@@ -1198,7 +1351,7 @@ export class FileRuntimeEventStore implements RuntimeEventStore {
         forgetLedger(filename);
       }
     } finally {
-      fs.closeSync(fd);
+      if (!handedOff) fs.closeSync(fd);
     }
   }
 

@@ -4,7 +4,7 @@ import { callerConversationId } from "@/lib/agent/operatorAuthority";
 import { rejectCrossOrigin } from "@/lib/sameOrigin";
 import { telegramBotFailure } from "@/lib/telegram/bot/http";
 import { telegramBotService } from "@/lib/telegram/bot/service";
-import { parseTelegramChatReference } from "@/lib/telegram/chatReference";
+import { readSecretOrder } from "@/lib/telegram/bot/secretOrder";
 import { BridgeReportTelegramAdmissionRefusal, sendBridgeReportTelegram } from "@/lib/bridge/reportTelegram";
 import { stateLockDeferral } from "@/lib/state/lockWait";
 
@@ -18,11 +18,20 @@ export const dynamic = "force-dynamic";
  * GET `?op=chats[&includeInactive=1]`, `?op=messages&chat=…` and
  * `?op=reactions&chat=…` read. POST `{op:"set_reaction", …}` sets one reaction. POST
  * `{op:"send", …}`, `{op:"send_media", …}` or `{op:"send_document", …}`
- * posts. The sender is resolved here from the forwarded
+ * posts. A person may be named by a numeric chat id Delegatus has never seen;
+ * the service checks it with Telegram after every check of the call itself, and
+ * lists the person only once Telegram accepts the post or reaction
+ * (`firstContact`). The sender is resolved here from the forwarded
  * conversation capability, never from an argument, so the attribution a post
  * carries is the caller's own. A stored bridge report recovers its original
  * receipt after checking the current seat and destination. No answer carries
  * the token or the bot id.
+ *
+ * `send_document` with `operatorOrder` is the one path for a secret the
+ * operator ordered: the sender must be the operator or a current seat
+ * (`secretOrder.ts`), the service sends it only to the paired owner's private
+ * chat and records an audit row without the value. Without that field the
+ * secret scan refuses exactly as before.
  */
 
 export async function GET(req: NextRequest) {
@@ -44,7 +53,7 @@ export async function GET(req: NextRequest) {
           maxChars: params.get("maxChars") ?? undefined,
         }));
       case "reactions":
-        return NextResponse.json(await service.readReactions(params.get("chat")));
+        return NextResponse.json(await service.readReactions(service.agentDestination(params.get("chat"), { lookUp: false }).chat));
       default:
         return NextResponse.json({ error: "Unknown Telegram bot read", code: "invalid_action" }, { status: 400 });
     }
@@ -77,27 +86,30 @@ export async function POST(req: NextRequest) {
     }
     const service = telegramBotService();
     if (body.op === "set_reaction") {
-      return NextResponse.json(await service.setReaction({ chat: body.chat, messageId: body.messageId, reaction: body.reaction }));
+      const { chat, lookUp } = service.agentDestination(body.chat, { lookUp: true });
+      return NextResponse.json(await service.setReaction({ chat, lookUp, messageId: body.messageId, reaction: body.reaction }));
     }
-    const parsed = parseTelegramChatReference(body.chat);
-    const known = parsed && service.listChats().chats.find((chat) => chat.postAllowed && (
-      chat.chatId === parsed.chat || chat.chat === parsed.chat || chat.alias === parsed.chat
-      || (parsed.chat.startsWith("@") && chat.username?.toLowerCase() === parsed.chat.slice(1).toLowerCase())
-    ));
+    const operatorOrder = body.op === "send_document" && Object.hasOwn(body, "operatorOrder")
+      ? readSecretOrder(req, body.operatorOrder) : undefined;
+    /* An ordered secret goes to the paired owner's own chat and nowhere else,
+       so its destination is never looked up. */
+    const destination = service.agentDestination(body.chat, { lookUp: operatorOrder === undefined });
     const send = body.op === "send_media" ? service.sendMedia.bind(service)
       : body.op === "send_document" ? service.sendDocument.bind(service)
         : service.send.bind(service);
     return NextResponse.json(await send({
       conversationId: callerConversationId(req),
       clientRequestId: body.clientRequestId,
-      chat: known?.alias ?? known?.chat ?? body.chat,
+      chat: destination.chat,
+      lookUp: destination.lookUp,
       text: body.text,
       images: body.images,
       document: body.document,
       format: body.format,
       replyToMessageId: body.replyToMessageId,
-      topicId: body.topicId ?? (known?.isForum ? parsed?.topicId : undefined),
+      topicId: body.topicId ?? destination.topicId,
       silent: body.silent,
+      ...(operatorOrder ? { operatorOrder } : {}),
     }));
   } catch (error) {
     return telegramBotFailure(error);

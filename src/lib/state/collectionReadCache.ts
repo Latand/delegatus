@@ -29,12 +29,12 @@ function updateTelemetry() {
 // serving loop every few seconds (#3809). The byte budget is the memory bound.
 export const READ_CACHE_MAX_SLOTS = 64;
 const MAX_SLOTS = READ_CACHE_MAX_SLOTS;
-const MAX_BYTES = 256 * 1024 * 1024;
-// Evicting the archive after every read made each seat decode it again and
-// multiplied live heaps. Keep one generation resident with headroom, still
-// outside the hot-row LRU. The pipeline archive defers its long text
-// (`deferTextLongerThan`), so its entry holds each lane's structure and short
-// values: about an eighth of the stored bytes.
+// The task and pipeline lists reached 268.85 MB of UTF-16 input together,
+// just over 256 MiB, so alternating reads kept evicting and decoding them.
+export const READ_CACHE_MAX_BYTES = 512 * 1024 * 1024;
+const MAX_BYTES = READ_CACHE_MAX_BYTES;
+// A single compact archive projection across compiled modules. Its bytes
+// are charged separately so refreshing history cannot evict hot state.
 const ARCHIVE_MAX_BYTES = 1024 * 1024 * 1024;
 
 /** One archive generation across compiled modules, separate from the hot LRU. */

@@ -202,6 +202,8 @@ export function mobileRowState(
   /* An idle hosted seat is waiting for its next task. It asks nothing of the
      operator, so it keeps the neutral dot, no badge, and the recent section. */
   if (seatWaiting) return bits({ key: "waiting", section: "recent", dot: "neutral", seconds: Math.max(0, now - file.mtime) });
+  /* A cloud task whose turn may still be running: not stopped, not done, and nothing asked here. */
+  if (file.cloudAttempt?.unresolved) return bits({ key: "waiting", section: "recent", dot: "neutral", seconds: Math.max(0, now - file.mtime) });
   if (file.activity === "recent") return bits({ key: "returned", dot: "accent", seconds: Math.max(0, now - file.mtime) });
   return bits({ key: "done", dot: "neutral", seconds: Math.max(0, now - file.mtime) });
 }
@@ -535,3 +537,15 @@ export function catalogContinuation(
   }
   return rows;
 }
+
+/** The word on a conversation's badge, by the reason it asks. */
+export const BADGE_LABEL = {
+  question: "mobile2.board.badgeQuestion",
+  plan: "mobile2.board.badgePlan",
+  decision: "mobile2.board.badgeDecision",
+  permission: "attention.decisionPermission",
+  delivery: "needs.delivery",
+  launch: "needs.launch",
+  memory: "needs.memory",
+  ask: "needs.ask",
+} as const;

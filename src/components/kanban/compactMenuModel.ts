@@ -112,6 +112,9 @@ function readerLayout(items: readonly KanbanMenuItem[], words: MenuWords): Compa
   const actions = items.filter(isAction);
   const find = (id: string) => actions.find((item) => item.id === id);
   const [full, copyLink, handoff, link, unlink, closeOnBoard, stopHost] = ["full", "copyLink", "handoff", "link", "unlink", "closeOnBoard", "stopHost"].map(find);
+  /* A cloud attempt's menu is the provider's page alone: nothing else of the reader's can work there. */
+  const provider = find("openCloudTask");
+  if (provider) return { width: 300, nodes: [{ node: "row" as const, action: provider, hint: false }], removed: [] };
   const more = present([handoff, unlink, stopHost]);
   return {
     width: 300,

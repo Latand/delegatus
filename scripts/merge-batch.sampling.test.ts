@@ -1,13 +1,86 @@
 import { expect, test, afterAll, afterEach, beforeAll } from "bun:test";
 import { writeFileSync, rmSync, existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
-import { attributeBatchTests, halveMembers, report, git, MAX_REQUIRED_CHECK_POLLS, MAX_TEST_CONFIRMATION_RUNS, commandRunner } from "./merge-batch";
-import { batchView, recorded, site, cleanupBatchFixtures, extendPr, fixture, isBatchMerge, isolateBatchGateLocks, landingFixture, restartBatch, successfulCommand, testResult } from "./merge-batch.fixture";
+import { attributeBatchTests, halveMembers, compareBatchTests, report, git, MAX_REQUIRED_CHECK_POLLS, MAX_TEST_CONFIRMATION_RUNS, commandRunner } from "./merge-batch";
+import { batchView, recorded, site, cleanupBatchFixtures, extendPr, fixture, isBatchMerge, isolateBatchGateLocks, realTests, reorderedNamesakes, landingFixture, restartBatch, successfulCommand, testResult } from "./merge-batch.fixture";
 
 afterEach(cleanupBatchFixtures);
 let restoreGateLocks: () => void;
 beforeAll(() => { restoreGateLocks = isolateBatchGateLocks(); });
 afterAll(() => restoreGateLocks());
+
+test.each([false, true])("the real sampler reports a reordered namesake as introduced (shared fingerprint: %s)", async shared => {
+  const f = landingFixture("green", realTests);
+  const { file } = reorderedNamesakes(f, shared);
+  const head = f.addPr(12, "order.js", "exports.reversed = true;\n");
+  const built = await f.batch.build(`12@${head}`);
+  const base = await f.batch["testSubject"](built, [file]);
+  const corpus = { [file]: readFileSync(join(built.work, file)).toString("base64") };
+  const candidate = await f.batch["testSample"](built.work, [file], corpus);
+
+  const locations = (sites: typeof base.failures) => sites.map(site => [site.sourceLine, site.occurrence]);
+  expect(locations(base.failures)).toEqual([[11, 0]]);
+  expect(locations(base.passed)).toEqual([[28, 1]]);
+  expect(locations(candidate.failures)).toEqual([[28, 0]]);
+  expect(locations(candidate.passed)).toEqual([[11, 1]]);
+  const fingerprints = [...base.failures, ...base.passed, ...candidate.failures, ...candidate.passed]
+    .map(site => site.registrationFingerprint);
+  expect(fingerprints.every(Boolean)).toBeTrue();
+  expect(new Set(fingerprints).size).toBe(shared ? 1 : 2);
+  expect(compareBatchTests(base, candidate)).toEqual({
+    preExisting: [], introduced: candidate.failures, uncompared: [],
+  });
+  const unchanged = await f.batch["testSubject"](built, [file]);
+  expect(compareBatchTests(base, unchanged)).toEqual({
+    preExisting: unchanged.failures, introduced: [], uncompared: [],
+  });
+}, 60_000);
+
+test("explicit pins cannot earn a receipt when main and its focused probe abort on the failing namesake", async () => {
+  const f = landingFixture("green", realTests);
+  f.seed("value.js", "exports.ready = false;\n");
+  f.seed("value.test.ts", "import { test, expect } from 'bun:test';\n"
+    + "test('shared', () => expect(true).toBe(true));\n"
+    + "test('shared', () => { if (!require('./value.js').ready) process.exit(1); expect(false).toBe(true); });\n");
+  const head = f.addPr(12, "value.js", "exports.ready = true;\n");
+  await f.batch.build(`12@${head}`);
+  await expect(f.batch.gate()).rejects.toThrow("Native main could not establish test identity");
+  const state = f.batch.read();
+  expect(state.gated).toBeNull();
+  expect(state.testInventories?.[0]?.decisions[0]?.uncompared).toMatchObject([{ name: "shared", sourceLine: 3 }]);
+}, 60_000);
+
+test("selected batches match a known failure among complete duplicate registrations", async () => {
+  const f = landingFixture("green", realTests);
+  const { file, source } = reorderedNamesakes(f);
+  f.addPr(12, file, source + "\n");
+  f.addPr(13, "healthy.txt", "healthy");
+  f.evidence();
+  await f.batch.select();
+  await f.batch.build("--selected");
+  const state = await f.batch.gate();
+  expect(state.gated).not.toBeNull();
+  expect(state.gated!.decisions[0]?.preExisting).toMatchObject([{ name: "shared invariant", sourceLine: 11 }]);
+  expect(state.attributionLog).toEqual([]);
+  // An old receipt with the right membership still owes the missing comparison.
+  state.gated!.decisions[0]!.uncompared = [site("unknown")];
+  f.batch.save(state);
+  const refreshed = await restartBatch(f).gate();
+  expect(refreshed.gated!.decisions[0]!.uncompared).toEqual([]);
+}, 60_000);
+
+test("selected batches refuse duplicate failures when no report identifies the registration", async () => {
+  const f = landingFixture("green", async (_cwd, args) => args[2] === "bun" && args[3] === "test"
+    ? testResult("check.test.ts", ["shared"], ["shared"]) : successfulCommand(args));
+  f.seed("check.test.ts", "original suite");
+  f.addPr(12, "check.test.ts", "revised suite");
+  f.addPr(13, "healthy.txt", "healthy");
+  f.evidence();
+  await f.batch.select();
+  await f.batch.build("--selected");
+  await expect(f.batch.gate()).rejects.toThrow("unclassified failures");
+  expect(f.batch.read().gated).toBeNull();
+}, 60_000);
 
 test("landing uses hosted checks and leaves optional local test execution out", async () => {
   const f = landingFixture("green", undefined, fixture => {

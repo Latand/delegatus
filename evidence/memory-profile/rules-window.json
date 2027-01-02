@@ -1,0 +1,1599 @@
+{
+  "driver": "src/components/kanban/kanbanBoard.browser.test.tsx",
+  "block": "memory profile window: levels on the left, rules on the right",
+  "frames": 372,
+  "failures": [],
+  "comparedWithMain": {
+    "frames": 88,
+    "identical": 61,
+    "windowCornerAntialiasingOnly": 26,
+    "other": [
+      {
+        "file": "undo-1440-en-dark.png",
+        "box": [
+          516,
+          149,
+          517,
+          150
+        ],
+        "largestChannelStep": 1
+      }
+    ]
+  },
+  "states": {
+    "default": {
+      "frames": 16,
+      "violations": 0
+    },
+    "level": {
+      "frames": 12,
+      "violations": 0
+    },
+    "earlier": {
+      "frames": 12,
+      "violations": 0
+    },
+    "archived": {
+      "frames": 12,
+      "violations": 0
+    },
+    "archived-only": {
+      "frames": 12,
+      "violations": 0
+    },
+    "empty-level": {
+      "frames": 12,
+      "violations": 0
+    },
+    "long": {
+      "frames": 16,
+      "violations": 0
+    },
+    "long-open": {
+      "frames": 16,
+      "violations": 0
+    },
+    "many-rest": {
+      "frames": 12,
+      "violations": 0
+    },
+    "many-middle": {
+      "frames": 12,
+      "violations": 0
+    },
+    "many-end": {
+      "frames": 12,
+      "violations": 0
+    },
+    "many-list-end": {
+      "frames": 12,
+      "violations": 0
+    },
+    "topic": {
+      "frames": 12,
+      "violations": 0
+    },
+    "focus": {
+      "frames": 12,
+      "violations": 0
+    },
+    "focus-departed": {
+      "frames": 12,
+      "violations": 0
+    },
+    "swarm": {
+      "frames": 12,
+      "violations": 0
+    },
+    "undo": {
+      "frames": 12,
+      "violations": 0
+    },
+    "profile-reading": {
+      "frames": 12,
+      "violations": 0
+    },
+    "profile-none": {
+      "frames": 12,
+      "violations": 0
+    },
+    "profile-running": {
+      "frames": 12,
+      "violations": 0
+    },
+    "profile-error": {
+      "frames": 12,
+      "violations": 0
+    },
+    "profile-stale": {
+      "frames": 12,
+      "violations": 0
+    },
+    "profile-empty": {
+      "frames": 12,
+      "violations": 0
+    },
+    "profile-paused-source": {
+      "frames": 12,
+      "violations": 0
+    },
+    "profile-paused-override": {
+      "frames": 12,
+      "violations": 0
+    },
+    "profile-cold": {
+      "frames": 12,
+      "violations": 0
+    },
+    "level-loading": {
+      "frames": 16,
+      "violations": 0
+    },
+    "level-failed": {
+      "frames": 16,
+      "violations": 0
+    },
+    "levels-failed": {
+      "frames": 16,
+      "violations": 0
+    }
+  },
+  "readStates": [
+    {
+      "file": "level-loading-1440-en-light.png",
+      "state": "level-loading",
+      "width": 1440,
+      "height": 900,
+      "lang": "en",
+      "theme": "light",
+      "window": {
+        "top": 45,
+        "height": 810,
+        "header": 61
+      },
+      "checked": {
+        "texts": 70,
+        "scrollers": 2,
+        "rules": 0,
+        "removes": 0,
+        "rows": 7,
+        "levelGaps": 0,
+        "departedTone": 0,
+        "emptySaid": 0,
+        "insets": 0
+      },
+      "defining": [
+        "[data-level-pane] h3",
+        "[data-level-pane] [data-rules-count]",
+        "[data-level-pane] [data-rules-more]"
+      ],
+      "violations": []
+    },
+    {
+      "file": "level-failed-1440-en-light.png",
+      "state": "level-failed",
+      "width": 1440,
+      "height": 900,
+      "lang": "en",
+      "theme": "light",
+      "window": {
+        "top": 45,
+        "height": 810,
+        "header": 61
+      },
+      "checked": {
+        "texts": 71,
+        "scrollers": 2,
+        "rules": 0,
+        "removes": 0,
+        "rows": 7,
+        "levelGaps": 0,
+        "departedTone": 0,
+        "emptySaid": 0,
+        "insets": 0
+      },
+      "defining": [
+        "[data-level-pane] h3",
+        "[data-level-pane] [data-rules-count]",
+        "[data-level-pane] [data-rules-read-failed] span",
+        "[data-level-pane] [data-rules-retry]"
+      ],
+      "violations": []
+    },
+    {
+      "file": "levels-failed-1440-en-light.png",
+      "state": "levels-failed",
+      "width": 1440,
+      "height": 900,
+      "lang": "en",
+      "theme": "light",
+      "window": {
+        "top": 45,
+        "height": 810,
+        "header": 61
+      },
+      "checked": {
+        "texts": 44,
+        "scrollers": 1,
+        "rules": 0,
+        "removes": 0,
+        "rows": 6,
+        "levelGaps": 0,
+        "departedTone": 0,
+        "emptySaid": 0,
+        "insets": 0
+      },
+      "defining": [
+        "[data-rules-read-failed] span",
+        "[data-rules-retry]",
+        "[data-profile-ready] h3"
+      ],
+      "violations": []
+    },
+    {
+      "file": "level-loading-1440-en-dark.png",
+      "state": "level-loading",
+      "width": 1440,
+      "height": 900,
+      "lang": "en",
+      "theme": "dark",
+      "window": {
+        "top": 45,
+        "height": 810,
+        "header": 61
+      },
+      "checked": {
+        "texts": 70,
+        "scrollers": 2,
+        "rules": 0,
+        "removes": 0,
+        "rows": 7,
+        "levelGaps": 0,
+        "departedTone": 0,
+        "emptySaid": 0,
+        "insets": 0
+      },
+      "defining": [
+        "[data-level-pane] h3",
+        "[data-level-pane] [data-rules-count]",
+        "[data-level-pane] [data-rules-more]"
+      ],
+      "violations": []
+    },
+    {
+      "file": "level-failed-1440-en-dark.png",
+      "state": "level-failed",
+      "width": 1440,
+      "height": 900,
+      "lang": "en",
+      "theme": "dark",
+      "window": {
+        "top": 45,
+        "height": 810,
+        "header": 61
+      },
+      "checked": {
+        "texts": 71,
+        "scrollers": 2,
+        "rules": 0,
+        "removes": 0,
+        "rows": 7,
+        "levelGaps": 0,
+        "departedTone": 0,
+        "emptySaid": 0,
+        "insets": 0
+      },
+      "defining": [
+        "[data-level-pane] h3",
+        "[data-level-pane] [data-rules-count]",
+        "[data-level-pane] [data-rules-read-failed] span",
+        "[data-level-pane] [data-rules-retry]"
+      ],
+      "violations": []
+    },
+    {
+      "file": "levels-failed-1440-en-dark.png",
+      "state": "levels-failed",
+      "width": 1440,
+      "height": 900,
+      "lang": "en",
+      "theme": "dark",
+      "window": {
+        "top": 45,
+        "height": 810,
+        "header": 61
+      },
+      "checked": {
+        "texts": 44,
+        "scrollers": 1,
+        "rules": 0,
+        "removes": 0,
+        "rows": 6,
+        "levelGaps": 0,
+        "departedTone": 0,
+        "emptySaid": 0,
+        "insets": 0
+      },
+      "defining": [
+        "[data-rules-read-failed] span",
+        "[data-rules-retry]",
+        "[data-profile-ready] h3"
+      ],
+      "violations": []
+    },
+    {
+      "file": "level-loading-1440-uk-light.png",
+      "state": "level-loading",
+      "width": 1440,
+      "height": 900,
+      "lang": "uk",
+      "theme": "light",
+      "window": {
+        "top": 45,
+        "height": 810,
+        "header": 61
+      },
+      "checked": {
+        "texts": 70,
+        "scrollers": 2,
+        "rules": 0,
+        "removes": 0,
+        "rows": 7,
+        "levelGaps": 0,
+        "departedTone": 0,
+        "emptySaid": 0,
+        "insets": 0
+      },
+      "defining": [
+        "[data-level-pane] h3",
+        "[data-level-pane] [data-rules-count]",
+        "[data-level-pane] [data-rules-more]"
+      ],
+      "violations": []
+    },
+    {
+      "file": "level-failed-1440-uk-light.png",
+      "state": "level-failed",
+      "width": 1440,
+      "height": 900,
+      "lang": "uk",
+      "theme": "light",
+      "window": {
+        "top": 45,
+        "height": 810,
+        "header": 61
+      },
+      "checked": {
+        "texts": 71,
+        "scrollers": 2,
+        "rules": 0,
+        "removes": 0,
+        "rows": 7,
+        "levelGaps": 0,
+        "departedTone": 0,
+        "emptySaid": 0,
+        "insets": 0
+      },
+      "defining": [
+        "[data-level-pane] h3",
+        "[data-level-pane] [data-rules-count]",
+        "[data-level-pane] [data-rules-read-failed] span",
+        "[data-level-pane] [data-rules-retry]"
+      ],
+      "violations": []
+    },
+    {
+      "file": "levels-failed-1440-uk-light.png",
+      "state": "levels-failed",
+      "width": 1440,
+      "height": 900,
+      "lang": "uk",
+      "theme": "light",
+      "window": {
+        "top": 45,
+        "height": 810,
+        "header": 61
+      },
+      "checked": {
+        "texts": 44,
+        "scrollers": 1,
+        "rules": 0,
+        "removes": 0,
+        "rows": 6,
+        "levelGaps": 0,
+        "departedTone": 0,
+        "emptySaid": 0,
+        "insets": 0
+      },
+      "defining": [
+        "[data-rules-read-failed] span",
+        "[data-rules-retry]",
+        "[data-profile-ready] h3"
+      ],
+      "violations": []
+    },
+    {
+      "file": "level-loading-1440-uk-dark.png",
+      "state": "level-loading",
+      "width": 1440,
+      "height": 900,
+      "lang": "uk",
+      "theme": "dark",
+      "window": {
+        "top": 45,
+        "height": 810,
+        "header": 61
+      },
+      "checked": {
+        "texts": 70,
+        "scrollers": 2,
+        "rules": 0,
+        "removes": 0,
+        "rows": 7,
+        "levelGaps": 0,
+        "departedTone": 0,
+        "emptySaid": 0,
+        "insets": 0
+      },
+      "defining": [
+        "[data-level-pane] h3",
+        "[data-level-pane] [data-rules-count]",
+        "[data-level-pane] [data-rules-more]"
+      ],
+      "violations": []
+    },
+    {
+      "file": "level-failed-1440-uk-dark.png",
+      "state": "level-failed",
+      "width": 1440,
+      "height": 900,
+      "lang": "uk",
+      "theme": "dark",
+      "window": {
+        "top": 45,
+        "height": 810,
+        "header": 61
+      },
+      "checked": {
+        "texts": 71,
+        "scrollers": 2,
+        "rules": 0,
+        "removes": 0,
+        "rows": 7,
+        "levelGaps": 0,
+        "departedTone": 0,
+        "emptySaid": 0,
+        "insets": 0
+      },
+      "defining": [
+        "[data-level-pane] h3",
+        "[data-level-pane] [data-rules-count]",
+        "[data-level-pane] [data-rules-read-failed] span",
+        "[data-level-pane] [data-rules-retry]"
+      ],
+      "violations": []
+    },
+    {
+      "file": "levels-failed-1440-uk-dark.png",
+      "state": "levels-failed",
+      "width": 1440,
+      "height": 900,
+      "lang": "uk",
+      "theme": "dark",
+      "window": {
+        "top": 45,
+        "height": 810,
+        "header": 61
+      },
+      "checked": {
+        "texts": 44,
+        "scrollers": 1,
+        "rules": 0,
+        "removes": 0,
+        "rows": 6,
+        "levelGaps": 0,
+        "departedTone": 0,
+        "emptySaid": 0,
+        "insets": 0
+      },
+      "defining": [
+        "[data-rules-read-failed] span",
+        "[data-rules-retry]",
+        "[data-profile-ready] h3"
+      ],
+      "violations": []
+    },
+    {
+      "file": "level-loading-390-en-light.png",
+      "state": "level-loading",
+      "width": 390,
+      "height": 844,
+      "lang": "en",
+      "theme": "light",
+      "window": {
+        "top": 0,
+        "height": 844,
+        "header": 72
+      },
+      "checked": {
+        "texts": 27,
+        "scrollers": 1,
+        "rules": 0,
+        "removes": 0,
+        "rows": 0,
+        "levelGaps": 0,
+        "departedTone": 0,
+        "emptySaid": 0,
+        "insets": 3
+      },
+      "defining": [
+        "[data-level-pane] h3",
+        "[data-level-pane] [data-rules-count]",
+        "[data-level-pane] [data-rules-more]"
+      ],
+      "violations": []
+    },
+    {
+      "file": "level-failed-390-en-light.png",
+      "state": "level-failed",
+      "width": 390,
+      "height": 844,
+      "lang": "en",
+      "theme": "light",
+      "window": {
+        "top": 0,
+        "height": 844,
+        "header": 72
+      },
+      "checked": {
+        "texts": 28,
+        "scrollers": 1,
+        "rules": 0,
+        "removes": 0,
+        "rows": 0,
+        "levelGaps": 0,
+        "departedTone": 0,
+        "emptySaid": 0,
+        "insets": 3
+      },
+      "defining": [
+        "[data-level-pane] h3",
+        "[data-level-pane] [data-rules-count]",
+        "[data-level-pane] [data-rules-read-failed] span",
+        "[data-level-pane] [data-rules-retry]"
+      ],
+      "violations": []
+    },
+    {
+      "file": "levels-failed-390-en-light.png",
+      "state": "levels-failed",
+      "width": 390,
+      "height": 844,
+      "lang": "en",
+      "theme": "light",
+      "window": {
+        "top": 0,
+        "height": 844,
+        "header": 61
+      },
+      "checked": {
+        "texts": 44,
+        "scrollers": 1,
+        "rules": 0,
+        "removes": 0,
+        "rows": 6,
+        "levelGaps": 5,
+        "departedTone": 0,
+        "emptySaid": 0,
+        "insets": 0
+      },
+      "defining": [
+        "[data-rules-read-failed] span",
+        "[data-rules-retry]",
+        "[data-profile-ready] h3"
+      ],
+      "violations": []
+    },
+    {
+      "file": "level-loading-390-en-dark.png",
+      "state": "level-loading",
+      "width": 390,
+      "height": 844,
+      "lang": "en",
+      "theme": "dark",
+      "window": {
+        "top": 0,
+        "height": 844,
+        "header": 72
+      },
+      "checked": {
+        "texts": 27,
+        "scrollers": 1,
+        "rules": 0,
+        "removes": 0,
+        "rows": 0,
+        "levelGaps": 0,
+        "departedTone": 0,
+        "emptySaid": 0,
+        "insets": 3
+      },
+      "defining": [
+        "[data-level-pane] h3",
+        "[data-level-pane] [data-rules-count]",
+        "[data-level-pane] [data-rules-more]"
+      ],
+      "violations": []
+    },
+    {
+      "file": "level-failed-390-en-dark.png",
+      "state": "level-failed",
+      "width": 390,
+      "height": 844,
+      "lang": "en",
+      "theme": "dark",
+      "window": {
+        "top": 0,
+        "height": 844,
+        "header": 72
+      },
+      "checked": {
+        "texts": 28,
+        "scrollers": 1,
+        "rules": 0,
+        "removes": 0,
+        "rows": 0,
+        "levelGaps": 0,
+        "departedTone": 0,
+        "emptySaid": 0,
+        "insets": 3
+      },
+      "defining": [
+        "[data-level-pane] h3",
+        "[data-level-pane] [data-rules-count]",
+        "[data-level-pane] [data-rules-read-failed] span",
+        "[data-level-pane] [data-rules-retry]"
+      ],
+      "violations": []
+    },
+    {
+      "file": "levels-failed-390-en-dark.png",
+      "state": "levels-failed",
+      "width": 390,
+      "height": 844,
+      "lang": "en",
+      "theme": "dark",
+      "window": {
+        "top": 0,
+        "height": 844,
+        "header": 61
+      },
+      "checked": {
+        "texts": 44,
+        "scrollers": 1,
+        "rules": 0,
+        "removes": 0,
+        "rows": 6,
+        "levelGaps": 5,
+        "departedTone": 0,
+        "emptySaid": 0,
+        "insets": 0
+      },
+      "defining": [
+        "[data-rules-read-failed] span",
+        "[data-rules-retry]",
+        "[data-profile-ready] h3"
+      ],
+      "violations": []
+    },
+    {
+      "file": "level-loading-390-uk-light.png",
+      "state": "level-loading",
+      "width": 390,
+      "height": 844,
+      "lang": "uk",
+      "theme": "light",
+      "window": {
+        "top": 0,
+        "height": 844,
+        "header": 72
+      },
+      "checked": {
+        "texts": 27,
+        "scrollers": 1,
+        "rules": 0,
+        "removes": 0,
+        "rows": 0,
+        "levelGaps": 0,
+        "departedTone": 0,
+        "emptySaid": 0,
+        "insets": 3
+      },
+      "defining": [
+        "[data-level-pane] h3",
+        "[data-level-pane] [data-rules-count]",
+        "[data-level-pane] [data-rules-more]"
+      ],
+      "violations": []
+    },
+    {
+      "file": "level-failed-390-uk-light.png",
+      "state": "level-failed",
+      "width": 390,
+      "height": 844,
+      "lang": "uk",
+      "theme": "light",
+      "window": {
+        "top": 0,
+        "height": 844,
+        "header": 72
+      },
+      "checked": {
+        "texts": 28,
+        "scrollers": 1,
+        "rules": 0,
+        "removes": 0,
+        "rows": 0,
+        "levelGaps": 0,
+        "departedTone": 0,
+        "emptySaid": 0,
+        "insets": 3
+      },
+      "defining": [
+        "[data-level-pane] h3",
+        "[data-level-pane] [data-rules-count]",
+        "[data-level-pane] [data-rules-read-failed] span",
+        "[data-level-pane] [data-rules-retry]"
+      ],
+      "violations": []
+    },
+    {
+      "file": "levels-failed-390-uk-light.png",
+      "state": "levels-failed",
+      "width": 390,
+      "height": 844,
+      "lang": "uk",
+      "theme": "light",
+      "window": {
+        "top": 0,
+        "height": 844,
+        "header": 61
+      },
+      "checked": {
+        "texts": 44,
+        "scrollers": 1,
+        "rules": 0,
+        "removes": 0,
+        "rows": 6,
+        "levelGaps": 5,
+        "departedTone": 0,
+        "emptySaid": 0,
+        "insets": 0
+      },
+      "defining": [
+        "[data-rules-read-failed] span",
+        "[data-rules-retry]",
+        "[data-profile-ready] h3"
+      ],
+      "violations": []
+    },
+    {
+      "file": "level-loading-390-uk-dark.png",
+      "state": "level-loading",
+      "width": 390,
+      "height": 844,
+      "lang": "uk",
+      "theme": "dark",
+      "window": {
+        "top": 0,
+        "height": 844,
+        "header": 72
+      },
+      "checked": {
+        "texts": 27,
+        "scrollers": 1,
+        "rules": 0,
+        "removes": 0,
+        "rows": 0,
+        "levelGaps": 0,
+        "departedTone": 0,
+        "emptySaid": 0,
+        "insets": 3
+      },
+      "defining": [
+        "[data-level-pane] h3",
+        "[data-level-pane] [data-rules-count]",
+        "[data-level-pane] [data-rules-more]"
+      ],
+      "violations": []
+    },
+    {
+      "file": "level-failed-390-uk-dark.png",
+      "state": "level-failed",
+      "width": 390,
+      "height": 844,
+      "lang": "uk",
+      "theme": "dark",
+      "window": {
+        "top": 0,
+        "height": 844,
+        "header": 72
+      },
+      "checked": {
+        "texts": 28,
+        "scrollers": 1,
+        "rules": 0,
+        "removes": 0,
+        "rows": 0,
+        "levelGaps": 0,
+        "departedTone": 0,
+        "emptySaid": 0,
+        "insets": 3
+      },
+      "defining": [
+        "[data-level-pane] h3",
+        "[data-level-pane] [data-rules-count]",
+        "[data-level-pane] [data-rules-read-failed] span",
+        "[data-level-pane] [data-rules-retry]"
+      ],
+      "violations": []
+    },
+    {
+      "file": "levels-failed-390-uk-dark.png",
+      "state": "levels-failed",
+      "width": 390,
+      "height": 844,
+      "lang": "uk",
+      "theme": "dark",
+      "window": {
+        "top": 0,
+        "height": 844,
+        "header": 61
+      },
+      "checked": {
+        "texts": 44,
+        "scrollers": 1,
+        "rules": 0,
+        "removes": 0,
+        "rows": 6,
+        "levelGaps": 5,
+        "departedTone": 0,
+        "emptySaid": 0,
+        "insets": 0
+      },
+      "defining": [
+        "[data-rules-read-failed] span",
+        "[data-rules-retry]",
+        "[data-profile-ready] h3"
+      ],
+      "violations": []
+    },
+    {
+      "file": "level-loading-1000-en-light.png",
+      "state": "level-loading",
+      "width": 1000,
+      "height": 700,
+      "lang": "en",
+      "theme": "light",
+      "window": {
+        "top": 35,
+        "height": 630,
+        "header": 61
+      },
+      "checked": {
+        "texts": 70,
+        "scrollers": 2,
+        "rules": 0,
+        "removes": 0,
+        "rows": 7,
+        "levelGaps": 0,
+        "departedTone": 0,
+        "emptySaid": 0,
+        "insets": 0
+      },
+      "defining": [
+        "[data-level-pane] h3",
+        "[data-level-pane] [data-rules-count]",
+        "[data-level-pane] [data-rules-more]"
+      ],
+      "violations": []
+    },
+    {
+      "file": "level-failed-1000-en-light.png",
+      "state": "level-failed",
+      "width": 1000,
+      "height": 700,
+      "lang": "en",
+      "theme": "light",
+      "window": {
+        "top": 35,
+        "height": 630,
+        "header": 61
+      },
+      "checked": {
+        "texts": 71,
+        "scrollers": 2,
+        "rules": 0,
+        "removes": 0,
+        "rows": 7,
+        "levelGaps": 0,
+        "departedTone": 0,
+        "emptySaid": 0,
+        "insets": 0
+      },
+      "defining": [
+        "[data-level-pane] h3",
+        "[data-level-pane] [data-rules-count]",
+        "[data-level-pane] [data-rules-read-failed] span",
+        "[data-level-pane] [data-rules-retry]"
+      ],
+      "violations": []
+    },
+    {
+      "file": "levels-failed-1000-en-light.png",
+      "state": "levels-failed",
+      "width": 1000,
+      "height": 700,
+      "lang": "en",
+      "theme": "light",
+      "window": {
+        "top": 35,
+        "height": 630,
+        "header": 61
+      },
+      "checked": {
+        "texts": 44,
+        "scrollers": 1,
+        "rules": 0,
+        "removes": 0,
+        "rows": 6,
+        "levelGaps": 0,
+        "departedTone": 0,
+        "emptySaid": 0,
+        "insets": 0
+      },
+      "defining": [
+        "[data-rules-read-failed] span",
+        "[data-rules-retry]",
+        "[data-profile-ready] h3"
+      ],
+      "violations": []
+    },
+    {
+      "file": "level-loading-1000-en-dark.png",
+      "state": "level-loading",
+      "width": 1000,
+      "height": 700,
+      "lang": "en",
+      "theme": "dark",
+      "window": {
+        "top": 35,
+        "height": 630,
+        "header": 61
+      },
+      "checked": {
+        "texts": 70,
+        "scrollers": 2,
+        "rules": 0,
+        "removes": 0,
+        "rows": 7,
+        "levelGaps": 0,
+        "departedTone": 0,
+        "emptySaid": 0,
+        "insets": 0
+      },
+      "defining": [
+        "[data-level-pane] h3",
+        "[data-level-pane] [data-rules-count]",
+        "[data-level-pane] [data-rules-more]"
+      ],
+      "violations": []
+    },
+    {
+      "file": "level-failed-1000-en-dark.png",
+      "state": "level-failed",
+      "width": 1000,
+      "height": 700,
+      "lang": "en",
+      "theme": "dark",
+      "window": {
+        "top": 35,
+        "height": 630,
+        "header": 61
+      },
+      "checked": {
+        "texts": 71,
+        "scrollers": 2,
+        "rules": 0,
+        "removes": 0,
+        "rows": 7,
+        "levelGaps": 0,
+        "departedTone": 0,
+        "emptySaid": 0,
+        "insets": 0
+      },
+      "defining": [
+        "[data-level-pane] h3",
+        "[data-level-pane] [data-rules-count]",
+        "[data-level-pane] [data-rules-read-failed] span",
+        "[data-level-pane] [data-rules-retry]"
+      ],
+      "violations": []
+    },
+    {
+      "file": "levels-failed-1000-en-dark.png",
+      "state": "levels-failed",
+      "width": 1000,
+      "height": 700,
+      "lang": "en",
+      "theme": "dark",
+      "window": {
+        "top": 35,
+        "height": 630,
+        "header": 61
+      },
+      "checked": {
+        "texts": 44,
+        "scrollers": 1,
+        "rules": 0,
+        "removes": 0,
+        "rows": 6,
+        "levelGaps": 0,
+        "departedTone": 0,
+        "emptySaid": 0,
+        "insets": 0
+      },
+      "defining": [
+        "[data-rules-read-failed] span",
+        "[data-rules-retry]",
+        "[data-profile-ready] h3"
+      ],
+      "violations": []
+    },
+    {
+      "file": "level-loading-1000-uk-light.png",
+      "state": "level-loading",
+      "width": 1000,
+      "height": 700,
+      "lang": "uk",
+      "theme": "light",
+      "window": {
+        "top": 35,
+        "height": 630,
+        "header": 61
+      },
+      "checked": {
+        "texts": 70,
+        "scrollers": 2,
+        "rules": 0,
+        "removes": 0,
+        "rows": 7,
+        "levelGaps": 0,
+        "departedTone": 0,
+        "emptySaid": 0,
+        "insets": 0
+      },
+      "defining": [
+        "[data-level-pane] h3",
+        "[data-level-pane] [data-rules-count]",
+        "[data-level-pane] [data-rules-more]"
+      ],
+      "violations": []
+    },
+    {
+      "file": "level-failed-1000-uk-light.png",
+      "state": "level-failed",
+      "width": 1000,
+      "height": 700,
+      "lang": "uk",
+      "theme": "light",
+      "window": {
+        "top": 35,
+        "height": 630,
+        "header": 61
+      },
+      "checked": {
+        "texts": 71,
+        "scrollers": 2,
+        "rules": 0,
+        "removes": 0,
+        "rows": 7,
+        "levelGaps": 0,
+        "departedTone": 0,
+        "emptySaid": 0,
+        "insets": 0
+      },
+      "defining": [
+        "[data-level-pane] h3",
+        "[data-level-pane] [data-rules-count]",
+        "[data-level-pane] [data-rules-read-failed] span",
+        "[data-level-pane] [data-rules-retry]"
+      ],
+      "violations": []
+    },
+    {
+      "file": "levels-failed-1000-uk-light.png",
+      "state": "levels-failed",
+      "width": 1000,
+      "height": 700,
+      "lang": "uk",
+      "theme": "light",
+      "window": {
+        "top": 35,
+        "height": 630,
+        "header": 61
+      },
+      "checked": {
+        "texts": 44,
+        "scrollers": 1,
+        "rules": 0,
+        "removes": 0,
+        "rows": 6,
+        "levelGaps": 0,
+        "departedTone": 0,
+        "emptySaid": 0,
+        "insets": 0
+      },
+      "defining": [
+        "[data-rules-read-failed] span",
+        "[data-rules-retry]",
+        "[data-profile-ready] h3"
+      ],
+      "violations": []
+    },
+    {
+      "file": "level-loading-1000-uk-dark.png",
+      "state": "level-loading",
+      "width": 1000,
+      "height": 700,
+      "lang": "uk",
+      "theme": "dark",
+      "window": {
+        "top": 35,
+        "height": 630,
+        "header": 61
+      },
+      "checked": {
+        "texts": 70,
+        "scrollers": 2,
+        "rules": 0,
+        "removes": 0,
+        "rows": 7,
+        "levelGaps": 0,
+        "departedTone": 0,
+        "emptySaid": 0,
+        "insets": 0
+      },
+      "defining": [
+        "[data-level-pane] h3",
+        "[data-level-pane] [data-rules-count]",
+        "[data-level-pane] [data-rules-more]"
+      ],
+      "violations": []
+    },
+    {
+      "file": "level-failed-1000-uk-dark.png",
+      "state": "level-failed",
+      "width": 1000,
+      "height": 700,
+      "lang": "uk",
+      "theme": "dark",
+      "window": {
+        "top": 35,
+        "height": 630,
+        "header": 61
+      },
+      "checked": {
+        "texts": 71,
+        "scrollers": 2,
+        "rules": 0,
+        "removes": 0,
+        "rows": 7,
+        "levelGaps": 0,
+        "departedTone": 0,
+        "emptySaid": 0,
+        "insets": 0
+      },
+      "defining": [
+        "[data-level-pane] h3",
+        "[data-level-pane] [data-rules-count]",
+        "[data-level-pane] [data-rules-read-failed] span",
+        "[data-level-pane] [data-rules-retry]"
+      ],
+      "violations": []
+    },
+    {
+      "file": "levels-failed-1000-uk-dark.png",
+      "state": "levels-failed",
+      "width": 1000,
+      "height": 700,
+      "lang": "uk",
+      "theme": "dark",
+      "window": {
+        "top": 35,
+        "height": 630,
+        "header": 61
+      },
+      "checked": {
+        "texts": 44,
+        "scrollers": 1,
+        "rules": 0,
+        "removes": 0,
+        "rows": 6,
+        "levelGaps": 0,
+        "departedTone": 0,
+        "emptySaid": 0,
+        "insets": 0
+      },
+      "defining": [
+        "[data-rules-read-failed] span",
+        "[data-rules-retry]",
+        "[data-profile-ready] h3"
+      ],
+      "violations": []
+    },
+    {
+      "file": "level-loading-768-uk-light.png",
+      "state": "level-loading",
+      "width": 768,
+      "height": 800,
+      "lang": "uk",
+      "theme": "light",
+      "window": {
+        "top": 40,
+        "height": 720,
+        "header": 61
+      },
+      "checked": {
+        "texts": 70,
+        "scrollers": 2,
+        "rules": 0,
+        "removes": 0,
+        "rows": 7,
+        "levelGaps": 0,
+        "departedTone": 0,
+        "emptySaid": 0,
+        "insets": 0
+      },
+      "defining": [
+        "[data-level-pane] h3",
+        "[data-level-pane] [data-rules-count]",
+        "[data-level-pane] [data-rules-more]"
+      ],
+      "violations": []
+    },
+    {
+      "file": "level-failed-768-uk-light.png",
+      "state": "level-failed",
+      "width": 768,
+      "height": 800,
+      "lang": "uk",
+      "theme": "light",
+      "window": {
+        "top": 40,
+        "height": 720,
+        "header": 61
+      },
+      "checked": {
+        "texts": 71,
+        "scrollers": 2,
+        "rules": 0,
+        "removes": 0,
+        "rows": 7,
+        "levelGaps": 0,
+        "departedTone": 0,
+        "emptySaid": 0,
+        "insets": 0
+      },
+      "defining": [
+        "[data-level-pane] h3",
+        "[data-level-pane] [data-rules-count]",
+        "[data-level-pane] [data-rules-read-failed] span",
+        "[data-level-pane] [data-rules-retry]"
+      ],
+      "violations": []
+    },
+    {
+      "file": "levels-failed-768-uk-light.png",
+      "state": "levels-failed",
+      "width": 768,
+      "height": 800,
+      "lang": "uk",
+      "theme": "light",
+      "window": {
+        "top": 40,
+        "height": 720,
+        "header": 61
+      },
+      "checked": {
+        "texts": 44,
+        "scrollers": 1,
+        "rules": 0,
+        "removes": 0,
+        "rows": 6,
+        "levelGaps": 0,
+        "departedTone": 0,
+        "emptySaid": 0,
+        "insets": 0
+      },
+      "defining": [
+        "[data-rules-read-failed] span",
+        "[data-rules-retry]",
+        "[data-profile-ready] h3"
+      ],
+      "violations": []
+    },
+    {
+      "file": "level-loading-768-en-dark.png",
+      "state": "level-loading",
+      "width": 768,
+      "height": 800,
+      "lang": "en",
+      "theme": "dark",
+      "window": {
+        "top": 40,
+        "height": 720,
+        "header": 61
+      },
+      "checked": {
+        "texts": 70,
+        "scrollers": 2,
+        "rules": 0,
+        "removes": 0,
+        "rows": 7,
+        "levelGaps": 0,
+        "departedTone": 0,
+        "emptySaid": 0,
+        "insets": 0
+      },
+      "defining": [
+        "[data-level-pane] h3",
+        "[data-level-pane] [data-rules-count]",
+        "[data-level-pane] [data-rules-more]"
+      ],
+      "violations": []
+    },
+    {
+      "file": "level-failed-768-en-dark.png",
+      "state": "level-failed",
+      "width": 768,
+      "height": 800,
+      "lang": "en",
+      "theme": "dark",
+      "window": {
+        "top": 40,
+        "height": 720,
+        "header": 61
+      },
+      "checked": {
+        "texts": 71,
+        "scrollers": 2,
+        "rules": 0,
+        "removes": 0,
+        "rows": 7,
+        "levelGaps": 0,
+        "departedTone": 0,
+        "emptySaid": 0,
+        "insets": 0
+      },
+      "defining": [
+        "[data-level-pane] h3",
+        "[data-level-pane] [data-rules-count]",
+        "[data-level-pane] [data-rules-read-failed] span",
+        "[data-level-pane] [data-rules-retry]"
+      ],
+      "violations": []
+    },
+    {
+      "file": "levels-failed-768-en-dark.png",
+      "state": "levels-failed",
+      "width": 768,
+      "height": 800,
+      "lang": "en",
+      "theme": "dark",
+      "window": {
+        "top": 40,
+        "height": 720,
+        "header": 61
+      },
+      "checked": {
+        "texts": 44,
+        "scrollers": 1,
+        "rules": 0,
+        "removes": 0,
+        "rows": 6,
+        "levelGaps": 0,
+        "departedTone": 0,
+        "emptySaid": 0,
+        "insets": 0
+      },
+      "defining": [
+        "[data-rules-read-failed] span",
+        "[data-rules-retry]",
+        "[data-profile-ready] h3"
+      ],
+      "violations": []
+    },
+    {
+      "file": "level-loading-640-uk-light.png",
+      "state": "level-loading",
+      "width": 640,
+      "height": 800,
+      "lang": "uk",
+      "theme": "light",
+      "window": {
+        "top": 0,
+        "height": 800,
+        "header": 61
+      },
+      "checked": {
+        "texts": 70,
+        "scrollers": 2,
+        "rules": 0,
+        "removes": 0,
+        "rows": 7,
+        "levelGaps": 0,
+        "departedTone": 0,
+        "emptySaid": 0,
+        "insets": 0
+      },
+      "defining": [
+        "[data-level-pane] h3",
+        "[data-level-pane] [data-rules-count]",
+        "[data-level-pane] [data-rules-more]"
+      ],
+      "violations": []
+    },
+    {
+      "file": "level-failed-640-uk-light.png",
+      "state": "level-failed",
+      "width": 640,
+      "height": 800,
+      "lang": "uk",
+      "theme": "light",
+      "window": {
+        "top": 0,
+        "height": 800,
+        "header": 61
+      },
+      "checked": {
+        "texts": 71,
+        "scrollers": 2,
+        "rules": 0,
+        "removes": 0,
+        "rows": 7,
+        "levelGaps": 0,
+        "departedTone": 0,
+        "emptySaid": 0,
+        "insets": 0
+      },
+      "defining": [
+        "[data-level-pane] h3",
+        "[data-level-pane] [data-rules-count]",
+        "[data-level-pane] [data-rules-read-failed] span",
+        "[data-level-pane] [data-rules-retry]"
+      ],
+      "violations": []
+    },
+    {
+      "file": "levels-failed-640-uk-light.png",
+      "state": "levels-failed",
+      "width": 640,
+      "height": 800,
+      "lang": "uk",
+      "theme": "light",
+      "window": {
+        "top": 0,
+        "height": 800,
+        "header": 61
+      },
+      "checked": {
+        "texts": 44,
+        "scrollers": 1,
+        "rules": 0,
+        "removes": 0,
+        "rows": 6,
+        "levelGaps": 0,
+        "departedTone": 0,
+        "emptySaid": 0,
+        "insets": 0
+      },
+      "defining": [
+        "[data-rules-read-failed] span",
+        "[data-rules-retry]",
+        "[data-profile-ready] h3"
+      ],
+      "violations": []
+    },
+    {
+      "file": "level-loading-640-en-dark.png",
+      "state": "level-loading",
+      "width": 640,
+      "height": 800,
+      "lang": "en",
+      "theme": "dark",
+      "window": {
+        "top": 0,
+        "height": 800,
+        "header": 61
+      },
+      "checked": {
+        "texts": 70,
+        "scrollers": 2,
+        "rules": 0,
+        "removes": 0,
+        "rows": 7,
+        "levelGaps": 0,
+        "departedTone": 0,
+        "emptySaid": 0,
+        "insets": 0
+      },
+      "defining": [
+        "[data-level-pane] h3",
+        "[data-level-pane] [data-rules-count]",
+        "[data-level-pane] [data-rules-more]"
+      ],
+      "violations": []
+    },
+    {
+      "file": "level-failed-640-en-dark.png",
+      "state": "level-failed",
+      "width": 640,
+      "height": 800,
+      "lang": "en",
+      "theme": "dark",
+      "window": {
+        "top": 0,
+        "height": 800,
+        "header": 61
+      },
+      "checked": {
+        "texts": 71,
+        "scrollers": 2,
+        "rules": 0,
+        "removes": 0,
+        "rows": 7,
+        "levelGaps": 0,
+        "departedTone": 0,
+        "emptySaid": 0,
+        "insets": 0
+      },
+      "defining": [
+        "[data-level-pane] h3",
+        "[data-level-pane] [data-rules-count]",
+        "[data-level-pane] [data-rules-read-failed] span",
+        "[data-level-pane] [data-rules-retry]"
+      ],
+      "violations": []
+    },
+    {
+      "file": "levels-failed-640-en-dark.png",
+      "state": "levels-failed",
+      "width": 640,
+      "height": 800,
+      "lang": "en",
+      "theme": "dark",
+      "window": {
+        "top": 0,
+        "height": 800,
+        "header": 61
+      },
+      "checked": {
+        "texts": 44,
+        "scrollers": 1,
+        "rules": 0,
+        "removes": 0,
+        "rows": 6,
+        "levelGaps": 0,
+        "departedTone": 0,
+        "emptySaid": 0,
+        "insets": 0
+      },
+      "defining": [
+        "[data-rules-read-failed] span",
+        "[data-rules-retry]",
+        "[data-profile-ready] h3"
+      ],
+      "violations": []
+    }
+  ]
+}

@@ -185,6 +185,21 @@ export function useRuntimeSession(conversationId: string | null): RuntimeSession
 }
 
 /**
+ * One fact read from a conversation's hosted session, for a reader that draws
+ * nothing else of it. A streamed answer replaces the session record with every
+ * piece of text; this reader renders only when `read` answers something new.
+ */
+export function useRuntimeSessionFact<T extends string | number | boolean | null>(
+  conversationId: string | null,
+  read: (view: RuntimeSessionView | null, runtimeEnabled: boolean) => T,
+): T {
+  return useRuntimeSelector(
+    (state) => read(runtimeSessionView(state, conversationId, null), state.enabled),
+    read(null, false), Object.is, true, useSessionSubscription(conversationId),
+  );
+}
+
+/**
  * The runtime session hosting a given transcript artifact (its `artifactPath`),
  * or null. Used to resolve a Claude subagent's canonical ROOT host liveness: the
  * scanner leaves child `proc`/`pid` null because the root process writes the
@@ -273,6 +288,8 @@ export interface CommandResult {
   receipt?: RuntimeReceipt;
   status?: number;
   error?: string;
+  /** The route's machine code for a refusal, when it sent one. */
+  code?: string;
   /** The route's own three-valued classification of this command's fate
       (#1593), when it published one. `refused` means the route turned the
       message away above the delivery attempt — nothing journaled, no operation
@@ -325,6 +342,7 @@ async function postCommand(url: string, body: unknown): Promise<CommandResult> {
       ...(res.ok && json.held === true ? { held: true as const } : {}),
       ...(delivery ? { delivery } : {}),
       ...(!res.ok ? { error: typeof json.error === "string" ? json.error : undefined } : {}),
+      ...(!res.ok && typeof json.code === "string" ? { code: json.code } : {}),
     };
   } catch {
     return { ok: false, error: "network" };
@@ -517,8 +535,17 @@ export function injectRuntimeContext(options: InjectOptions): Promise<CommandRes
   });
 }
 
-export async function interruptRuntime(conversationId: string, operationId: string): Promise<CommandResult> {
-  let result = await postCommand("/api/conversation-host", { conversationId, action: "interrupt", operationId });
+/** True when an interrupt bound to a turn found another turn running, at
+    admission or when the queue reached it: nothing was stopped. */
+export function interruptFoundTurnMoved(result: CommandResult): boolean {
+  return !result.ok && (result.code === "stale-turn" || result.receipt?.reason === "stale-turn");
+}
+
+/** Stop the conversation's running turn. With `turnId`, only that turn: the
+    server refuses the interrupt once another turn runs (`interruptFoundTurnMoved`). */
+export async function interruptRuntime(conversationId: string, operationId: string, turnId?: string): Promise<CommandResult> {
+  let result = await postCommand("/api/conversation-host", { conversationId, action: "interrupt", operationId,
+    ...(turnId !== undefined ? { turnId } : {}) });
   if (!result.ok) return result;
   // Composer callers keep their pending affordance until the control settles.
   // Read the original operation only; never resend after a lost answer.

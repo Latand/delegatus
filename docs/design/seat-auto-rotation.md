@@ -18,7 +18,9 @@ reset remains a hold when the reading was captured at or after that reset;
 evidence captured before an elapsed reset expires. Older partial readings leave
 quota unknown. Auth and context rotation can consider an unknown account only
 when the allowed pool has no confirmed headroom. Quota
-rotation requires fresh readings for both general windows and usage below 95%.
+rotation requires a fresh weekly reading and usage below 95%. The provider
+leaves the session window out while no session runs, so its absence does not
+disqualify an account; a session window that is reported must be fresh and valid.
 Auth and context rotation use the stage selector's `seat-recovery` policy at
 selection, health continuation and activation: fresh usage below 100% is
 eligible, including 97%, and an unknown primary yields to an allowed fallback
@@ -81,6 +83,77 @@ same key goes back to the Viewer for the canonical project the first answer
 recorded, as does a repeat after an interrupted or unknown outcome. The
 rotation route refuses a key that already names another project's seat
 change. Refusals and finished rotations stay cached.
+
+## After a replacement (#5490)
+
+**The replaced seat writes nothing.** `src/lib/orchestrator/seatAuthority.ts`
+decides it once for MCP and HTTP: the MCP tool policy asks per call, the proxy
+and `workspaceRoute` ask per HTTP mutation. A pending designation gives a
+replaced conversation nothing back until it commits. A store outage makes agent writes
+retryable (`orchestrator_seat_authority_unavailable`). For a damaged row the
+gate checks its conversation and every registry alias. If the ID is gone,
+the gate uses retained seat epochs and predecessor links to identify possible
+former holders. A completely lost revocation with no surviving identity evidence
+still requires repair before authority can be established. The sweep posts a
+repair card naming the stored row, even when the project lost its active seat.
+A successful read after repair closes the card. Each designation saves its
+lineage in the same transaction. Replacing a damaged slot uses its surviving
+identity or the latest designation to revoke the predecessor. A known older
+revocation epoch yields to a newer active epoch across aliases. An unreadable
+epoch still holds the writer. The operator's own session
+is not asked about. What a replaced seat keeps: reads, lessons, its stage
+report, the handoff to the seat that holds its own project now, and the answer
+to the rotation that replaced it, read from the seat record or from its own
+MCP receipt without entering the rotation command again.
+
+**The successor asks before it acts.** Its first prompt arrives before the
+designation commits. `get_orchestrator` with `designation: <request key>`
+answers `committed`, `pending` (with `recheckAfterSeconds` and `giveUpAt`),
+`late`, `abandoned` with a reason, or `unknown`. A successor asks at most 15
+times, a minute apart, and ends its turn on any other answer. A designation
+that commits later wakes it through the tick.
+A pending rotation recorded before this text existed is composed again when no
+launch was ever admitted under its key, with a role table and link format of
+its own. An admitted launch keeps the text its request digest was taken from.
+
+### Late launches (#5500 and #5594)
+
+Keep the admitted launch under its original key. Each tick reconciles its
+receipt before choosing a recipient, even with automatic rotation disabled.
+After 15 minutes from designation the incumbent can receive wakes again and
+the board shows one warning until settlement. A successor dispatched after
+a delay gets its own bounded polling time from admission. It must see
+`committed` before acting.
+
+Draft #5594 fails an automatic launch when its originating tick runs out of
+time. That clock can expire while a host is already starting. Treating the
+timeout as failure could leave a live successor behind and admit another
+launch. Use #5500's receipt-based settlement for both drafts. After wakes
+resume, both manual and automatic replacements wait for an idle predecessor.
+A changed turn or designation defers activation. A superseded epoch cannot
+take the seat. A definitive launch failure leaves the incumbent in charge.
+The original tick retains its work deadline. A later check owns recovery.
+
+If the host died mid-turn and cannot resume, the operator can close a manual
+replacement in the seat panel after the 15-minute wait, once its receipt
+names a materialized successor. Closing records the reason and leaves the
+incumbent seated. The successor sees an abandoned designation. The operator
+can retry with a fresh key. The close checks the pending epoch and request
+key under the seat writer. A concurrent activation can win only while that
+intent remains pending. Automatic replacements and project starts keep their
+own settlement rules. Legatus launch warnings use the Delegatus board.
+
+**Bounds of automatic rotation.** The hour of cooldown follows a failed
+attempt only. After three automatic replacements in a row of seats that did no
+work, context pressure and compaction stop asking for the next one and the
+operator gets one card; the age limit still applies. A launch that outlives its
+request leaves the attempt `pending` until its intent commits or ends. The
+wrap-up message to a busy seat is reconciled with its delivery record: only a
+send proven lost goes out again, under the same key and with the same bytes.
+When that send starts a fresh host for the seat, the check goes on from the
+stored row, so the host recovery record it wrote stays.
+An attempt records the trigger that was in force. One without it was recorded
+by an earlier release and is described by its measured size alone.
 
 ## The requirement
 

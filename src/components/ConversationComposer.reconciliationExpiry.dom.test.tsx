@@ -1682,9 +1682,10 @@ test.each(([["en", "switching-accounts", "receipt.human.switchingAccounts"], ["u
     const form = host.querySelector("textarea")!.closest("form")!;
     flushSync(() => form.dispatchEvent(new dom.Event("submit", { bubbles: true, cancelable: true }) as unknown as Event));
     if (timing === "late") {
-      await until(() => host.textContent?.includes(unconfirmed) === true);
-      /* Both windows closed before the server admitted anything. */
-      expect(host.textContent).toContain(unconfirmed);
+      await until(() => readOutbox(conversationId).some(item => item.deliveryUncertain && item.state === "failed"));
+      /* The message owns recovery while the late receipt is outstanding. */
+      expect(host.querySelector("[data-outbox-progress]")).not.toBeNull();
+      expect(host.textContent).not.toContain(unconfirmed);
     } else {
       await until(() => sends.length === 1);
     }

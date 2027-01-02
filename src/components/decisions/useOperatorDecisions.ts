@@ -19,6 +19,9 @@ export function decisionsUrl(project: string, review?: string): string {
   return `/api/projects/decisions?project=${encodeURIComponent(project)}${review ? `&review=${encodeURIComponent(review)}` : ""}`;
 }
 
+/** The operator's three timer actions on a waiting form. */
+export type TimerAction = "extend" | "cancel" | "restore";
+
 export type DecisionAnswer = Omit<DecidePrototypeInput, "reviewId">;
 
 /**
@@ -124,6 +127,36 @@ export function useOperatorDecisions(project: string, active: boolean, initial?:
     }
   }, [project]);
 
+  /* A timer action keeps the row and its draft: it only replaces the project's list with the server's answer. */
+  const [timing, setTiming] = useState<string | null>(null);
+  const [timerError, setTimerError] = useState<{ reviewId: string; message: string } | null>(null);
+  const timer = useCallback(async (decision: OperatorDecisionView, action: TimerAction): Promise<boolean> => {
+    if (inflight.current.has(decision.id)) return false;
+    inflight.current.add(decision.id);
+    setTiming(decision.id); setTimerError(null);
+    ++sequence.current;
+    try {
+      const response = await fetch("/api/projects/decisions", {
+        method: "POST", headers: { "content-type": "application/json" },
+        body: JSON.stringify({ project: decision.project, reviewId: decision.id, deadline: action }),
+      });
+      const result = await response.json() as OperatorDecisionsRead & { error?: string };
+      if (!response.ok) throw new Error(result.error ?? "the timer could not be changed");
+      ++sequence.current;
+      setState(held => ({ project, failed: false,
+        decisions: project === ALL_DECISIONS
+          ? [...(held.decisions ?? []).filter(row => row.project !== result.project), ...result.decisions.map(row => ({ ...row, project: result.project }))]
+            .sort((a, b) => a.createdAt.localeCompare(b.createdAt))
+          : result.decisions,
+        secretRequests: held.project === project ? held.secretRequests : undefined }));
+      fireTasksChanged();
+      return true;
+    } catch (failure) {
+      setTimerError({ reviewId: decision.id, message: failure instanceof Error ? failure.message : String(failure) });
+      return false;
+    } finally { inflight.current.delete(decision.id); setTiming(null); }
+  }, [project]);
+
   const withdraw = useCallback(async (decision: OperatorDecisionView) => {
     if (inflight.current.has(decision.id)) return;
     inflight.current.add(decision.id);
@@ -157,7 +190,7 @@ export function useOperatorDecisions(project: string, active: boolean, initial?:
     fireTasksChanged();
   };
   const decisions = current.decisions?.filter((decision) => !answering.has(decision.id)).map((decision) => predicted.get(decision.id) ?? decision) ?? null;
-  return { decisions, secretRequests: current.secretRequests, updateSecrets, loaded: current.decisions !== null, failed: current.failed && current.decisions === null, answer, error, refresh, withdraw, withdrawing, withdrawError };
+  return { decisions, secretRequests: current.secretRequests, updateSecrets, loaded: current.decisions !== null, failed: current.failed && current.decisions === null, answer, error, refresh, timer, timing, timerError, withdraw, withdrawing, withdrawError };
 }
 
 /** A decided record as its Retry (the message on its way) or its Revoke (the access refused) leaves it. */
