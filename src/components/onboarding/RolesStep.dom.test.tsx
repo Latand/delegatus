@@ -675,3 +675,25 @@ test("a failed read of an engine the rule would try first holds the rows it coul
   expect(await step.press()).toBe(true);
   expect(puts().flatMap((call) => rowsOf(call.body)).filter((id) => onCodex.some((entry) => entry.id === id))).toEqual([]);
 });
+
+test("a row stored in persistent mode stands at its ordinary effort, and Continue writes only what the person picks", async () => {
+  const astra = { engine: "codex" as const, model: "gpt-6.3-astra", effort: "persistent" };
+  const roles = (await serverCatalog()).roles.map((role) => role.id === "builder" ? { ...role, config: astra } : role);
+  dom.setRoute((url, init) => !url.includes("/api/roles") ? undefined : init?.method === "PUT" ? serverPut(JSON.parse(String(init.body))) : jsonResponse({ roles }));
+  for (const phone of [false, true]) {
+    const { host, press } = await mountStep(accounts(true, true, false), { phone });
+    if (phone) {
+      expect(text(rowOf(host, "builder").querySelector("[data-roles-runtime]"))).toBe("GPT-6.3-Astra · high");
+      await click(host.querySelector("[data-roles-row-toggle='builder']"));
+    }
+    const effort = [...rowOf(host, "builder").querySelectorAll("select")].at(-1)!;
+    expect(effort.value).toBe("high");
+    expect([...effort.options].map((option) => option.value)).toEqual(["low", "medium", "high", "xhigh", "max", "ultra"]);
+    const sent = puts().length;
+    expect(await press()).toBeTrue();
+    expect(puts()).toHaveLength(sent);
+    await act(async () => { effort.value = "medium"; effort.dispatchEvent(new window.Event("change", { bubbles: true })); await settle(); });
+    expect(await press()).toBeTrue();
+    expect(puts().slice(sent).map((call) => (call.body as { overrides: unknown }).overrides)).toEqual([{ builder: { config: { ...astra, effort: "medium" } } }]);
+  }
+});

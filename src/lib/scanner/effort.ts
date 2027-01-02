@@ -2,8 +2,10 @@ import { yieldToRuntime } from "@/lib/cooperative";
 import type { FileEntry } from "../types";
 import { agentRegistry, RegistryReadError } from "../agent/registry";
 import { headRecordsResult, tailRecordsResult } from "./activity";
+import { observedEffortChoice as effortUnlessMode } from "../agent/efforts";
 import { globalCache } from "./caches";
-import { recordValue, recordsValue, stringValue } from "./json";
+import { knownCodexTurn, windowCodexTurn } from "./codexTurnMode";
+import { codexTurnEffort, recordValue, recordsValue, stringValue } from "./json";
 import { readArgv } from "./process";
 
 const effortCache = globalCache<[number, number, string | null]>("effort");
@@ -11,8 +13,8 @@ const effortCache = globalCache<[number, number, string | null]>("effort");
 /** Union of all three CLI scales: codex minimal…ultra, claude low…max, and
     OpenClaw's `--thinking`, which adds `off` at the bottom and `adaptive` —
     a request to let the model choose, which is a recorded setting rather than
-    a rung on the ladder. Copilot adds `none` at the bottom of its own ladder. */
-const TIERS = new Set(["none", "off", "minimal", "low", "medium", "high", "xhigh", "max", "ultra", "adaptive"]);
+    a rung on the ladder. Codex's persistent mode is recorded the same way. Copilot adds `none` at the bottom of its own ladder. */
+const TIERS = new Set(["none", "off", "minimal", "low", "medium", "high", "xhigh", "max", "ultra", "adaptive", "persistent"]);
 
 function normalizeEffort(value: string | null | undefined): string | null {
   const tier = value?.trim().toLowerCase() ?? "";
@@ -21,11 +23,7 @@ function normalizeEffort(value: string | null | undefined): string | null {
 
 function pickEffort(entry: FileEntry, obj: Record<string, unknown>): string | null {
   if (entry.root === "codex-sessions" && obj.type === "turn_context") {
-    const payload = recordValue(obj.payload);
-    const direct = stringValue(payload?.effort);
-    if (direct) return direct;
-    const settings = recordValue(recordValue(payload?.collaboration_mode)?.settings);
-    return stringValue(settings?.reasoning_effort);
+    return codexTurnEffort(obj);
   }
   if (entry.root === "copilot-sessions" && (obj.type === "session.start" || obj.type === "session.model_change")) {
     return stringValue(recordValue(obj.data)?.reasoningEffort);
@@ -84,24 +82,33 @@ export function entryEffortResult(entry: FileEntry): EntryEffortResult {
   const argv = normalizeEffort(argvEffort(entry));
   if (entry.root === "claude-projects" && argv) return { value: argv, complete: true };
   const mtimeMs = entry.mtime * 1000;
+  const codex = entry.root === "codex-sessions";
+  /* The last turn's own effort, when a read past the window found it. It is what ran, also in
+     a turn that ended; whether it may be taken over is asked where it would be. */
+  const found = codex ? normalizeEffort(knownCodexTurn(entry.path, entry.size)?.effort) : null;
+  if (found) return { value: found, complete: true };
   const cached = effortCache.get(entry.path);
   if (cached?.[0] === entry.size && cached[1] === mtimeMs) return { value: cached[2] ?? argv, complete: true };
   let effort: string | null = null;
   const tail = tailRecordsResult(entry.path, entry.size, mtimeMs);
   let complete = tail.complete;
-  for (const obj of tail.records.reverse()) {
-    effort = normalizeEffort(pickEffort(entry, obj));
+  const turn = codex ? windowCodexTurn(tail.records, tail.prefixTruncated) : null;
+  effort = normalizeEffort(turn?.effort);
+  /* A level read from an earlier turn is a fair guess at the last one. Persistent mode is not. */
+  if (!effort) for (const obj of tail.records.reverse()) {
+    effort = effortUnlessMode(normalizeEffort(pickEffort(entry, obj)));
     if (effort) break;
   }
   if (!effort) {
     const head = headRecordsResult(entry.path, entry.size, mtimeMs);
     complete &&= head.complete;
     for (const obj of head.records) {
-      effort = normalizeEffort(pickEffort(entry, obj));
+      effort = effortUnlessMode(normalizeEffort(pickEffort(entry, obj)));
       if (effort) break;
     }
   }
-  if (complete) effortCache.set(entry.path, [entry.size, mtimeMs, effort]);
+  // A guess is not kept: the read that finds the turn may still be under way.
+  if (complete && (!codex || turn?.resolved || !tail.prefixTruncated)) effortCache.set(entry.path, [entry.size, mtimeMs, effort]);
   return { value: effort ?? argv, complete };
 }
 

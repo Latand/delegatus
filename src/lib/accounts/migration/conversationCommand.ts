@@ -1,3 +1,6 @@
+import { readCodexCliVersion } from "@/lib/accounts/codexCliPersistent";
+import { accountsWithoutPersistent, persistentRefusal } from "@/lib/accounts/codexPersistent";
+import { PERSISTENT_EFFORT } from "@/lib/agent/efforts";
 import { agentRegistry } from "@/lib/agent/registry";
 import { listClaudeAccounts } from "@/lib/accounts/claude";
 import { listCodexAccounts } from "@/lib/accounts/codex";
@@ -173,10 +176,21 @@ export async function applyConversationMigration(
       if (!(error instanceof AccountProjectBindingsUnreadableError)) throw error;
       return { status: 409, body: { error: error.message, project } };
     }
+    /* A conversation in persistent mode moves only where the mode runs; an account
+       without it would refuse the next turn however much quota it has. */
+    const effort = source.launchProfile.effort;
+    if (effort === PERSISTENT_EFFORT) await readCodexCliVersion();
+    const withoutMode = conversation.engine === "codex" && effort === PERSISTENT_EFFORT
+      ? accountsWithoutPersistent(accounts, source.launchProfile.model ?? "") : [];
+    const eligible = accounts.filter((account) => !withoutMode.includes(account.id));
+    const permitted = accounts.filter((account) => account.id !== source.accountId && (allowedAccountIds === null || allowedAccountIds.includes(account.id)));
+    if (permitted.length && permitted.every((account) => withoutMode.includes(account.id))) {
+      return { status: 409, body: { error: persistentRefusal(permitted, conversation.engine, source.launchProfile.model, effort)! } };
+    }
     const selection = chooseProjectReseatTarget(
       source.accountId,
       registry.quotaObservations(conversation.engine),
-      accounts,
+      eligible,
       allowedAccountIds,
       Date.now(),
       source.launchProfile.model,

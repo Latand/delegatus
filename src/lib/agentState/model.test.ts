@@ -52,3 +52,15 @@ test("persisted transcript facts accept legacy and versioned summaries while ref
     expect(validAgentFacts(row)).toBe(boundaryVersion === 1 || boundaryVersion === 2);
   }
 });
+
+test("a persistent turn stays working through hours of silence, and its dead process is still found", () => {
+  const f = facts();
+  if (f.turn.determined) f.turn = { ...f.turn, value: { ...f.turn.value, state: "open" } };
+  const later = now + 20 * 3_600_000;
+  expect(evaluateAgentState(f, later)).toMatchObject({ state: "stuck", stuck: true });
+  if (f.activity.determined) f.activity = { ...f.activity, value: { ...f.activity.value, flags: ["persistent"] } };
+  expect(evaluateAgentState(f, later)).toMatchObject({ state: "working", stuck: false });
+  expect(centralIdleEligible(f, later)).toBeFalse();
+  if (f.process.determined) f.process = { ...f.process, value: { ...f.process.value, status: "dead" } };
+  expect(evaluateAgentState(f, later).state).toBe("dead");
+});
