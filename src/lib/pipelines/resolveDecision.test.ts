@@ -804,8 +804,6 @@ for (const writer of ["member", "agent", "editor", "draft", "decision", "legacy 
       expect(launches.length, JSON.stringify([current().state, current().stateDetail, current().cursor])).toBe(1);
       const input = launches[0]!;
       expect(input.promptOrigin).toMatchObject({ kind: "agent", role: "pipeline" });
-      if (writer === "draft") expect(input.promptOrigin?.contributors).toContain("m_member");
-      else expect(input.promptOrigin?.teammateId).toBe(mode === "owner" ? undefined : "m_member");
       // The creator is back on an owner turn when the reservation reads its workspace.
       if (writer === "legacy answer") store.admitConversationMember(manager.conversationId, "m_owner");
       if (decision) expect(input.prompt).toContain("Use Markdown.");
@@ -868,6 +866,8 @@ for (const writer of ["member", "agent", "editor", "draft", "decision", "legacy 
         for (const id of operations) expect(f.journal.operationResult(id)?.receipt).toMatchObject({ status: "failed", reason: "message-author-access-lost" });
         expect(f.host.ledger.writes).toEqual([]);
       }
+      if (writer === "draft") expect(input.promptOrigin?.contributors).toContain("m_member");
+      else expect(input.promptOrigin?.teammateId).toBe(mode === "owner" ? undefined : "m_member");
     } finally {
       resolve.mockRestore();
       if (previousCli === undefined) delete process.env.LLV_CODEX_BINARY; else process.env.LLV_CODEX_BINARY = previousCli;
