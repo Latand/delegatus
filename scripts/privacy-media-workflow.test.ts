@@ -463,6 +463,79 @@ for (const [index, job] of jobs.entries()) {
       if (index === 1) expect(job.steps[resolution]!.if).toBe(job.steps[guard]!.if);
     } finally { rmSync(root, { recursive: true, force: true }); }
   }, 30_000);
+
+  // A pull request that merged a sibling branch before the sibling landed shares
+  // two merge bases with main. Git diffs against the newer of them, so each of
+  // the two takes that place in turn.
+  test(`${names[index]} reads every merge base a pull request shares with main`, () => {
+    const root = mkdtempSync(join(tmpdir(), "privacy-merge-bases-"));
+    try {
+      const env = { ...isolatedEnvironment(join(root, "env"), process.env),
+        GIT_AUTHOR_NAME: "Test", GIT_COMMITTER_NAME: "Test",
+        GIT_AUTHOR_EMAIL: "noreply@example.invalid", GIT_COMMITTER_EMAIL: "noreply@example.invalid" };
+      const guard = step(job, "Refuse mixed privacy repairs");
+      const gate = "scripts/privacy-gate.ts";
+      for (const newest of ["sibling", "main"]) {
+        const trusted = index === 0 ? join(root, newest, "trusted") : join(root, newest);
+        const candidate = join(root, newest, "candidate");
+        mkdirSync(trusted, { recursive: true }); mkdirSync(candidate, { recursive: true });
+        let clock = 1_700_000_000;
+        const git = (...args: string[]) => {
+          const date = `${clock += 60} +0000`;
+          const result = Bun.spawnSync(["git", ...args], { cwd: candidate, stdout: "pipe", stderr: "pipe",
+            env: { ...env, GIT_AUTHOR_DATE: date, GIT_COMMITTER_DATE: date } });
+          expect(result.exitCode, `git ${args.join(" ")}: ${result.stderr}`).toBe(0);
+          return result.stdout.toString().trim();
+        };
+        const commit = (branch: string, files: Record<string, string>) => {
+          git("checkout", "--quiet", branch);
+          for (const [file, text] of Object.entries(files)) {
+            mkdirSync(join(candidate, file, ".."), { recursive: true });
+            writeFileSync(join(candidate, file), text);
+          }
+          git("add", "."); git("commit", "--quiet", "-m", `${branch} change`);
+          return git("rev-parse", "HEAD");
+        };
+        const merge = (branch: string, other: string) => {
+          git("checkout", "--quiet", branch); git("merge", "--quiet", "--no-ff", "--no-edit", other);
+        };
+        git("init", "--quiet", "-b", "main"); git("config", "core.hooksPath", "/dev/null");
+        git("commit", "--quiet", "--allow-empty", "-m", "baseline");
+        commit("main", { [gate]: "// first\n", "src/product.ts": "// first\n" });
+        git("branch", "sibling");
+        const landed: Record<string, string> = {};
+        for (const branch of newest === "sibling" ? ["main", "sibling"] : ["sibling", "main"]) {
+          landed[branch] = commit(branch, branch === "main" ? { [gate]: "// second\n" } : { "src/sibling.ts": "// own\n" });
+        }
+        git("branch", "pull", landed.main!); merge("pull", landed.sibling!);
+        const cases: { branch: string; files: Record<string, string>; refusal?: string }[] = [
+          { branch: "product", files: { "src/product.ts": "// own\n" } },
+          { branch: "repair", files: { [gate]: "// own\n" } },
+          { branch: "revert", files: { [gate]: "// first\n" } },
+          { branch: "revert-mixed", files: { [gate]: "// first\n", "src/product.ts": "// own\n" }, refusal: "separate PR" },
+          { branch: "repair-mixed", files: { [gate]: "// own\n", "src/product.ts": "// own\n" }, refusal: "separate PR" },
+        ];
+        for (const { branch, files } of cases) { git("branch", branch, "pull"); commit(branch, files); }
+        merge("sibling", "main"); merge("main", "sibling");
+        const base = git("rev-parse", "main");
+        // A branch with no history in common has no merge base at all.
+        git("checkout", "--quiet", "--orphan", "unrelated"); git("commit", "--quiet", "-m", "unrelated");
+        for (const { branch, refusal } of [...cases, { branch: "unrelated", refusal: "Unable to compare" }]) {
+          git("checkout", "--quiet", "--detach", branch);
+          if (branch !== "unrelated") {
+            expect(git("merge-base", "--all", base, "HEAD").split("\n").sort()).toEqual(Object.values(landed).sort());
+            expect(git("merge-base", base, "HEAD")).toBe(landed[newest]!);
+          }
+          const result = Bun.spawnSync(["bash", "-e", "-c", guard.run!], {
+            cwd: trusted, env: { ...env, PRIVACY_BASE_SHA: base }, stdout: "pipe", stderr: "pipe",
+          });
+          const label = `${branch}, newest ${newest}: ${result.stderr}`;
+          expect(result.exitCode, label).toBe(refusal ? 1 : 0);
+          if (refusal) expect(result.stderr.toString(), label).toContain(refusal);
+        }
+      }
+    } finally { rmSync(root, { recursive: true, force: true }); }
+  }, 30_000);
 }
 
 const dependabot = Bun.YAML.parse(readFileSync(join(import.meta.dir, "../.github/workflows/dependabot-lockfile.yml"), "utf8")) as {

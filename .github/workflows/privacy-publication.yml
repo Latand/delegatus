@@ -81,16 +81,22 @@ jobs:
           bun -e '
             const { execFileSync } = require("node:child_process");
             const base = process.env.PRIVACY_BASE_SHA ?? "";
-            let diff;
+            const git = (...args) => execFileSync("git", args, { cwd: "../candidate", encoding: "utf8" });
+            const differing = from => git("diff", "--name-only", "--no-renames", "-z", from, "HEAD").split("\0").filter(Boolean);
+            let changed;
             try {
               // Git reads an empty base as HEAD and reports no changes.
               if (!/^[0-9a-f]{40}$/.test(base)) throw new Error("base unavailable");
-              diff = execFileSync("git", ["diff", "--name-only", "--no-renames", "-z", `${base}...HEAD`], { cwd: "../candidate", encoding: "utf8" });
+              // The three-dot diff reads one merge base even when the branches share several.
+              const mergeBases = git("merge-base", "--all", base, "HEAD").split("\n").filter(Boolean);
+              if (mergeBases.length === 0) throw new Error("no merge base");
+              const own = new Set(mergeBases.flatMap(differing));
+              // A file equal to the base branch came from there and is not a change.
+              changed = differing(base).filter(p => own.has(p));
             } catch {
               console.error("::error::Unable to compare the candidate with the pull request base; refusing the privacy workflow.");
               process.exit(1);
             }
-            const changed = diff.split("\0").filter(Boolean);
             const privacy = p => [".github/workflows/privacy-publication.yml", ".github/workflows/privacy-tracker-audit.yml", ".github/workflows/dependabot-lockfile.yml", "src/lib/environmentIsolation.ts"].includes(p)
               || p.startsWith("scripts/privacy-") || p.startsWith("scripts/generate-privacy-") || p.startsWith("src/lib/privacy/");
             if (changed.some(privacy) && changed.some(p => !privacy(p))) {
