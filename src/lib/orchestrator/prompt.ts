@@ -759,7 +759,8 @@ function roleTableRow(role: RoleDefinition): string {
     byRuntime.set(runtime, [...(byRuntime.get(runtime) ?? []), variantParamLabel(variant)]);
   }
   const variants = byRuntime.size ? ` ${[...byRuntime].map(([runtime, labels]) => `${labels.join(", ")}: ${runtime}`).join("; ")}.` : "";
-  return `| ${role.id} | ${role.config.engine} | ${role.config.model} | ${role.config.effort} | ${access} | ${role.description}${variants} |`;
+  const base = configForVariant(role, {});
+  return `| ${role.id} | ${base.engine} | ${base.model} | ${base.effort} | ${access} | ${role.description}${variants} |`;
 }
 
 /** Roles whose prompt text this install replaced (agent-prompt-contract.md

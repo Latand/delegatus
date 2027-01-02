@@ -493,3 +493,13 @@ test("on the phone it is a screen whose lists are sheets of the phone's own hist
   await click(find("[data-start-received]"));
   expect(find("[data-start-received-list]")!.textContent).toContain("Answer in one paragraph.");
 });
+
+test("a draft asked again keeps persistent mode together with the effort it replaced", async () => {
+  const { reopenDraft } = await import("../DraftAgentPane");
+  const key = (id: string, name: string) => `llvDraftPane:${id}:${name}`;
+  sessionStorage.setItem(key("first", "effort"), "persistent");
+  sessionStorage.setItem(key("first", "effortBeforePersistent"), "xhigh");
+  reopenDraft("first", "second", "Again");
+  expect(["effort", "effortBeforePersistent"].map((name) => sessionStorage.getItem(key("second", name)))).toEqual(["persistent", "xhigh"]);
+  expect(sessionStorage.getItem(key("first", "effortBeforePersistent"))).toBeNull();
+});

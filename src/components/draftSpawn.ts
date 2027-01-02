@@ -42,6 +42,8 @@ export interface RecoverableSpawnRequest {
   model: string;
   cwd: string;
   effort: string;
+  /** With persistent mode, the effort it replaced; switching the mode off returns to it. */
+  effortBeforePersistent?: string;
   fast: boolean | null;
   /** A named Codex tier `fast` cannot carry (ultrafast); absent on every other launch. */
   serviceTier?: string;
@@ -162,6 +164,7 @@ export function hasRecoverableRequest(attempt: SpawnAttempt): attempt is SpawnAt
     typeof request.model === "string" &&
     typeof request.cwd === "string" && request.cwd.length > 0 &&
     typeof request.effort === "string" &&
+    (request.effortBeforePersistent === undefined || typeof request.effortBeforePersistent === "string") &&
     (request.fast === null || typeof request.fast === "boolean") &&
     (request.serviceTier === undefined || (typeof request.serviceTier === "string" && /^[a-z][a-z0-9_-]{0,31}$/.test(request.serviceTier))) &&
     typeof request.accountId === "string" &&
@@ -187,6 +190,7 @@ export function spawnRequestBody(attempt: SpawnAttempt & { request: PersistedSpa
     ...(request.model ? { model: request.model } : {}),
     cwd: request.cwd,
     ...(request.effort ? { effort: request.effort } : {}),
+    ...(request.effortBeforePersistent ? { effortBeforePersistent: request.effortBeforePersistent } : {}),
     ...(request.fast === null ? {} : { fast: request.fast }),
     ...(request.serviceTier ? { serviceTier: request.serviceTier } : {}),
     ...(request.accountId ? { accountId: request.accountId } : {}),
@@ -488,6 +492,7 @@ export function provisionalSpawnFile(
        same launch brings the effort, and the label jumps (Light -> High). */
     ...(attempt.request?.model ? { launchModel: attempt.request.model } : {}),
     ...(attempt.request?.effort ? { effort: attempt.request.effort } : {}),
+    ...(attempt.request?.effortBeforePersistent ? { effortBeforePersistent: attempt.request.effortBeforePersistent } : {}),
     ...(typeof attempt.request?.fast === "boolean" ? { fast: attempt.request.fast } : {}),
     ...(attempt.request?.serviceTier ? { fast: true, serviceTier: attempt.request.serviceTier } : {}),
     pendingQuestion: null,

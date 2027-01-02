@@ -1,5 +1,6 @@
 import { withViewerOperation } from "@/lib/viewerLoopMonitor";
 import type { AgentEngine } from "@/lib/agent/cli";
+import { observedEffortChoice } from "@/lib/agent/efforts";
 import crypto from "node:crypto";
 import fs from "node:fs";
 
@@ -453,7 +454,7 @@ async function inventory(
       launchProfile: emptyLaunchProfile({
         cwd: currentProfile?.cwd || entry.cwd || headCwd(entry.path, { maxLines: 40, identity: transcriptIdentity }) || "",
         model: currentProfile?.model ?? entry.launchModel ?? entry.model,
-        effort: currentProfile?.effort ?? entry.effort ?? null,
+        effort: currentProfile?.effort ?? observedEffortChoice(entry.effort),
         fast: currentProfile?.fast ?? null,
         permissionMode: currentProfile?.permissionMode ?? null,
         readOnly: currentProfile?.readOnly ?? null,
@@ -1122,7 +1123,7 @@ export async function advanceConversationMigration(
       if (!current || !source) throw new Error("paid-credit recovery source is unavailable");
       const selection = accountManager.resolveProjectSpawn(engine, {
         project: conversationProjectKey(current.projectOwnership, source.launchProfile),
-        model: source.launchProfile.model, requestedId: migration.targetId, requireCapacity: true,
+        model: source.launchProfile.model, effort: source.launchProfile.effort, requestedId: migration.targetId, requireCapacity: true,
       });
       if (selection.kind !== "available" || selection.account.accountId !== migration.targetId) {
         throw new Error("paid-credit recovery target is no longer admissible");

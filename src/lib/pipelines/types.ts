@@ -407,6 +407,20 @@ export type PipelineRuntimeSeat = {
   engine: FlowEngine; model: string | null; effort: string | null;
   serviceTier: string | null; accountId: string | null;
 };
+/** An effort change of a running Codex attempt that cuts nothing: it waits in the
+    conversation's own queue for the turn to end. Recorded before it is sent, so its outcome
+    is followed across restarts. Only the newest one is kept. */
+export type PipelineTurnEndChange = {
+  /** The conversation operation that carries it. */
+  id: string;
+  requestedAt: string;
+  /** What the running turn was on and what the next one takes. */
+  fromEffort: string | null; toEffort: string;
+  /** The stage's own choice and its resolved effort before this change, put back if it is refused. */
+  stageEffort: string | null; configuredEffort: string | null;
+  phase: "waiting" | "applied" | "failed" | "superseded";
+  settledAt?: string; outcome?: string;
+};
 export type PipelineRuntimeSwitch = {
   id: string; seq: number; requestedAt: string; actor: PauseResumeActor;
   mode: "fork" | "handoff";
@@ -491,6 +505,7 @@ export type PipelineStageAttempt = {
       attempt, never launched, launches again on another account. */
   accountHolds?: PipelineAccountHold[];
   runtimeSwitches?: PipelineRuntimeSwitch[];
+  turnEndChange?: PipelineTurnEndChange;
   /** Monotonic verdict fence survives bounded switch-history retention. */
   runtimeEvidenceSince?: string;
   /** Explicit account policy for the live attempt after an apply-now edit. */
@@ -1792,7 +1807,8 @@ export type PatchPipelineRequest = {
   action: PipelineAction;
   mergeHold?: boolean;
   applyNow?: boolean;
-  /** override-stage applyNow of a tier-only change: `none` lets the running turn finish (Turbo's revert). */
+  /** override-stage applyNow without a cut. `none` lets the running turn finish: Turbo's revert of a
+      tier, and a Codex effort change on the same account (the composer's persistent mode). */
   applyNowCut?: "boundary" | "none";
   /** override-stage: the Turbo episode key; boundary tier changes affect the running attempt only. */
   turbo?: string;

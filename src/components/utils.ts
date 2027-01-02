@@ -1,4 +1,5 @@
-import { effortMeter as meterOf } from "@/lib/agent/efforts";
+import { effortMeter as meterOf, PERSISTENT_EFFORT, shownEffort } from "@/lib/agent/efforts";
+import { effortToken } from "./reasoningTier";
 import { modelDisplayName } from "@/lib/agent/models";
 import { getLocale, translate, type Locale } from "@/lib/i18n";
 import type { FileEntry } from "@/lib/types";
@@ -187,7 +188,7 @@ function hexToHsl(hex: string): [number, number, number] {
     the ramp. Unknown/absent effort returns the plain model tint. */
 export function effortTint(file: FileEntry): ModelTint {
   const baseHex = modelBaseHex(file);
-  const ramp = EFFORT_RAMP[file.effort ?? ""];
+  const ramp = EFFORT_RAMP[shownEffort(file) ?? ""];
   if (!ramp) return tintOf(baseHex);
   const [h, s, l] = hexToHsl(baseHex);
   const clamp = (v: number, lo = 0, hi = 100) => Math.min(hi, Math.max(lo, v));
@@ -200,14 +201,15 @@ export function effortTint(file: FileEntry): ModelTint {
 
 /** Chip tooltip carrying the raw effort value; empty keeps the chip as-is. */
 export function effortTitle(file: FileEntry): string | undefined {
-  return file.effort ? translate(getLocale(), "util.effortTitle", { effort: file.effort }) : undefined;
+  const effort = shownEffort(file);
+  return !effort ? undefined : effort === PERSISTENT_EFFORT ? effortToken(effort) : translate(getLocale(), "util.effortTitle", { effort });
 }
 
 /** Meter reading of the entry's reasoning tier within its own engine+model
     scale: lowest tier = 1 bar, top tier fills all `slots`. Callers hide the
     indicator entirely on level 0. */
 export function effortMeter(file: FileEntry): { level: number; slots: number } {
-  return meterOf(file.engine, file.model, file.effort);
+  return meterOf(file.engine, file.model, shownEffort(file));
 }
 
 /** Engine base tint for UI that has no FileEntry yet (e.g. the spawn dialog). */

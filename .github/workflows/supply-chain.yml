@@ -48,19 +48,17 @@ jobs:
 
       - name: Require a lockfile change with dependency changes
         env:
-          BASE_SHA: ${{ github.event.pull_request.base.sha }}
-          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          BASE_BRANCH: ${{ github.event.pull_request.base.ref || github.event.repository.default_branch }}
         shell: bash
         run: |
           set -euo pipefail
 
           # A dispatched run carries no pull request payload, and the rule still
-          # has to hold for the branch it names against the protected base.
-          if [[ -z "$BASE_SHA" ]]; then
-            git fetch --no-tags --force origin "+refs/heads/${DEFAULT_BRANCH}:refs/remotes/origin/${DEFAULT_BRANCH}"
-            BASE_SHA="$(git merge-base "refs/remotes/origin/${DEFAULT_BRANCH}" HEAD)"
-            export BASE_SHA
-          fi
+          # has to hold for the branch it names against the protected base. The
+          # base commit a pull request payload carries can be an old one, so
+          # both take the merge base with the branch's current tip.
+          git fetch --no-tags --force origin "+refs/heads/${BASE_BRANCH}:refs/remotes/origin/${BASE_BRANCH}"
+          BASE_SHA="$(git merge-base "refs/remotes/origin/${BASE_BRANCH}" HEAD)"
 
           bun scripts/supply-chain-check.ts --base "$BASE_SHA" --lockfile-only
 
