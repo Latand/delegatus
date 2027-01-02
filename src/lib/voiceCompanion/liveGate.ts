@@ -117,6 +117,8 @@ const MODE_CONDITION = new RegExp([END_CONDITION.source,
 const REPORTS = String.raw`(?:say|says|said|told me|goes|call it|calls it|called it|write|writes|wrote|каже|кажуть|сказав|сказала|сказали|говорить|говорять|пише|пишуть|написав|написала|написали|говорит|говорят|сказал|пишет)`;
 /* A clause that only names who said the words beside it, or marks them as an example. */
 const REPORTED = new RegExp(String.raw`^(?:(?:(?:as|як|как) )?(?:\p{L}+ ){0,2}${REPORTS}(?: (?:he|she|they|він|вона|вони|он|она|они))?|(?:in )?quotes?|unquote|(?:for )?example|цитую|цитата|наприклад|скажімо)$`, "u");
+/* A question about what someone said is the operator's own ("Без рук, що він сказав?"). */
+const reported = (clause: string) => !clause.includes("?") && REPORTED.test(clause.replace(/[.,:;!…]+$/u, ""));
 
 /** A missing object or label still belongs to the operator, however long
  * the voice acknowledged it. A completed mention has its object already. */
@@ -125,7 +127,7 @@ function openIntroduction(sentence: string, answered = false): boolean {
   if (sentence.endsWith(":")) return true;
   const stem = sentence.replace(/[.,:;!?…]+$/u, "");
   if (/(?:^|\s)(?:say|says|said|saying|repeat|quote|phrase|called|reads|скажу|сказав|сказала|каже|кажу|повтори|фраза|називається|написано|не|don't|do not|['‘])$/u.test(stem)) return true;
-  if (REPORTED.test(stem)) return true;
+  if (reported(sentence)) return true;
   if (/(?:^|\s)(?:(?:phrase|label|button|name|word|text|title) is|(?:the|these) words|(?:фраза|назва|команда) така)$/u.test(stem)) return true;
   return !answered && !/[.!?]$/u.test(sentence) && (QUOTES.test(stem) || MODE_CONDITION.test(stem) || END_NEGATION.test(stem));
 }
@@ -152,7 +154,7 @@ function answeredBefore(events: readonly Payload[], itemId: string): boolean {
 /** A follow-up can attribute, withdraw or limit the command. Negation or
  * timing inside a separate explanation or request belongs to that sentence. */
 function qualifiesCommand(text: string): boolean {
-  return ATTRIBUTION.test(text) || REPORTED.test(text.replace(/[.,:;!?…]+$/u, "")) || retractsRequest(text)
+  return ATTRIBUTION.test(text) || reported(text) || retractsRequest(text)
     || /^(?:but |але )?(?:only|if|unless|when|once|after|until|before|not|don't|dont|do not|never|тільки|лише|якщо|коли|після|доки|поки|не|ніколи)(?!\p{L})/u.test(text);
 }
 

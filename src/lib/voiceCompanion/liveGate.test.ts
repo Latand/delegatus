@@ -123,6 +123,7 @@ test("hands-free rejects looser conditions and reported or example clauses, and 
     "I have been driving for a while, hands-free.", "Без рук, як справи?", "Без рук, що він сказав?", "Я поїхав, без рук."]) {
     expect(handsFreeRequest([said(text, 1)], 1), text).toBe(true);
   }
+  expect(handsFreeRequest([said("Що він пише?", 1), said("Без рук", 2)], 2)).toBe(true);
   for (const [before, text] of [["Assuming I drive", "hands-free"], ["У разі чого", "без рук"], ["Він говорить", "без рук"]]) {
     expect(handsFreeRequest([said(before, 1), said(text, 2)], 2), before).toBeNull();
   }
