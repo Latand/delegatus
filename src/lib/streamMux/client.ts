@@ -1,5 +1,6 @@
 "use client";
 
+import { ownerReadsWithheld, readTeamAuthority, subscribeTeamAuthority } from "@/components/team/teamClient";
 import { backoffDelayMs } from "../deadline";
 
 import { decodeMuxEvent, MUX_ENDPOINT, MUX_PING_MS, type MuxOp } from "./protocol";
@@ -34,6 +35,7 @@ export interface StreamMuxDeps {
 
 /** The streams of a page, and what the page's lifecycle does to them. */
 export interface StreamMux {
+  setReader(mode: "pending" | "direct" | "shared"): void;
   open(url: string): EventStream;
   /** The page went into the back/forward cache, was unloaded or was frozen: its connection is let go. */
   suspend(): void;
@@ -76,6 +78,7 @@ export function createStreamMux(deps: StreamMuxDeps): StreamMux {
   let probing = false;
   let direct = false;
   let suspended = false;
+  let awaitingReader = false;
   let nextChannel = 0;
   let outbox: MuxOp[] = [];
   let sending = false;
@@ -310,7 +313,7 @@ export function createStreamMux(deps: StreamMuxDeps): StreamMux {
   /** Brings the connection up for the streams that wait for it: at once the first time, after a growing
       pause once it has failed, so a reader that reopens its stream from the error cannot spin. */
   function scheduleConnect(): void {
-    if (direct || suspended || physical || reconnectTimer !== null || channels.size === 0) return;
+    if (direct || suspended || awaitingReader || physical || reconnectTimer !== null || channels.size === 0) return;
     if (failures === 0) {
       connect();
       return;
@@ -347,7 +350,7 @@ export function createStreamMux(deps: StreamMuxDeps): StreamMux {
       status = 0;
     }
     probing = false;
-    if (direct || ready) return;
+    if (direct || ready || awaitingReader) return;
     if (status === 404 || status === 401 || status === 403) goDirect();
   }
 
@@ -400,6 +403,17 @@ export function createStreamMux(deps: StreamMuxDeps): StreamMux {
   return {
     suspend,
     resume,
+    setReader(mode) {
+      awaitingReader = mode === "pending";
+      if (mode === "direct") goDirect();
+      else if (awaitingReader || direct) {
+        direct = false;
+        reconnectTimer = clear(reconnectTimer);
+        drop();
+        for (const channel of channels.values()) channel.release();
+      }
+      scheduleConnect();
+    },
     open(url) {
       const channel = new Channel(String(++nextChannel), url);
       channels.set(channel.id, channel);
@@ -466,8 +480,23 @@ function multiplexed(): boolean {
   return document.querySelector('meta[name="llv-stream-mux"][content="1"]') !== null;
 }
 
+/** Queue channels while /api/team is pending. Repeated confirmations of
+ * the same reader must preserve the mux's own direct fallback. */
+export function followReader(mux: Pick<StreamMux, "setReader">): () => void {
+  let previous: string | undefined;
+  const update = () => {
+    const { view, signInRequired } = readTeamAuthority();
+    const mode = !view || signInRequired ? "pending" : ownerReadsWithheld() ? "direct" : "shared";
+    if (mode !== previous) mux.setReader(mode);
+    previous = mode;
+  };
+  update();
+  return subscribeTeamAuthority(update);
+}
+
 /** A server-sent event stream of this app: `new EventSource(url)` to its reader, whatever carries it. */
 export function openEventStream(url: string): EventStream {
+  // The mux control route is owner-only. Each direct channel checks its own scope.
   if (!multiplexed()) return new EventSource(url) as unknown as EventStream;
   if (!shared) {
     shared = createStreamMux({
@@ -478,6 +507,7 @@ export function openEventStream(url: string): EventStream {
       randomId: randomConnectionId,
       resumed: streamsResumed,
     });
+    followReader(shared);
     followPageLifecycle(shared, window, document);
   }
   return shared.open(url);

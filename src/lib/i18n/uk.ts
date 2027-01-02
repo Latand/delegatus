@@ -4945,6 +4945,10 @@ export const uk: Record<keyof typeof en, Message> = {
   "orchPanel.restoreIncumbent": "Повернути поточний мандат",
   "orchPanel.cwdInherited": "Наступник продовжить у {cwd}",
 
+  "orchPanel.noAccount": "Для цього двигуна немає доступного облікового запису зі списку проєкту. Увійдіть в обліковий запис, додайте його до проєкту або змініть двигун.",
+  "orchPanel.outsideAccount": "Ви вибрали обліковий запис поза списком проєкту. Оркестратор працюватиме з цим обліковим записом.",
+  "viewer.noProjectAccess": "У вас немає доступу до цього проєкту чи розмови.",
+  "viewer.backToOverview": "До огляду",
   "orchMobile.create": "Створити оркестратора",
   "orchMobile.unreadable": "не читається",
   "orchMobile.rowCreateAria": "Створити оркестратора для цього проєкту",

@@ -1,5 +1,7 @@
 import type { OrchestratorSeat } from "./seats";
 
+export const NO_PROJECT_ACCOUNT = "No account from this project's list is available for this engine. Sign in, add an account to the project or change engines.";
+
 /** A terminal failure remains in history even after its banner is obsolete. */
 export interface SeatFailureRecord {
   error: string;

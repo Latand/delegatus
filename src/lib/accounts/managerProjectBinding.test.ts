@@ -521,6 +521,13 @@ test("the incumbent fallback reaches the health check and remains excluded from 
   expect((refused as { accountIds?: string[] }).accountIds).toContain(claudeReserved);
   await expect(resolveHealthySpawnAccount("claude", claudeSpare, ATLAS, null, undefined, "seat-recovery", claudeSpare))
     .rejects.toThrow(`allowed claude accounts: ${claudeReserved}`);
+  // A replacement whose own account left the list names nobody. Its refusal
+  // gives the project's list and no account outside it.
+  const unnamed = await resolveHealthySpawnAccount("claude", undefined, ATLAS, null, undefined, "seat-recovery")
+    .then(() => null, (error: unknown) => error as Error);
+  expect(unnamed?.name).toBe("ProjectAccountRefusedError");
+  expect(unnamed?.message).toContain(`(allowed claude accounts: ${claudeReserved})`);
+  expect(unnamed?.message).not.toContain(claudeSpare);
 });
 
 test("a damaged binding record refuses the AUTOMATIC pick and stands out of an explicit choice's way", async () => {

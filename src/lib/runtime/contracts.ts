@@ -808,6 +808,7 @@ export interface ScopedEntity<T> {
 }
 
 export interface RuntimeSnapshot {
+  workspaceCursor?: string;
   schemaVersion: number;
   snapshotSeq: number;
   retentionFloorSeq: number;
@@ -1263,6 +1264,9 @@ export interface RuntimeReplay {
   floorSeq: number;
   events: RuntimeEvent[];
 }
+
+export const RUNTIME_SNAPSHOT_INACTIVE_SESSION_LIMIT = 128;
+export type SessionHead = Pick<RuntimeSession, "conversationId" | "revision"> & { inactive: number };
 
 export interface RuntimeSocketRequest {
   /** Opt in to serial reuse; older listeners close after the answer. */

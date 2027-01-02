@@ -16,7 +16,7 @@ type Scope = ReturnType<typeof workspaceScope>;
 type AfterResponse = (work: () => Promise<void>) => void;
 /** A member's body, held only as gzip: about a fifth of it, and what nearly
     every reader is sent. A caller that takes no gzip has it inflated. */
-type Entry = { sourceEtag: string; etag: string; gzip: Uint8Array };
+type Entry = { sourceEtag: string; etag: string; gzip: Uint8Array; warning: string | null; stale: boolean; refreshing?: boolean };
 const inflate = promisify(gunzip);
 const nextTurn = () => new Promise<void>(resolve => { setImmediate(resolve); });
 const MAX_ENTRIES = 16;
@@ -39,9 +39,26 @@ export function filesAuthorityFor(scope: Scope | null): string {
 
 const unavailable = () => Response.json({ error: "board unavailable" }, { status: 503 });
 
-/** One bounded cache per route module. Its key includes the freshly verified
- * authority; a validator from another scope never certifies this response. */
+/** Each authenticated member has an independent LRU, released after five idle minutes. */
 export function createWorkspaceFilesResponder(
+  sourceResponse: (request: Request, after: AfterResponse) => Promise<Response>,
+  refresh: (request: Request) => Scope | null,
+) {
+  const members = new Map<string, { respond: ReturnType<typeof memberResponder>; idle: NodeJS.Timeout }>();
+  return (request: Request, scope: Scope, after: AfterResponse) => {
+    const id = scope.memberId;
+    let member = members.get(id);
+    if (!member) {
+      const idle = setTimeout(() => members.delete(id), 300_000);
+      idle.unref();
+      member = { respond: memberResponder(sourceResponse, refresh), idle };
+      members.set(id, member);
+    } else member.idle.refresh();
+    return member.respond(request, scope, after);
+  };
+}
+
+function memberResponder(
   sourceResponse: (request: Request, after: AfterResponse) => Promise<Response>,
   refresh: (request: Request) => Scope | null,
 ) {
@@ -50,11 +67,7 @@ export function createWorkspaceFilesResponder(
   const building = new Map<string, Promise<Entry | null>>();
   let retainedBytes = 0;
   const signature = (scope: Scope | null) => JSON.stringify(scope && [scope.memberId, scope.owner, scope.projectFilter]);
-  return async (request: Request, scope: Scope, after: AfterResponse): Promise<Response> => {
-    const authority = signature(scope);
-    const key = JSON.stringify([request.url, authority]);
-    const cached = cache.get(key);
-    if (cached) { cache.delete(key); cache.set(key, cached); }
+  async function load(request: Request, after: AfterResponse, key: string, authority: string, cached?: Entry, signal = request.signal): Promise<Entry | Response> {
     const headers = new Headers(request.headers);
     // Operator deltas and board encodings cannot be projected as member JSON.
     for (const name of [...headers.keys()]) {
@@ -62,7 +75,10 @@ export function createWorkspaceFilesResponder(
         && !/^x-llv-files-(?:revision|generation)$/i.test(name)) headers.delete(name);
     }
     if (cached) headers.set("if-none-match", cached.sourceEtag);
-    const source = await sourceResponse(new Request(request.url, { headers, signal: request.signal }), after);
+    const source = await sourceResponse(new Request(request.url, { headers, signal }), after);
+    const reported = source.headers.get("x-llv-files-warning");
+    const warning = reported === "memory-cap" || reported === "time-cap" ? reported : null;
+    const stale = Boolean(warning && source.headers.get("x-llv-files-cache") === "stale");
     let entry = cached;
     if (source.status === 200) {
       const sourceEtag = source.headers.get("etag") ?? "";
@@ -73,16 +89,18 @@ export function createWorkspaceFilesResponder(
           // Each step below takes tens of milliseconds on a full board, so each gets its own turn.
           await nextTurn();
           const latest = refresh(request);
-          if (!latest || signature(latest) !== authority) return null;
+          if (signal.aborted || !latest || signature(latest) !== authority) return null;
           const text = JSON.stringify(workspaceFiles(latest, data));
           await nextTurn();
           const bytes = new TextEncoder().encode(text);
           const etag = `"${createHash("sha256").update(authority).update(bytes).digest("hex")}"`;
           // Compression runs on the zlib pool, once for every reader of this body.
-          const made = { sourceEtag, etag, gzip: etag === cached?.etag ? cached.gzip : await gzipBody(bytes) };
+          const made = { sourceEtag, etag, warning, stale, gzip: etag === cached?.etag ? cached.gzip : await gzipBody(bytes) };
+          if (signal.aborted || signature(refresh(request)) !== authority) return null;
           // Another request may have replaced or evicted our starting entry
           // while this one was pending. Account only for what is held now.
           const previous = cache.get(key);
+          if (previous && previous !== cached) return previous;
           if (previous) { cache.delete(key); retainedBytes -= previous.gzip.byteLength; }
           // An oversized response is served once without retaining it.
           if (sourceEtag && made.gzip.byteLength <= MAX_BYTES) {
@@ -115,23 +133,52 @@ export function createWorkspaceFilesResponder(
       await source.body?.cancel();
       return unavailable();
     }
-    if (!entry || signature(refresh(request)) !== authority) return workspaceDenied();
+    if (!entry) return unavailable();
+    if (entry === cached) Object.assign(entry, { warning, stale });
+    return entry;
+  }
+
+  return async (request: Request, scope: Scope, after: AfterResponse): Promise<Response> => {
+    const authority = signature(scope);
+    const params = new URL(request.url).searchParams;
+    const key = JSON.stringify([authority, params.get("view") === "summary",
+      params.get("project")?.trim() || "", params.get("path")?.trim() || ""]);
+    const cached = cache.get(key);
+    if (cached) cache.touch(key);
+    // A hit always has the same cost, even when the source has changed.
+    // Only a subsequent poll can observe the completed projection.
+    let entry: Entry;
+    if (cached) {
+      entry = cached;
+      after(async () => {
+        if (cached.refreshing || cache.get(key) !== cached) return;
+        cached.refreshing = true;
+        try {
+          if (signature(refresh(request)) !== authority) return;
+          // The original connection can be gone by the time Next runs after().
+          await load(request, after, key, authority, cached, AbortSignal.timeout(4_000));
+        } catch {
+          // Keep the last good body. The next poll retries the refresh.
+        } finally {
+          cached.refreshing = false;
+        }
+      });
+    } else {
+      const loaded = await load(request, after, key, authority, cached);
+      if (loaded instanceof Response) return loaded;
+      entry = loaded;
+    }
+    if (signature(refresh(request)) !== authority) return workspaceDenied();
     const responseHeaders = new Headers({
       "cache-control": "private, no-cache",
       "content-type": "application/json",
       vary: "cookie, authorization, accept-encoding",
       etag: entry.etag,
     });
-    for (const name of ["x-llv-files-generation", "x-llv-files-target-generation", "x-llv-files-built"]) {
-      const value = source.headers.get(name);
-      if (value) responseHeaders.set(name, value);
-    }
-    // Only the two known cap names and cache states pass; nothing else from the
-    // scanner's diagnostics reaches a member's response.
-    const reported = source.headers.get("x-llv-files-warning");
-    const warning = reported === "memory-cap" || reported === "time-cap" ? reported : null;
-    if (warning) responseHeaders.set("x-llv-files-warning", warning);
-    if (warning && source.headers.get("x-llv-files-cache") === "stale") responseHeaders.set("x-llv-files-cache", "stale");
+    // Only the projected ETag validates this board. Installation generation
+    // and build counters can advance for changes outside the workspace.
+    if (entry.warning) responseHeaders.set("x-llv-files-warning", entry.warning);
+    if (entry.stale) responseHeaders.set("x-llv-files-cache", "stale");
     if (request.headers.get("if-none-match") === entry.etag) return new Response(null, { status: 304, headers: responseHeaders });
     const { gzip } = entry;
     const plain = acceptsGzip(request) ? null : await inflate(gzip);

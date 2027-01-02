@@ -1,3 +1,4 @@
+import { soloReader } from "@/test-helpers/soloReader";
 import { afterAll, beforeEach, expect, test } from "bun:test";
 import { act } from "react";
 import { createRoot } from "react-dom/client";
@@ -12,6 +13,7 @@ import { pressedView, rolePanelAnswer } from "./rolePanel.fixture";
 /* How the window reads: bounded pages, one at a time per project, over a
    server that holds a reading until the test lets it go. */
 
+soloReader();
 const dom = new Window({ url: "http://localhost/" });
 /** Lines that wait to come into view; `scroll` brings all of them there. */
 const waiting = new Set<() => void>();

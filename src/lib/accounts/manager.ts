@@ -239,7 +239,10 @@ export async function resolveHealthySpawnAccount(
       (allowed === null || allowed.has(account.id)) && "credentialState" in account && account.credentialState === "unknown")) {
       throw new ClaudeCredentialUnavailableError();
     }
-    throw new ProjectAccountRefusedError(automatic, engine, project, appliedTier ? `serviceTier ${appliedTier} is offered by: ${labels}` : undefined);
+    /* A seat's automatic pool leaves fallback accounts out. When that empties
+       it, the refusal still names the list the project has. */
+    const refusal = ranking && allowedAccountIds && !automatic.allowedAccountIds.length ? { ...automatic, allowedAccountIds } : automatic;
+    throw new ProjectAccountRefusedError(refusal, engine, project, appliedTier ? `serviceTier ${appliedTier} is offered by: ${labels}` : undefined);
   }
   if (named !== null) {
     const pinned = selectProjectAccount({ ...selectionInput, requestedId: named, requestedChoice: "explicit", incumbentId });

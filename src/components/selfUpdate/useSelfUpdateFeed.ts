@@ -46,7 +46,7 @@ export const DRAIN_DECISION_EVENT = "llv:auto-drain-decision";
 
 /** `work: false` leaves out the work in progress, which only the dialog
     shows: a background reader then never starts the reading of it. */
-export function useSelfUpdateFeed(readOnly = false, work = true): Feed {
+export function useSelfUpdateFeed(readOnly = false, work = true, enabled = true): Feed {
   const [snapshot, setSnapshot] = useState<Snapshot | null>(null);
   const [live, setLive] = useState<Live>("connecting");
   const [offline, setOffline] = useState(false);
@@ -75,6 +75,7 @@ export function useSelfUpdateFeed(readOnly = false, work = true): Feed {
   }, [current]);
 
   useEffect(() => {
+    if (!enabled) return;
     closed.current = false;
     const query = [readOnly ? "readOnly=1" : "", work ? "" : "work=0"].filter(Boolean).join("&");
     const suffix = query ? `?${query}` : "";
@@ -160,7 +161,7 @@ export function useSelfUpdateFeed(readOnly = false, work = true): Feed {
       source.current = null;
       stopPolling();
     };
-  }, [accept, current, readOnly, work]);
+  }, [accept, current, readOnly, work, enabled]);
 
   return { snapshot, live, offline, failure, accept };
 }

@@ -1,3 +1,4 @@
+import { soloReader } from "@/test-helpers/soloReader";
 import { afterEach, expect, test } from "bun:test";
 import { Window } from "happy-dom";
 import { act } from "react";
@@ -12,6 +13,7 @@ import { MemoryPanel, MemoryReadingProvider, MemoryStateWord } from "./MemoryPag
 /* Shared memory's page of the header menu, over a stub of the product's own
    endpoint. A missing key opens «Keys» on the OpenRouter key. */
 
+soloReader();
 const dom = new Window();
 Object.assign(globalThis, { window: dom, document: dom.document, navigator: dom.navigator,
   localStorage: dom.localStorage, Node: dom.Node, HTMLElement: dom.HTMLElement, HTMLInputElement: dom.HTMLInputElement, Event: dom.Event, CustomEvent: dom.CustomEvent });

@@ -1,5 +1,6 @@
 "use client";
 
+import { SeatAccountWarning, useSeatLaunchDraft } from "@/components/orchestrator/seatAccount";
 import { Bot, ChevronDown, ChevronLeft, ChevronRight, ChevronUp, LoaderCircle, LogIn, Maximize2, PanelLeft, PanelTop, RefreshCw, RotateCcw, ScrollText, TriangleAlert, X } from "lucide-react";
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 
@@ -7,7 +8,6 @@ import {
   AgentLaunchControls,
   launchEngineLabel,
   openLaunchSignIn,
-  useAgentLaunchDraft,
   useLaunchAccountCatalog,
   useLaunchReadiness,
   type LaunchAccountCatalog,
@@ -270,7 +270,7 @@ export function OrchestratorPanel({
   const catalog = useLaunchAccountCatalog();
   const draftStorage = useMemo(() => flowStorage("Draft", project), [project]);
   const rotateStorage = useMemo(() => flowStorage("Rotate", project), [project]);
-  const launch = useAgentLaunchDraft({
+  const launch = useSeatLaunchDraft(project, {
     storage: draftStorage,
     catalog,
     initialEngine: ORCHESTRATOR_SPAWN_CONFIG.engine,
@@ -478,6 +478,7 @@ export function OrchestratorPanel({
       seat command then completes that intent with ITS original mandate, so the
       text sent here cannot become a second variant. */
   const confirmCreate = (replayRequestId?: string | null) => {
+    if (!replayRequestId && (launch.accountPending || launch.accountMissing)) return;
     /* Trim ASKS whether there is a mandate at all. It never ANSWERS with one:
        what the textarea holds is what the orchestrator is sent, byte for byte,
        blank lines and all (PRD #976 decision 3). */
@@ -494,7 +495,7 @@ export function OrchestratorPanel({
         ...(launch.model ? { model: launch.model } : {}),
         ...effortBody(launch.effort, launch.effortBeforePersistent),
         ...speedBody(launch.engine, launch.speed),
-        ...(launch.launchAccountId ? { accountId: launch.launchAccountId } : {}),
+        ...(launch.launchAccountId ? { accountId: launch.launchAccountId, outsideAccountId: launch.outsideAccountId } : {}),
         /* The project's own root, resolved by the shell — the operator never
            types a directory for their own project's orchestrator. Absent, the
            seat route resolves the project's newest checkout itself. */
@@ -1048,7 +1049,7 @@ function RotateDraft({
     effort: incumbent?.effort === PERSISTENT_EFFORT ? "" : incumbent?.effort ?? "",
     accountId: incumbent?.accountId ?? "",
   };
-  const launch = useAgentLaunchDraft({
+  const launch = useSeatLaunchDraft(project, {
     storage: {
       read: (name) => readField("Rotate", project, name) || (inherited[name] ?? ""),
       write: (name, value) => writeField("Rotate", project, name, value),
@@ -1080,7 +1081,7 @@ function RotateDraft({
         ...(launch.model ? { model: launch.model } : {}),
         ...effortBody(launch.effort, launch.effortBeforePersistent),
         ...speedBody(launch.engine, launch.speed),
-        ...(launch.launchAccountId ? { accountId: launch.launchAccountId } : {}),
+        ...(launch.launchAccountId ? { accountId: launch.launchAccountId, outsideAccountId: launch.outsideAccountId } : {}),
       },
       launch: { draft: launch, cwd: cwd ?? "", firstMessage: mandate },
     });
@@ -1153,7 +1154,7 @@ function OrchestratorDraft({
   submitting: boolean;
   projectName: string;
   cwd?: string;
-  launch: ReturnType<typeof useAgentLaunchDraft>;
+  launch: ReturnType<typeof useSeatLaunchDraft>;
   onMandate: (value: string) => void;
   onRestore: () => void;
   onKeepIncumbent?: () => void;
@@ -1271,6 +1272,7 @@ function OrchestratorDraft({
         ) : (
           <RunsOnRow draft={launch} disabled={submitting} cwd={cwd} revealRef={launchChoices} />
         )}
+        <SeatAccountWarning draft={launch} />
 
         {/* The incumbent's own text, on offer over a stale default (#1452), and
             the way back to that default once it was chosen. Said above the
@@ -1395,7 +1397,7 @@ function OrchestratorDraft({
           <button
             type="submit"
             data-orchestrator-confirm
-            disabled={submitting}
+            disabled={submitting || launch.accountPending || launch.accountMissing}
             className="inline-flex h-9 min-w-0 flex-1 items-center justify-center gap-1.5 rounded-control border border-brand bg-brand px-3 text-body font-semibold text-on-brand shadow-1 hover:opacity-90 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/40 disabled:opacity-60"
           >
             {submitting

@@ -1625,7 +1625,7 @@ const mergeSetting = { enabled: true };
 const bridgeSetting = { enabled: new URLSearchParams(location.search).get("bridge") !== "off" };
 window.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
   const url = new URL(String(input), location.origin);
-  if ((firstLinks || WALK_MARKER) && url.pathname === "/api/team") return Response.json({ mode: "solo", me: null, members: [] });
+  if (!WORKSPACES && url.pathname === "/api/team") return Response.json(COLD_SOLO_VIEW);
   // The driver supplies the real server projection for the liveness case, and the task summary case's records.
   // `cold-summary`: a recorded board summary, served by the driver (docs/design/board-cold-load-summary.md).
   // The board's read waits for the driver's release, so it starts on the throttled network.

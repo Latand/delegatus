@@ -1,3 +1,4 @@
+import { soloReader } from "@/test-helpers/soloReader";
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { Window } from "happy-dom";
 import { act } from "react";
@@ -16,6 +17,7 @@ import type { FileEntry, ProjectCatalogEntry } from "@/lib/types";
  * is shown where it was asked.
  */
 
+soloReader();
 const dom = new Window({ url: "http://localhost/", width: 1440, height: 900 });
 installActEnv();
 const matchMediaStub = (query: string) => ({

@@ -96,7 +96,7 @@ import { diffBoard } from "@/lib/boardDelta";
 import { RUNTIME_PLANE_ABSENT } from "@/lib/runtime/flags";
 import { prototypeReviewSummary, prototypeRoundsSuperseded } from "@/lib/prototypeReview/model";
 import type { PrototypeAnswer, PrototypeQuestion, PrototypeDeliveryPhase, PrototypeDeliveryState, PrototypeMediaView, PrototypeReviewSummary, PrototypeRoundView } from "@/lib/prototypeReview/types";
-import { fireTasksChanged } from "@/components/tasks/taskApi";
+import { createTask, fireTasksChanged, updateTask } from "@/components/tasks/taskApi";
 import type { BoardTask, TaskStatus } from "@/lib/tasks/types";
 import { TaskSpendMarks } from "./TaskSpend";
 import type { TaskSpendAccount, TaskSpendProvider, TaskSpendSummary } from "@/lib/activity/taskLimitSpendTypes";
@@ -138,6 +138,14 @@ import { readObstacles } from "@/components/soundCaptionPlacement";
  */
 
 const SCENARIO = new URLSearchParams(location.search).get("scenario");
+const liveBoard = SCENARIO === "workspace-live" ? { requests: [] as string[], createTask, updateTask,
+  connection: () => getRuntimeBus().getState().connection } : null;
+if (liveBoard) {
+  Object.assign(window, { liveBoard });
+  if (new URLSearchParams(location.search).has("mux")) {
+    document.head.append(Object.assign(document.createElement("meta"), { name: "llv-stream-mux", content: "1" }));
+  }
+}
 const PERSISTENT_PARAM = new URLSearchParams(location.search).get("persistent");
 const COMPOSER_ISOLATION = SCENARIO === "composer-isolation";
 const PROJECT_DERIVATION = SCENARIO === "project-derivation" || COMPOSER_ISOLATION;
@@ -3774,6 +3782,7 @@ if (PROJECT_DERIVATION) Object.assign(window, {
 class QuietEventSource {
   onerror: ((event: Event) => void) | null = null;
   constructor(url: string | URL) {
+    liveBoard?.requests.push(String(url));
     if (String(url).startsWith("/api/logs/stream")) setTimeout(() => this.onerror?.(new Event("error")), 0);
   }
   addEventListener() {}
@@ -3794,7 +3803,7 @@ class StreamEventSource extends QuietEventSource {
       // The real runtime route sends a named heartbeat every 15 seconds while
       // quiet. A slow CPU-throttled mount can outlast the client's 20-second
       // watchdog before the driver starts streaming its measured events.
-      if (PROJECT_DERIVATION) this.heartbeatTimer = window.setInterval(() => {
+      if (PROJECT_DERIVATION || liveBoard) this.heartbeatTimer = window.setInterval(() => {
         for (const listener of this.heartbeats) listener({ data: "{}" });
       }, 15_000);
     }
@@ -5085,6 +5094,21 @@ window.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
     if (answer) return answer;
   }
   const url = new URL(String(input), location.origin);
+  if (liveBoard) {
+    liveBoard.requests.push(url.pathname + url.search);
+    if (["/api/files", "/api/team", "/api/team/workspaces"].includes(url.pathname)
+      || (url.pathname.startsWith("/api/tasks") && ["POST", "PATCH"].includes(init?.method ?? ""))) return serverFetch(input, init);
+  }
+  const pool = (ORCH_FIRST || SEAT_HEAD) && SPEED_PARAMS_FETCH.get("pool");
+  if (pool && url.pathname === "/api/files" && (init?.method === "HEAD" || url.searchParams.has("path")) && pool === "denied") return new Response(null, { status: 403, headers: { "x-llv-workspace-error": "workspace_forbidden" } });
+  if (pool && url.pathname === "/api/accounts") {
+    const accounts = [{ id: "primary", label: "Account A" }, { id: "spare", label: "Account B", authPresent: !pool.endsWith("login") }];
+    return json({ claude: { active: "primary", accounts }, codex: { active: "primary", accounts } });
+  }
+  if (pool && url.pathname === "/api/account-project-bindings") {
+    const policy = { restricted: true, allowed: [{ accountId: pool === "missing" ? "absent" : "spare" }] };
+    return json({ engines: { claude: policy, codex: policy } });
+  }
   if (url.pathname === "/api/activity/year" || url.href === "http://127.0.0.1:8898/api/ready") return serverFetch(input, init);
   if (CLOUD_PAIR && (url.pathname === "/api/logs" || url.pathname.endsWith("/transcript"))) return serverFetch(input, init);
   if (SCENARIO === "accepted-creation" && (url.pathname.startsWith("/api/pipelines") || url.pathname.startsWith("/fixture/")
@@ -6376,6 +6400,7 @@ window.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
       staleSince: null,
     });
   }
+  if (url.pathname === "/api/team") return json({ mode: "solo", me: null, members: [] });
   return json({}, 404);
 }) as typeof fetch;
 

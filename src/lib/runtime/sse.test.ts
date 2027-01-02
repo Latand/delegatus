@@ -2,6 +2,7 @@ import { expect, test } from "bun:test";
 
 import type { RuntimeHostClient } from "./client";
 import { runtimeScope, type RuntimeEvent } from "./contracts";
+import { filesRevisionEvent } from "./filesRevision";
 import { runtimeCursor, runtimeEventStream } from "./sse";
 
 function event(seq: number): RuntimeEvent {
@@ -143,13 +144,15 @@ test("SSE omits refused events while advancing the replay cursor past them", asy
     },
   } as unknown as RuntimeHostClient;
   const abort = new AbortController();
-  const reader = runtimeEventStream(client, 0, abort.signal, () => row => row.seq !== 2).getReader();
+  const reader = runtimeEventStream(client, 0, abort.signal, () => row => row.seq !== 2, async () => 0).getReader();
   try {
+    expect(new TextDecoder().decode((await reader.read()).value)).toContain('"publishedSeq":0');
     const first = new TextDecoder().decode((await reader.read()).value);
     expect(first).toContain("id: 1\n");
     expect(first).not.toContain("id: 2\n");
-    expect(first).toContain("id: 3\n");
-    expect(new TextDecoder().decode((await reader.read()).value)).toContain("id: 4\n");
+    expect(new TextDecoder().decode((await reader.read()).value)).toContain("id: 2\n");
+    expect(first).not.toContain("id: 3\n");
+    expect(new TextDecoder().decode((await reader.read()).value)).toContain("id: 3\n");
     expect(afters).toEqual([0, 3]);
   } finally { abort.abort(); await reader.cancel(); }
 });
@@ -164,6 +167,7 @@ test("SSE verifies authority once per replay batch after the host wait", async (
     waits++;
     await Promise.resolve();
     if (waits === 2) live = false;
+    if (waits > 2) return { reset: false, floorSeq: 0, events: [] };
     return { reset: false, floorSeq: 0, events: [event(waits * 2 - 1), event(waits * 2)] };
   } } as unknown as RuntimeHostClient;
   const reader = runtimeEventStream(client, 0, abort.signal, () => { scopes++; const admitted = live; return () => admitted; }).getReader();
@@ -172,7 +176,58 @@ test("SSE verifies authority once per replay batch after the host wait", async (
     const second = new TextDecoder().decode((await reader.read()).value);
     expect(first).toContain("id: 1");
     expect(first).toContain("id: 2");
-    expect(second).not.toContain("data:");
+    expect(second).toContain('"publishedSeq":2');
+    expect(second).not.toContain("id:");
     expect(scopes).toBe(2);
   } finally { abort.abort(); await reader.cancel(); }
+});
+
+test("scoped SSE sends identical bytes across hidden journal writes and a retention advance", async () => {
+  async function frames(hidden: number) {
+    const rows = [event(1), ...Array.from({ length: hidden }, (_, i) => ({ ...event(i + 2), ...filesRevisionEvent(i) })),
+      { ...event(2), seq: 2 + hidden }];
+    let reset = hidden > 0;
+    const client = { waitEvents: async (cursor: number) => {
+      if (reset) {
+        reset = false;
+        return { reset: true, floorSeq: 900, events: [] };
+      }
+      return { reset: false, floorSeq: 0, events: rows.slice(cursor, cursor + 128) };
+    } } as unknown as RuntimeHostClient;
+    const reader = runtimeEventStream(client, 0, new AbortController().signal,
+      () => row => row.scope.type === "session", async () => 0).getReader();
+    try {
+      const read = async () => new TextDecoder().decode((await reader.read()).value);
+      expect(await read()).toContain('"publishedSeq":0');
+      return [await read(), await read(), await read()];
+    } finally { await reader.cancel(); }
+  }
+  const quiet = await frames(0);
+  expect(quiet[2]).toBe(': heartbeat published=2\nevent: heartbeat\ndata: {"publishedSeq":2}\n\n');
+  expect(await frames(256)).toEqual(quiet);
+});
+
+test.each([0, 1, 3])("scope changes reset at the heartbeat after %i hidden batches", async count => {
+  const idle = Promise.withResolvers<void>();
+  const waiting = Promise.withResolvers<void>();
+  let valid = true;
+  const client = {
+    waitEvents: async (cursor: number) => {
+      valid = false;
+      if (cursor < count) return { reset: false, floorSeq: 0, events: [event(cursor + 1)] };
+      waiting.resolve();
+      await idle.promise;
+      return { reset: false, floorSeq: 0, events: [] };
+    },
+  } as unknown as RuntimeHostClient;
+  const reader = runtimeEventStream(client, 0, new AbortController().signal,
+    () => valid ? () => true : null, async () => 0).getReader();
+  try {
+    expect(new TextDecoder().decode((await reader.read()).value)).toContain('"publishedSeq":0');
+    const frame = reader.read();
+    expect(await Promise.race([waiting.promise.then(() => "waiting"), frame.then(() => "early")])).toBe("waiting");
+    idle.resolve();
+    expect(new TextDecoder().decode((await frame).value)).toBe('event: reset\ndata: {"floorSeq":0}\n\n');
+    expect((await reader.read()).done).toBe(true);
+  } finally { idle.resolve(); await reader.cancel(); }
 });

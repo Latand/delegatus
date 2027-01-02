@@ -108,7 +108,7 @@ import { SidebarRestoreContext } from "./navigation/SidebarRestore";
 import { SIDEBAR_HIDDEN_STORAGE_KEY, useStoredChoice } from "./navigation/storedChoice";
 import { writeProjectPresentation } from "./projectActions/presentationClient";
 import type { ProjectRowActions } from "./projectActions/rights";
-import { useTeamView } from "./team/teamClient";
+import { useOwnerReadsWithheld, useTeamView } from "./team/teamClient";
 import { WorkspaceDot, type WorkspaceRailState } from "./team/WorkspaceSwitch";
 import { ALL_WORKSPACES, desktopWorkspace, effectiveWorkspace, followSelection, workspaceScope } from "./team/workspaceFilter";
 import { placeProject, useStoredWorkspace, useWorkspaces } from "./team/workspacesClient";
@@ -298,11 +298,12 @@ function ViewerApp() {
   /* The one presence publisher for the whole app: it reads the shared view bus
      that the board/scheme/mobile components report into and ships an ephemeral
      per-tab snapshot to the server. Renders nothing. */
-  const reloadTo = useViewPresence();
+  const ownerReads = !useOwnerReadsWithheld();
+  const reloadTo = useViewPresence(ownerReads);
   /* The interface language is the operator's, and agents write reports and
      board task text in it, so the server learns it from here once per load
      (docs/design/orchestrator-reports.md §4.2). */
-  useEffect(() => { void syncOperatorLocale(); }, []);
+  useEffect(() => { if (ownerReads) void syncOperatorLocale(); }, [ownerReads]);
   /* This tree only ever renders in the browser (the server draws the boot
      shell), so the first frame already stands on the hash or the stored
      project: no Overview frame before the project, no restore effect. */
@@ -336,7 +337,7 @@ function ViewerApp() {
   /* The link that has waited long enough to be announced, held by identity: a
      new link starts its own wait. */
   const [pendingNoticeFor, setPendingNoticeFor] = useState<ConversationHash | null>(null);
-  const { systemHealth, files: polledFiles, pinOverlayPaths, requestScope, projectCatalog: polledProjectCatalog, projectAliases, projectDisplayNames: polledProjectDisplayNames, crownedProjects: serverCrownedProjects, archivedProjects: serverArchivedProjects, projectCwds, flows: polledFlows, pipelines: polledPipelines, pipelinesError, workflows, tasks: polledTasks, boardWindow, seatDecisions, secretRequestNotices, conversationAliases, launchRoutes, workLinks, loaded, cached = false, restored = false, scopeCertified, catalogFailures, failingSince, lastSuccessAt } = useFiles(project, filesRequestPin(pendingHash, retainedCatalogPin(catalogPin), wantsHashPin));
+  const { accessDenied, systemHealth, files: polledFiles, pinOverlayPaths, requestScope, projectCatalog: polledProjectCatalog, projectAliases, projectDisplayNames: polledProjectDisplayNames, crownedProjects: serverCrownedProjects, archivedProjects: serverArchivedProjects, projectCwds, flows: polledFlows, pipelines: polledPipelines, pipelinesError, workflows, tasks: polledTasks, boardWindow, seatDecisions, secretRequestNotices, conversationAliases, launchRoutes, workLinks, loaded, cached = false, restored = false, scopeCertified, catalogFailures, failingSince, lastSuccessAt } = useFiles(project, filesRequestPin(pendingHash, retainedCatalogPin(catalogPin), wantsHashPin));
   /* A dismissal is drawn the moment a card's Dismiss is clicked: layered over
      the polled rows here, the one place they are read, so the cards, the
      phone's ⚠ count and the queue stop flagging it in the same frame
@@ -356,7 +357,7 @@ function ViewerApp() {
   /* The relay's chats (relay-slice3.md §4) are listed with the other
      conversations: each paired service whose chats hold one is an entry of the
      sidebar under its name, and its leaf lists them (RelayChats.tsx). */
-  const relayChats = useRelayChats();
+  const relayChats = useRelayChats(ownerReads);
   const railCatalog = useMemo(() => {
     const relays = relayChatsCatalog(relayChats);
     return relays.length ? [...projectCatalog, ...relays] : projectCatalog;
@@ -927,7 +928,7 @@ function ViewerApp() {
      least one, the rail, the phone's project sheet and the Overview show the
      chosen workspace's projects. Nothing else is filtered. Without one, none
      of them receives anything and each draws what it always drew. */
-  const teamView = useTeamView({ load: false });
+  const teamView = useTeamView();
   const workspacesView = useWorkspaces({ enabled: teamView?.mode === "team" });
   const teamWorkspaces = workspacesView?.mode === "team" && workspacesView.workspaces.length ? workspacesView : null;
   const [storedWorkspace, setStoredWorkspace] = useStoredWorkspace();
@@ -1276,7 +1277,7 @@ function ViewerApp() {
      close is answered (#1671), so the badge stops counting it on the same tap
      that took the row away. */
   const closingPipelines = useClosingPipelines();
-  const updateFeed = useSelfUpdateFeed(true, false);
+  const updateFeed = useSelfUpdateFeed(true, false, ownerReads);
   /* A «Keep waiting» on its way has already left every list and count. */
   const drainLeaving = useDrainDecisionsLeaving();
   const servedDecision = updateFeed.snapshot?.auto?.decision;
@@ -2260,7 +2261,7 @@ function ViewerApp() {
       {/* #688: polls the attention record for this device and renders the
           root agent's focus handoff when there is one to answer. Renders
           nothing at all the rest of the time. */}
-      <AttentionHost mobile={isMobile} />
+      {ownerReads && <AttentionHost mobile={isMobile} />}
       <ReviewHistoryHost files={allFiles} />
       {/* A short toast for each event sound that plays, beside the needs-you
           chip. Fixed at the toast layer so an opened task does not cover it;
@@ -2288,13 +2289,13 @@ function ViewerApp() {
       <ArtifactPreviewHost mobile={isMobile} />
       {/* #1876: the setup guide. Opens by itself on a first run and from the
           menus' "Setup guide" and "Agent mapping" rows. */}
-      <OnboardingHost projects={guideProjects} currentProject={project === OVERVIEW ? null : project} onCreateProject={createProject} />
+      {ownerReads && <OnboardingHost projects={guideProjects} currentProject={project === OVERVIEW ? null : project} onCreateProject={createProject} />}
       {/* #2166 §3.8: the interface walk, once when the first seat turns live and from the menu's "Interface walk", which names what it lacks instead of opening the guide. */}
-      <OnboardingWalk project={project === OVERVIEW ? null : project} projectCwd={project === OVERVIEW ? undefined : projectCwds[project]} mobile={isMobile} projects={guideProjects} onSelectProject={selectProject} />
+      {ownerReads && <OnboardingWalk project={project === OVERVIEW ? null : project} projectCwd={project === OVERVIEW ? undefined : projectCwds[project]} mobile={isMobile} projects={guideProjects} onSelectProject={selectProject} />}
       {/* #2007: the Update surface, opened from the menus' "Update" row. */}
-      <SelfUpdateHost />
+      {ownerReads && <SelfUpdateHost />}
       <LinkedSettingsHost files={allFiles} />
-      <TelemetrySettingsHost />
+      {ownerReads && <TelemetrySettingsHost />}
       {/* The one Settings window: the header menu's Settings, «Open Keys» and the install notice open it. */}
       <LateSettingsWindow project={project === OVERVIEW ? null : project} />
       {/* Role memory's rules window, opened from the board's ⋯ and from a stage report's rule line. */}
@@ -2316,12 +2317,12 @@ function ViewerApp() {
           operator turns it on in the settings. It talks about the project in view,
           on the phone the project of the screen on top, and stays mounted across
           screens and sheets; a tap on Talk is the only thing that starts a conversation. */}
-      <VoiceCompanionHost project={dashboardProject === OVERVIEW ? null : dashboardProject} mobile={isMobile} />
+      {ownerReads && <VoiceCompanionHost project={dashboardProject === OVERVIEW ? null : dashboardProject} mobile={isMobile} />}
       {/* A voice timer's toast shows on every screen. ProjectDashboard mounts its own host; these screens have none. */}
       {!liftedProject && (project === OVERVIEW || relayIdOfChatsProject(project)) ? <TaskToastHost floating /> : null}
       {/* Staging instances (#659) announce themselves on every device; prod
           renders nothing. Top-center, clear of both corner anchors. */}
-      <StagingBadge />
+      {ownerReads && <StagingBadge />}
       {/* A Back/Forward entry or pasted deep link whose conversation never
           resolves (issues #866, P1 #c= bounce): says so and STAYS — the notice
           survives until a navigation, a successful resolution, or its dismiss
@@ -2361,6 +2362,18 @@ function ViewerApp() {
       ) : null}
     </div>
   );
+
+  if (accessDenied && (project !== OVERVIEW || pendingHash)) {
+    return (
+      <main data-project-access-denied role="alert" className="flex min-h-dvh flex-col items-center justify-center gap-5 bg-canvas px-6 text-center text-primary">
+        <h1 className="max-w-md text-xl font-semibold">{t("viewer.noProjectAccess")}</h1>
+        <button type="button" className="min-h-11 rounded-control bg-brand px-4 font-semibold text-on-brand"
+          onClick={() => { cancelPendingIntent(); selectProject(OVERVIEW); }}>
+          {t("viewer.backToOverview")}
+        </button>
+      </main>
+    );
+  }
 
   /* The app's ONE screen wake-lock owner (issue #712). It wraps the shell rather
      than living inside it so the mobile header's «Keep screen awake» row — which

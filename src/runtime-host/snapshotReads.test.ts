@@ -8,6 +8,7 @@ import { RuntimeJournal, RUNTIME_SNAPSHOT_INACTIVE_SESSION_LIMIT } from "./journ
 import { RuntimeHost } from "./host";
 import { serveRuntimeHost } from "./socket";
 import { SessionHostMetadata } from "./journalSessionMetadata";
+import { workspaceSessionIds, workspaceSequence } from "@/lib/team/workspaceProjection";
 import { UnixRuntimeHostClient } from "@/lib/runtime/client";
 import { projectSnapshotRead, SNAPSHOT_ACTIVITY_LIMIT } from "@/lib/runtime/snapshotReads";
 import type { RuntimeSession, RuntimeSnapshot } from "@/lib/runtime/contracts";
@@ -193,4 +194,49 @@ test("real socket reads preserve old-host and old-client behavior across generat
     }
   }
   expect(JSON.parse(new TextDecoder().decode(await client.snapshotBytes())) as RuntimeSnapshot).toEqual(full);
+});
+
+test("workspace socket reads select sessions and operations before installation limits", async () => {
+  const { journal, append, root } = fixture();
+  const socket = path.join(root, "workspace.sock");
+  const server = serveRuntimeHost(socket, new RuntimeHost(journal));
+  await once(server, "listening");
+  cleanups.push(() => new Promise<void>(resolve => server.close(() => resolve())));
+  const client = new UnixRuntimeHostClient(socket);
+  const send = (conversationId: string, operationId: string) => journal.executeOperation({
+    kind: "send", conversationId, operationId, idempotencyKey: operationId, text: "continue", policy: "queue",
+  });
+  append("shared");
+  send("shared", "shared-send");
+  journal.transitionOperation("shared-send", "delivering");
+  journal.transitionOperation("shared-send", "delivered");
+  append("shared", "dead");
+  const read = () => client.snapshot(undefined, { workspaceIds: ["shared"], voiceBodiesFor: [] });
+  const first = await read();
+  expect(first.recentOperations.map(row => row.operationId)).toEqual(["shared-send"]);
+  append("other");
+  for (let i = 0; i < 101; ++i) send("other", "send-" + i);
+  for (let i = 0; i < 130; ++i) append("ended-" + i, "dead");
+  journal.compact(1);
+  const heads = await client.workspaceHeads(new AbortController().signal);
+  expect(heads.sessions.find(row => row.conversationId === "shared")?.revision).toBe(first.sessions[0]!.revision);
+  const selected = workspaceSessionIds(heads.sessions);
+  expect(selected).toHaveLength(129);
+  expect(selected).toContain("other");
+  expect(selected).toContain("ended-2");
+  expect(selected).not.toContain("ended-1");
+  expect(workspaceSequence(heads.sessions)).toBe(133);
+  const window = await client.snapshot(undefined, { workspaceIds: selected, voiceBodiesFor: [] });
+  expect(window.sessions).toHaveLength(129);
+  const join = await client.workspaceHeads(new AbortController().signal, selected);
+  expect(join.sessions).toEqual(heads.sessions);
+  expect(join.snapshot?.snapshotSeq).toBe(join.snapshotSeq);
+  expect(join.snapshot?.sessions).toEqual(window.sessions);
+  expect(join.snapshot?.recentOperations).toEqual(window.recentOperations);
+  expect((await client.workspaceHeads(new AbortController().signal, [])).snapshot?.sessions).toEqual([]);
+  expect(window.recentOperations.map(row => row.operationId)).toEqual(Array.from({ length: 8 }, (_, i) => "send-" + (100 - i)));
+  const next = await read();
+  expect(next.sessions).toEqual(first.sessions);
+  expect(next.recentOperations).toEqual(first.recentOperations);
+  expect((await client.snapshot(undefined, { workspaceIds: [] })).sessions).toEqual([]);
 });

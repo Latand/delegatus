@@ -1,5 +1,6 @@
 "use client";
 
+import { useOwnerReadsWithheld } from "@/components/team/teamClient";
 import { createContext, useCallback, useContext, useEffect, useRef, useState, type ReactNode } from "react";
 
 import { memoryBlocked, memoryTone, money, monthName, monthResets, type MemoryTone, type MemoryView } from "@/components/headerMenu/headerMenuModel";
@@ -32,7 +33,8 @@ interface Reading {
 const MemoryReading = createContext<Reading | null>(null);
 
 /** One reading for every row and page of an open menu, refreshed while it is open. */
-export function MemoryReadingProvider({ project, children }: { project: string | null; children: ReactNode }) {
+export function MemoryReadingProvider({ project: requested, children }: { project: string | null; children: ReactNode }) {
+  const project = useOwnerReadsWithheld() ? null : requested;
   const [memory, setMemory] = useState<(MemoryView & { project: string }) | null>(null);
   const [memoryError, setMemoryError] = useState<"read" | "save" | null>(null);
   const [busy, setBusy] = useState(false);

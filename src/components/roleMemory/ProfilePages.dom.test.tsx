@@ -1,3 +1,4 @@
+import { soloReader } from "@/test-helpers/soloReader";
 import { afterAll, beforeEach, expect, test } from "bun:test";
 import { act } from "react";
 import { Window } from "happy-dom";
@@ -7,6 +8,7 @@ import type { HistoryPage, LocalProfile, ProfileAction, ProfilePanel, RuleListPa
 import type { RoleMemoryProjectView, RuleView } from "@/lib/memory/roleTypes";
 import { rolePanelAnswer } from "./rolePanel.fixture";
 
+soloReader();
 /* The memory profile kept on this machine, pressed through the real window
    over a server that keeps what it was told (docs/design/memory-profiles.md §10). */
 

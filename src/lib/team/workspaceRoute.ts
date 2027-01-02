@@ -6,7 +6,7 @@ import { composerUploadOwner } from "@/lib/composerUploads";
 import { MAX_ATTACHMENT_JSON_BYTES } from "@/lib/filePolicy";
 import { readBoundedJson as readByteBoundedJson, ViewValidationError } from "@/lib/view/validation";
 import { teamActor } from "./actor";
-import { MEMBER_REQUIRED_CODE } from "./contract";
+import { MEMBER_REQUIRED_CODE, WORKSPACE_ERROR_HEADER } from "./contract";
 import { MEMBER_COOKIE, verifySessionValue } from "./sessions";
 import { existingTeamStore } from "./store";
 import { memberTranscriptProject, workspaceScope } from "./workspaceAccess";
@@ -23,7 +23,7 @@ type Scope = ReturnType<typeof workspaceScope>;
 type Context = { params?: Promise<Record<string, string>> };
 
 export function workspaceDenied(check = "route-target"): NextResponse<never> {
-  return NextResponse.json({ error: `workspace access denied (${check})`, code: "workspace_forbidden", check }, { status: 403 }) as NextResponse<never>;
+  return NextResponse.json({ error: `workspace access denied (${check})`, code: "workspace_forbidden", check }, { status: 403, headers: { [WORKSPACE_ERROR_HEADER]: "workspace_forbidden" } }) as NextResponse<never>;
 }
 
 /** Read the cookie directly: a member's bearer header never upgrades their role. */

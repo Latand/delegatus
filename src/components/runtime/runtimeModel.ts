@@ -371,6 +371,7 @@ export interface ScopedEntity<T> {
 }
 
 export interface RuntimeSnapshot {
+  workspaceCursor?: string;
   schemaVersion: number;
   snapshotSeq: number;
   retentionFloorSeq: number;
@@ -393,7 +394,8 @@ export interface RuntimeSnapshot {
  * ------------------------------------------------------------------ */
 
 export interface RuntimeStore {
-  /** Last applied global seq — the reconnect cursor. */
+  workspaceCursor?: string;
+  /** Last applied stream seq — the reconnect cursor. */
   cursor: number;
   retentionFloorSeq: number;
   filesRevision: number;
@@ -502,6 +504,7 @@ export function installSnapshot(snapshot: RuntimeSnapshot, previous?: RuntimeSto
   }
   return {
     cursor: snapshot.snapshotSeq,
+    workspaceCursor: snapshot.workspaceCursor,
     retentionFloorSeq: snapshot.retentionFloorSeq,
     filesRevision: snapshot.filesRevision,
     hostEpoch: snapshot.runtime.hostEpoch,

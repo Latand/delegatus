@@ -149,6 +149,17 @@ async function open(first: Answer | null, then: Server, { age = 0, saved = saved
   return page;
 }
 
+test("a restart during the opening team read retries once for all subscribers", async () => {
+  const page = await open(null, { ...server(A), [TEAM]: () => refusal(503) });
+  expect(page.asked).toEqual([TEAM]);
+  expect(page.text()).toBe("empty");
+  page.server = server(A);
+  await pass(2000);
+  expect(page.text()).toBe("saved");
+  await pass(30_000);
+  expect(page.asked).toEqual([TEAM, TEAM, SPACES]);
+});
+
 test("the saved board stands before the list, on the one answer the application asked for itself", async () => {
   const page = await open(server(A)[TEAM], server(A));
   expect(page.asked).toEqual([SPACES]);

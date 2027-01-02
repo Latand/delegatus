@@ -1,3 +1,4 @@
+import { soloReader } from "@/test-helpers/soloReader";
 /**
  * The project board's one header bar (#1801, docs/design/board-header.md).
  *
@@ -53,6 +54,7 @@ const { resetSelectionSessionsForTest } = await import("@/hooks/useBoardState");
 const { ProjectDashboard } = await import("@/components/ProjectDashboard");
 const { BarIslandProvider } = await import("@/components/ProjectBar");
 
+soloReader();
 const dom = new Window({ url: "http://localhost/" });
 /* happy-dom lays nothing out: the Board and the other leaves' bar report the width the case sets. */
 let barWidth = 2292;

@@ -1,3 +1,4 @@
+import { soloReader } from "@/test-helpers/soloReader";
 import { afterAll, expect, test } from "bun:test";
 import { Window } from "happy-dom";
 import { flushSync } from "react-dom";
@@ -11,6 +12,7 @@ import { createRoot } from "react-dom/client";
  * whatever held it before the guide opened.
  */
 
+soloReader();
 const dom = new Window({ url: "http://localhost/" });
 const matchMediaStub = (query: string) => ({
   matches: false,

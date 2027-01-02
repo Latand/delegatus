@@ -1470,11 +1470,15 @@ export function resetEngineAccountsStoresForTests(): void {
   stores.codex = createEngineAccountsStore("codex");
 }
 
+const skipAccounts = () => () => {};
+const noAccounts = () => INITIAL_SNAPSHOT;
+
 /** Shared per-engine account state for the Switchboard, limits footer, and the
     unified Accounts panel. Every surface of one engine reads one singleton. */
-export function useEngineAccounts(engine: Engine): EngineAccountsState {
+export function useEngineAccounts(engine: Engine, enabled = true): EngineAccountsState {
   const store = stores[engine];
-  const snapshot = useSyncExternalStore(store.subscribe, store.getSnapshot, store.getSnapshot);
+  const read = enabled ? store.getSnapshot : noAccounts;
+  const snapshot = useSyncExternalStore(enabled ? store.subscribe : skipAccounts, read, read);
   return {
     ...snapshot,
     engine,

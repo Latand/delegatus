@@ -1,5 +1,6 @@
 "use client";
 
+import { useOwnerReadsWithheld } from "@/components/team/teamClient";
 import { RoleAvatar } from "@/components/brand/RoleAvatar";
 import { useSeatLocale } from "@/hooks/useSeatLocale";
 import { seatRole } from "@/lib/roleFrames";
@@ -404,6 +405,7 @@ function ProjectDashboardView({
   onOpenElsewhere,
   onOpenTaskLink,
 }: Props) {
+  const ownerReads = !useOwnerReadsWithheld();
   const { t, locale } = useLocale();
   const isMobile = useIsMobile();
   const reach = useServerReach();
@@ -2222,7 +2224,7 @@ function ProjectDashboardView({
     <>
       <SidebarRestore />
       <h1 className="min-w-12 truncate text-[13.5px] font-bold" title={knownProjectName ?? undefined}>{projectTitleNode}</h1>
-      <ProjectAccounts project={project} appearance="bar" />
+      {ownerReads && <ProjectAccounts project={project} appearance="bar" />}
     </>
   );
   const barTrail = (fit: readonly BarFitStep[], withSearch: boolean, extra?: BarTrailExtra) => {
@@ -2289,7 +2291,7 @@ function ProjectDashboardView({
             <BarMenuGroup name="sections">
               {accountsInMenu ? (
                 <BarMenuSection id="accounts" title={t("dash.menu.accounts")} icon={<Users className="h-[15px] w-[15px] shrink-0" aria-hidden />}>
-                  <ProjectAccounts project={project} appearance="menu" />
+                  {ownerReads && <ProjectAccounts project={project} appearance="menu" />}
                 </BarMenuSection>
               ) : null}
               {/* The four project switches carry their explanations, so each pair is a page of its own. */}

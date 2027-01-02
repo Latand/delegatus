@@ -4,6 +4,7 @@ import { createRoot } from "react-dom/client";
 import { act } from "react";
 import { Window } from "happy-dom";
 import { installActEnv } from "@/test-helpers/actEnv";
+import { soloReader } from "@/test-helpers/soloReader";
 
 import { setLocale, translate } from "@/lib/i18n";
 import { profileView } from "@/lib/memory/profile";
@@ -21,6 +22,7 @@ const scope = (chars: number): ScopeView => ({ scope: "project:atlas", kind: "pr
 const rule = (id: string, text = `Rule ${id} keeps its own words.`, roleId: string | null = "builder"): RuleView => ({ id, rule: text, why: `Why ${id} was left.`, state: "active", hints: [], roleId, fixRound: false, stageId: "build", fresh: false, createdAt: "2026-10-08T00:00:00.000Z", changedAt: "2026-10-08T00:00:00.000Z" });
 const levelScope = (name: string, kind: ScopeView["kind"], roleId: string | null, active: RuleView[], left: RuleView[] = []): ScopeView => ({ ...scope(100), scope: name, kind, roleId, active, left });
 
+soloReader();
 let servers = 0;
 type Mounted = { dom: Window; act: typeof act; posts: unknown[]; closed: number[]; key: (key: string, options?: { shiftKey?: boolean }) => Promise<void>; text: (selector: string) => string };
 

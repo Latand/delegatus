@@ -3,6 +3,7 @@
 import { useEffect, useState } from "react";
 
 import { LinkedSettingsDialog } from "@/components/onDemand/dialogs";
+import { useOwnerReadsWithheld } from "@/components/team/teamClient";
 import { viewBus } from "@/hooks/viewPresenceBus";
 import type { FileEntry } from "@/lib/types";
 
@@ -10,6 +11,8 @@ import { LINK_RESULT_EVENT, OPEN_LINKED_SETTINGS_EVENT, type LinkHint } from "./
 
 /** A live result is useful only while its conversation is still in front. */
 export function LinkedSettingsHost({ files }: { files: readonly FileEntry[] }) {
+  // An agent's link result reaches everyone reading its conversation, but only the owner can review it.
+  const withheld = useOwnerReadsWithheld();
   const [open, setOpen] = useState<true | LinkHint | null>(() => {
     if (typeof window === "undefined" || window.top !== window || !window.location.hash.startsWith("#link=")) return null;
     const origin = new URLSearchParams(window.location.hash.slice(1)).get("link");
@@ -20,7 +23,7 @@ export function LinkedSettingsHost({ files }: { files: readonly FileEntry[] }) {
     if (window.location.hash.startsWith("#link=")) {
       window.history.replaceState(window.history.state, "", window.location.pathname + window.location.search);
     }
-    const onOpen = () => setOpen(current => current ?? true);
+    const onOpen = () => setOpen(current => withheld ? true : current ?? true);
     const onResult = (event: Event) => {
       const { path, ticket } = (event as CustomEvent<{ path: string; ticket: string }>).detail;
       if (document.hidden || viewBus.getSlice().focusedPath !== path) return;
@@ -33,7 +36,7 @@ export function LinkedSettingsHost({ files }: { files: readonly FileEntry[] }) {
       window.removeEventListener(OPEN_LINKED_SETTINGS_EVENT, onOpen);
       window.removeEventListener(LINK_RESULT_EVENT, onResult);
     };
-  }, [files]);
+  }, [files, withheld]);
   useEffect(() => {
     if (!open || open === true || !("conversation" in open)) return;
     const check = () => {
@@ -45,5 +48,5 @@ export function LinkedSettingsHost({ files }: { files: readonly FileEntry[] }) {
     document.addEventListener("visibilitychange", check);
     return () => { unsubscribe(); document.removeEventListener("visibilitychange", check); };
   }, [files, open]);
-  return open ? <LinkedSettingsDialog hint={open === true ? undefined : open} onClose={() => setOpen(null)} /> : null;
+  return open && (open === true || !withheld) ? <LinkedSettingsDialog hint={open === true ? undefined : open} onClose={() => setOpen(null)} /> : null;
 }

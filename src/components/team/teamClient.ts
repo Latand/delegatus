@@ -44,6 +44,16 @@ function subscribe(listener: () => void): () => void {
 export const subscribeTeamAuthority = subscribe;
 export const readTeamAuthority = () => state;
 
+/** Installation reads wait until this page knows its reader. */
+export function ownerReadsWithheld(): boolean {
+  const { view, signInRequired } = state;
+  return signInRequired || !(view?.mode === "solo" || view?.me?.role === "owner");
+}
+
+export function useOwnerReadsWithheld(): boolean {
+  return useSyncExternalStore(subscribe, ownerReadsWithheld, () => true);
+}
+
 /** Whether a 200 is an answer: solo, or a team that names its caller. */
 function usableTeamView(value: unknown): value is TeamView {
   const view = value as Partial<TeamView> | null;
@@ -62,7 +72,7 @@ export async function refreshTeamView(): Promise<void> {
   if (typeof fetch !== "function") return;
   const asked = askReader();
   try {
-    const response = await fetch(EARLY_READER_URL, { cache: "no-store" });
+    const response = await fetch(EARLY_READER_URL, { cache: "no-store", signal: AbortSignal.timeout(15_000) });
     /* An answer that a later question already answered changes nothing. */
     if (response.status === 401) {
       if (asked > state.asked) emit({ ...state, signInRequired: true, asked });
@@ -72,7 +82,18 @@ export async function refreshTeamView(): Promise<void> {
     const view: unknown = await response.json();
     if (asked > state.asked && usableTeamView(view)) emit({ view, signInRequired: false, asked });
   } catch {
-    /* the next page load asks again */
+    /* Keep any confirmed reader. Opening a page retries below. */
+  }
+}
+
+/** A restart during opening must not leave the board without a reader.
+    All subscribers share this one opening request and its retries. */
+async function learnReader(): Promise<void> {
+  for (let delay = 2_000; ; delay = Math.min(delay * 2, 30_000)) {
+    await refreshTeamView();
+    if (state.view || state.signInRequired) return;
+    await new Promise(resolve => setTimeout(resolve, delay));
+    if (state.view || state.signInRequired) return;
   }
 }
 
@@ -94,7 +115,7 @@ function documentTeamView(text: string | null): TeamView | null {
     waiting, and the first usable answer wins. */
 async function openingTeamView(held: EarlyReader, confirmed: Promise<void>): Promise<void> {
   let own: Promise<void> | undefined;
-  const ask = () => (own ??= refreshTeamView().then(() => { if (state.view) held.stop.abort(); }));
+  const ask = () => (own ??= learnReader().then(() => { if (state.view) held.stop.abort(); }));
   let timer = setTimeout(ask, Math.max(0, held.at + EARLY_READER_PATIENCE_MS - Date.now()));
   const view = documentTeamView(await held.answer);
   clearTimeout(timer);
@@ -119,7 +140,7 @@ openReader();
 
 function ensureLoaded(): void {
   if (typeof window === "undefined") return;
-  loading ??= refreshTeamView();
+  loading ??= learnReader();
   if (fetchWrapped || typeof window.fetch !== "function") return;
   fetchWrapped = true;
   const original = window.fetch.bind(window);

@@ -1,9 +1,11 @@
+import { soloReader } from "@/test-helpers/soloReader";
 import { afterAll, afterEach, beforeEach, expect, jest, mock, test } from "bun:test";
 import { Window as HappyWindow } from "happy-dom";
 import { act } from "react";
 import { flushSync } from "react-dom";
 import { createRoot, type Root } from "react-dom/client";
 
+import { launchReadClock } from "@/components/draft/launchReads.fixture";
 import { diffTextLines } from "@/components/feed/diff";
 import { emptyStore } from "@/components/runtime/runtimeModel";
 import type { RuntimeSessionView } from "@/hooks/useRuntime";
@@ -25,6 +27,7 @@ import type { FileEntry } from "@/lib/types";
  * exactly once per confirmation no matter how the reply goes.
  */
 
+soloReader();
 const dom = new HappyWindow();
 /* Observers stay silent unless a test hands one a size (`resizePanel`). */
 const resizeObservers = new Set<TestResizeObserver>();
@@ -115,6 +118,11 @@ const { resetMessageProvenanceCacheForTests } = await import("../feed/messagePro
 const { SEAT_POLL_MS, resetOrchestratorSeatCacheForTests } = await import("./useOrchestratorSeat");
 const { resetOrchestratorIncumbentCacheForTests } = await import("./useOrchestratorIncumbent");
 
+let catalogDown: boolean;
+let policyReads = 0;
+let catalogReads = 0;
+let policyDown = false;
+let allowed: string[] | null;
 const accounts = {
   claude: { active: "primary", accounts: [{ id: "primary", label: "primary", authPresent: true }, { id: "spare", label: "spare", authPresent: true }] },
   codex: { active: "codex-primary", accounts: [{ id: "codex-primary", label: "codex-primary", authPresent: true }] },
@@ -185,6 +193,14 @@ function installFetch(): void {
       const target = new URL(url, "http://localhost").searchParams.get("project");
       return Response.json(target === "atlas" ? seatStatus : { seat: null, pending: null, exists: true });
     }
+    if (url.startsWith("/api/account-project-bindings?")) {
+      policyReads++;
+      if (policyDown) return new Response(null, { status: 503 });
+      const policy = { restricted: allowed !== null, allowed: (allowed ?? []).map(accountId => ({ accountId })) };
+      return Response.json({ engines: { claude: policy, codex: policy } });
+    }
+    if (url === "/api/accounts") catalogReads++;
+    if (url === "/api/accounts" && catalogDown) return new Response(null, { status: 500 });
     if (url === "/api/accounts") return { ok: true, status: 200, json: async () => accounts } as Response;
     /* The seat's report log (#2146): an empty page. */
     if (url.startsWith("/api/orchestrator/reports")) {
@@ -310,6 +326,8 @@ const hostedSession = (): RuntimeSessionView => ({
 
 const roots = new Set<Root>();
 beforeEach(() => {
+  catalogDown = false;
+  allowed = null;
   setLogFeedDependenciesForTests(feedDependencies);
   /* Both answer caches are this TAB's memory (#1149), so each test starts as a
      tab that has never read a seat. */
@@ -841,6 +859,192 @@ test("a designation left pending by a dead request can be finished, by re-postin
   /* Its OWN key: the seat command completes the original intent instead of
      beginning a second one. */
   expect(seatPosts[0]!.clientRequestId).toBe("req-bbbbbbbb");
+});
+
+for (const rotate of [false, true]) {
+  for (const remedy of ["sign in", "add account"]) {
+    test(`open ${rotate ? "rotation" : "creation"} recovers on focus after ${remedy}`, async () => {
+      const login = remedy === "sign in";
+      allowed = [login ? "spare" : "absent"];
+      const spare = accounts.claude.accounts[1]!;
+      spare.authPresent = !login;
+      const requests: unknown[] = [];
+      const listen = (event: Event) => requests.push((event as CustomEvent).detail);
+      window.addEventListener("llv:open-accounts", listen);
+      try {
+        const host = rotate ? await mountLive() : mount();
+        if (rotate) flushSync(() => rotateButton(host).click());
+        await settle();
+        if (!rotate) openRunsOn(host);
+        expect(confirmButton(host).disabled).toBe(true);
+        expect(chosenAccount(host, "Claude")).toBeNull();
+        const action = host.querySelector<HTMLButtonElement>("[data-seat-account-warning] button");
+        if (login) {
+          expect(action?.textContent).toContain("Sign in");
+          flushSync(() => action!.click());
+          expect(requests).toEqual([{ engine: "claude", accountId: "spare" }]);
+          spare.authPresent = true;
+        } else {
+          expect(action).toBeNull();
+          allowed = ["spare"];
+        }
+        const before = policyReads;
+        const catalogs = catalogReads;
+        window.dispatchEvent(new Event("focus"));
+        await settle();
+        expect(policyReads).toBe(before + 1);
+        expect(catalogReads).toBe(catalogs + 1);
+        expect(host.querySelector("[data-seat-account-warning]")).toBeNull();
+        expect(chosenAccount(host, "Claude")).toBe("spare");
+        expect(confirmButton(host).disabled).toBe(false);
+        window.dispatchEvent(new Event("focus"));
+        await settle();
+        expect(policyReads).toBe(before + 1);
+        expect(catalogReads).toBe(catalogs + 1);
+        flushSync(() => confirmButton(host).click());
+        await settle();
+        const posts = rotate ? rotatePosts : seatPosts;
+        expect(posts).toHaveLength(1);
+        expect(posts[0]?.accountId).toBe("spare");
+        expect(posts[0]).not.toHaveProperty("outsideAccountId");
+      } finally {
+        spare.authPresent = true;
+        window.removeEventListener("llv:open-accounts", listen);
+      }
+    });
+  }
+
+  test(`five-second account reads unblock ${rotate ? "rotation" : "creation"} across timer ticks`, async () => {
+    allowed = ["absent"];
+    const clock = launchReadClock();
+    try {
+      const host = rotate ? await mountLive() : mount();
+      if (rotate) flushSync(() => rotateButton(host).click());
+      await settle();
+      if (!rotate) openRunsOn(host);
+      expect(confirmButton(host).disabled).toBe(true);
+      allowed = ["spare"];
+      clock.slow();
+      clock.advance(4000);
+      await settle();
+      clock.advance(4000);
+      window.dispatchEvent(new Event("focus"));
+      await settle();
+      expect(clock.pending).toHaveLength(2);
+      clock.advance(1000);
+      await settle();
+      expect(chosenAccount(host, "Claude")).toBe("spare");
+      expect(confirmButton(host).disabled).toBe(false);
+      expect(clock.timers.size).toBe(0);
+      expect(clock.pending).toHaveLength(2);
+      clock.advance(5000);
+      await settle();
+      expect(clock.pending).toHaveLength(0);
+    } finally {
+      clock.restore();
+    }
+  });
+
+  test(`a failed catalog lets the server select the project account on ${rotate ? "rotation" : "creation"}`, async () => {
+    allowed = ["other"];
+    catalogDown = true;
+    const host = rotate ? await mountLive() : mount();
+    if (rotate) flushSync(() => rotateButton(host).click());
+    await settle();
+    expect(confirmButton(host).disabled).toBe(false);
+    flushSync(() => confirmButton(host).click());
+    await settle();
+    const posts = rotate ? rotatePosts : seatPosts;
+    expect(posts).toHaveLength(1);
+    expect(posts[0]).not.toHaveProperty("accountId");
+    expect(posts[0]).not.toHaveProperty("outsideAccountId");
+  });
+}
+
+test("a failed refresh keeps the restriction and retries on the next focus", async () => {
+  allowed = ["absent"];
+  const host = mount();
+  await settle();
+  openRunsOn(host);
+  policyDown = true;
+  try {
+    window.dispatchEvent(new Event("focus"));
+    await settle();
+    expect(confirmButton(host).disabled).toBe(true);
+    expect(chosenAccount(host, "Claude")).toBeNull();
+  } finally {
+    policyDown = false;
+  }
+  allowed = ["spare"];
+  window.dispatchEvent(new Event("focus"));
+  await settle();
+  expect(chosenAccount(host, "Claude")).toBe("spare");
+  expect(confirmButton(host).disabled).toBe(false);
+});
+
+test("a member's draft reads no account list and lets the server choose", async () => {
+  const { readTeamAuthority, setTeamViewForTests } = await import("@/components/team/teamClient");
+  const solo = readTeamAuthority().view!;
+  allowed = ["spare"];
+  const reads = [policyReads, catalogReads];
+  setTeamViewForTests(null);
+  try {
+    const host = mount();
+    await settle();
+    expect(confirmButton(host).disabled).toBe(true);
+    flushSync(() => setTeamViewForTests({ ...solo, mode: "team", me: {
+      id: "member", name: "member", role: "member", initials: "A", status: "active", color: "teal", telegram: null,
+    } }));
+    await settle();
+    window.dispatchEvent(new Event("focus"));
+    await settle();
+    expect([policyReads, catalogReads]).toEqual(reads);
+    expect(confirmButton(host).disabled).toBe(false);
+    flushSync(() => confirmButton(host).click());
+    await settle();
+    expect(seatPosts).toHaveLength(1);
+    expect(seatPosts[0]).not.toHaveProperty("accountId");
+    expect(seatPosts[0]).not.toHaveProperty("outsideAccountId");
+  } finally { flushSync(() => soloReader()); }
+});
+
+test("the project account replaces the default and only a fresh choice sends an exception", async () => {
+  allowed = ["spare"];
+  const host = mount();
+  await settle();
+  openRunsOn(host);
+  expect(chosenAccount(host, "Claude")).toBe("spare");
+  const outside = host.querySelector<HTMLButtonElement>('[data-launch-account="primary"]')!;
+  expect(outside.textContent).toContain("outside this project");
+  flushSync(() => outside.click());
+  expect(host.querySelector("[data-seat-account-warning]")).not.toBeNull();
+  flushSync(() => confirmButton(host).click());
+  await settle();
+  expect(seatPosts[0]).toMatchObject({ accountId: "primary", outsideAccountId: "primary" });
+});
+
+test("changing engines clears the exception and a missing project account blocks submission", async () => {
+  allowed = ["spare"];
+  const host = mount();
+  await settle();
+  openRunsOn(host);
+  flushSync(() => host.querySelector<HTMLButtonElement>('[data-launch-account="primary"]')!.click());
+  const switchTo = (name: string) => flushSync(() => [...host.querySelectorAll<HTMLButtonElement>('[role="radio"]')].find(node => node.textContent === name)!.click());
+  switchTo("Codex");
+  expect(chosenAccount(host, "Codex")).toBeNull();
+  expect(confirmButton(host).disabled).toBe(true);
+  expect(host.querySelector("[data-seat-account-warning]")?.textContent).toContain("Sign in");
+  switchTo("Claude");
+  expect(chosenAccount(host, "Claude")).toBe("spare");
+  expect(confirmButton(host).disabled).toBe(false);
+});
+
+test("rotation replaces an incumbent outside the project list", async () => {
+  allowed = ["primary"];
+  const host = await mountLive();
+  flushSync(() => rotateButton(host).click());
+  await settle();
+  expect(chosenAccount(host, "Claude")).toBe("primary");
 });
 
 test("switching to Codex offers the codex account catalog and launches on it", async () => {

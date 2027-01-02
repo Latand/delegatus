@@ -1,3 +1,4 @@
+import { soloReader } from "@/test-helpers/soloReader";
 import { afterAll, afterEach, beforeEach, expect, setSystemTime, test } from "bun:test";
 import { Window as HappyWindow } from "happy-dom";
 import { flushSync } from "react-dom";
@@ -28,6 +29,7 @@ import type { SeatTickSettingsAnswer } from "@/lib/monitor/seatTickSettingsAnswe
  * is read only on this surface.
  */
 
+soloReader();
 const dom = new HappyWindow({ innerWidth: 1280, innerHeight: 800 });
 class TestResizeObserver { observe() {} unobserve() {} disconnect() {} }
 Object.assign(globalThis, {

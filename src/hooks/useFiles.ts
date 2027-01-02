@@ -1,5 +1,7 @@
 "use client";
 
+import { OVERVIEW } from "@/lib/client/projectNameCache";
+
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { flushSync } from "react-dom";
 
@@ -8,12 +10,13 @@ import { PIPELINES_CHANGED_EVENT, PIPELINES_PATCHED_EVENT } from "@/components/p
 import { SESSION_TITLES_CHANGED_EVENT } from "@/components/session/sessionTitleApi";
 import { TASKS_CHANGED_EVENT } from "@/components/tasks/taskApi";
 import { canonicalClientProject } from "@/lib/projects/clientAliases";
-import { readTeamAuthority, refreshTeamView, sameReader, subscribeTeamAuthority } from "@/components/team/teamClient";
+import { ownerReadsWithheld, readTeamAuthority, refreshTeamView, sameReader, subscribeTeamAuthority, useOwnerReadsWithheld } from "@/components/team/teamClient";
 import { readConfirmedWorkspaces, readWorkspacesAsked, refreshWorkspaces, subscribeConfirmedWorkspaces, workspacesOvertaken } from "@/components/team/workspacesClient";
 import { noteServedReader } from "@/lib/client/readerEvidence";
 import { FILES_BUILT_HEADER, filesBuiltBefore, filesBuiltSuperseded, parseFilesBuilt, type FilesBuilt } from "@/lib/filesBuilt";
 import { applyBoardDelta, BOARD_PROTOCOL_HEADER, BOARD_SCOPE_HEADER, type BoardDelta } from "@/lib/boardDelta";
 import { applyFilesDelta, FILES_DELTA_ACCEPT_HEADER, FILES_DELTA_BASE_HEADER, type FilesDelta } from "@/lib/filesDelta";
+import { WORKSPACE_ERROR_HEADER } from "@/lib/team/contract";
 import { FILES_AUTHORITY_HEADER, filesAuthorityStamp, SOLO_AUTHORITY, workspacesAuthority } from "@/lib/filesAuthority";
 import { documentHidden, hiddenTrafficSuspended } from "@/lib/client/hiddenTraffic";
 import { createRuntimeFilesStatusProjection } from "@/lib/client/runtimeFilesStatus";
@@ -36,6 +39,13 @@ import { getRuntimeBus, isRuntimeUiEnabled, type RuntimeFrame } from "./runtimeB
 
 /** The universal fallback cadence — also the only source for legacy sessions. */
 const POLL_MS = 10_000;
+// A member's session stream excludes installation-wide files.revision events.
+// A conditional answer schedules the refresh that the next poll observes.
+const MEMBER_POLL_MS = 1_000;
+function memberBoard() {
+  const { view, signInRequired } = readTeamAuthority();
+  return !signInRequired && view?.mode === "team" && view.me?.role === "member";
+}
 /** How many full task records, and separately lanes, an opened card keeps. */
 export const HYDRATED_LIMIT = 32;
 
@@ -133,6 +143,7 @@ export interface FilesData {
       and only a certified payload may make scope-specific claims such as
       "the pinned transcript is not in the feed". */
   scopeCertified: boolean;
+  accessDenied?: boolean;
   /** Consecutive `/api/files` failures since the last success (issue #696).
       Non-zero means everything above is unconfirmed: an empty catalog is a
       failed fetch, and the UI must say so instead of presenting the affirmative
@@ -1483,7 +1494,7 @@ export function createFilesClientCache(
       serverPipelines = [];
       serverTasks = [];
       serverWorkLinks = EMPTY.workLinks;
-      snapshot = { ...EMPTY };
+      snapshot = { ...EMPTY, requestScope: url, accessDenied: workspaceForbidden(response) };
       shownBuilt = undefined;
       shownServed = undefined;
       representations.clear();
@@ -2602,6 +2613,14 @@ export function filesPollCadence(connection: "live" | "reconnecting" | "degraded
   return connection === "live" ? "live" : "poll";
 }
 
+function workspaceForbidden(response: Response): boolean {
+  return response.status === 403 && response.headers.get(WORKSPACE_ERROR_HEADER) === "workspace_forbidden";
+}
+
+export function boardPresenceUrl(project: string): string {
+  return "/api/files?project=" + encodeURIComponent(project);
+}
+
 /** Polls /api/files. Keeps the last good list on transient fetch errors.
  *
  * A hidden tab asks for nothing (#1994): the recurring poll, revision
@@ -2609,19 +2628,25 @@ export function filesPollCadence(connection: "live" | "reconnecting" | "degraded
  * the tab hides is cancelled. What they would have fetched is remembered, and
  * the tab revalidates once — conditionally, usually as a delta — the moment it
  * is visible again. */
-export function boardPresenceUrl(project: string): string {
-  return "/api/files?project=" + encodeURIComponent(project);
-}
-
 export function useFiles(project?: string | null, pinnedPath?: string | null): FilesData {
+  const [deniedProject, setDeniedProject] = useState<string | null>(null);
   // Catalog requests remain global. Presence has its own cheap HEAD heartbeat
   // because a quiet live runtime stream performs no recurring catalog GET.
+  // Members send it too: its refusal is how an open board learns its project is out of reach.
+  // The Overview is no project, so the route refuses it to a member and the answer says nothing.
+  const withheld = useOwnerReadsWithheld();
+  const presenceProject = project === OVERVIEW && withheld ? null : project;
   useEffect(() => {
-    if (!project) return;
+    if (!presenceProject) return;
     const controller = new AbortController();
+    let latest = 0;
     const heartbeat = () => {
       if (documentHidden()) return;
-      void fetch(boardPresenceUrl(project), { method: "HEAD", cache: "no-store", signal: controller.signal }).catch(() => {});
+      const attempt = ++latest;
+      void fetch(boardPresenceUrl(presenceProject), { method: "HEAD", cache: "no-store", signal: controller.signal }).then(response => {
+        if (controller.signal.aborted || attempt !== latest) return;
+        if (response.status === 403 || response.ok) setDeniedProject(workspaceForbidden(response) ? presenceProject : null);
+      }).catch(() => {});
     };
     heartbeat();
     const timer = setInterval(heartbeat, 15_000);
@@ -2631,7 +2656,7 @@ export function useFiles(project?: string | null, pinnedPath?: string | null): F
       clearInterval(timer);
       document.removeEventListener("visibilitychange", heartbeat);
     };
-  }, [project]);
+  }, [presenceProject]);
   const [data, setData] = useState<FilesData>(() => filesClientCache.readScope(pinnedPath));
   const requestScope = filesApiUrl(undefined, pinnedPath);
   // A pin changes the subscription scope, while runtime turn settlements
@@ -2718,7 +2743,8 @@ export function useFiles(project?: string | null, pinnedPath?: string | null): F
            was restored; after that this has long settled. */
         await snapshotRestore;
         if (!alive) return true;
-        await cache.revalidate(pinnedPath, revision, inflight.signal);
+        const signal = memberBoard() ? AbortSignal.any([inflight.signal, AbortSignal.timeout(4_000)]) : inflight.signal;
+        await cache.revalidate(pinnedPath, revision, signal);
         persistAfterFirstLoad();
         return true;
       } catch {
@@ -2767,7 +2793,7 @@ export function useFiles(project?: string | null, pinnedPath?: string | null): F
        durable events, so live views separately read write-free health every 10s.
        Degraded connections keep the existing full-catalog fallback poll. */
     let timer: ReturnType<typeof setInterval> | null = null;
-    let mode: "poll" | "live" | null = null;
+    let mode: "poll" | "live" | "member" | null = null;
     let lastPollAt = 0;
     let healthController: AbortController | null = null;
     const healthTick = async () => {
@@ -2775,6 +2801,7 @@ export function useFiles(project?: string | null, pinnedPath?: string | null): F
       // Queue settlement can leave the catalog revision unchanged. Reuse the
       // existing health cadence for bounded ID readback on quiet live boards.
       void cache.reconcileCreations(true);
+      if (ownerReadsWithheld()) return;
       const controller = new AbortController();
       healthController = controller;
       const timeout = setTimeout(() => controller.abort(), POLL_MS);
@@ -2785,18 +2812,26 @@ export function useFiles(project?: string | null, pinnedPath?: string | null): F
         if (healthController === controller) healthController = null;
       }
     };
+    let memberReading = false;
+    const pollMember = () => {
+      if (!alive || !memberBoard() || memberReading || documentHidden()) return;
+      memberReading = true;
+      void load().finally(() => { memberReading = false; });
+    };
     const pollTick = () => {
       const now = Date.now();
       if (documentHidden() && now - lastPollAt < HIDDEN_POLL_MS) return;
       lastPollAt = now;
       void load();
     };
-    const setCadence = (next: "poll" | "live") => {
+    const setCadence = (connection = bus?.getState().connection) => {
+      const next = memberBoard() ? "member" : connection ? filesPollCadence(connection) : "poll";
       if (next === mode) return;
       mode = next;
       if (timer) clearInterval(timer);
       healthController?.abort();
-      timer = setInterval(next === "poll" ? pollTick : () => { void healthTick(); }, POLL_MS);
+      timer = next === "member" ? setInterval(pollMember, MEMBER_POLL_MS)
+        : setInterval(next === "poll" ? pollTick : () => { void healthTick(); }, POLL_MS);
     };
 
     /* Flow, workflow and task mutations refresh out of band: strips and
@@ -2819,6 +2854,7 @@ export function useFiles(project?: string | null, pinnedPath?: string | null): F
     // read, even when the runtime is live and emits no new files revision.
     let authoritySignature = browserCreationAuthority()?.signature;
     const onAuthorityChanged = () => {
+      setCadence();
       const next = browserCreationAuthority()?.signature;
       if (next === authoritySignature) return;
       authoritySignature = next;
@@ -2860,7 +2896,7 @@ export function useFiles(project?: string | null, pinnedPath?: string | null): F
     if (bus) {
       const applyConnection = (frame?: RuntimeFrame) => {
         const runtime = bus.getState();
-        setCadence(filesPollCadence(runtime.connection));
+        setCadence(runtime.connection);
         // Session turn events carry status independently of files.revision and
         // its coalesced inventory scan. Every useFiles surface sees this frame.
         if (projectStatus.updateRuntime(runtime, frame)) publishBackgroundData(cache.readScope(pinnedPath));
@@ -2869,6 +2905,7 @@ export function useFiles(project?: string | null, pinnedPath?: string | null): F
       unsubBus = bus.subscribe(applyConnection);
       scheduleExpiry();
       unsubFiles = bus.subscribeFilesRevision((revision) => {
+        if (memberBoard()) return;
         pendingRevision = pendingRevision === null ? revision : Math.max(pendingRevision, revision);
         /* Hidden desktop: a throttle, not a debounce — a busy board must not
            postpone the read forever, and the first revision's read carries
@@ -2877,7 +2914,7 @@ export function useFiles(project?: string | null, pinnedPath?: string | null): F
         else if (!revisionTimer && !revisionHydrating) scheduleRevisionHydration(HIDDEN_REVISION_COALESCE_MS);
       });
     } else {
-      setCadence("poll");
+      setCadence();
     }
 
     const onVisibility = () => {
@@ -2907,8 +2944,9 @@ export function useFiles(project?: string | null, pinnedPath?: string | null): F
       if (owedWhileHidden) {
         owedWhileHidden = false;
         void load();
-      }
+      } else pollMember();
     };
+    window.addEventListener("online", pollMember);
     document.addEventListener("visibilitychange", onVisibility);
 
     return () => {
@@ -2916,6 +2954,7 @@ export function useFiles(project?: string | null, pinnedPath?: string | null): F
       if (expiryTimer !== undefined) clearTimeout(expiryTimer);
       publisher.dispose();
       if (publisherRef.current === publisher) publisherRef.current = null;
+      window.removeEventListener("online", pollMember);
       document.removeEventListener("visibilitychange", onVisibility);
       inflight.abort();
       healthController?.abort();
@@ -2934,6 +2973,7 @@ export function useFiles(project?: string | null, pinnedPath?: string | null): F
       window.removeEventListener(FILES_CHANGED_EVENT, onChanged);
     };
   }, [pinnedPath, projectStatus]);
+  if (project && project !== OVERVIEW && deniedProject === project) return { ...data, accessDenied: true };
   if (data.requestScope === requestScope) return data;
   const scopedFallback = filesClientCache.readScope(pinnedPath);
   const bus = isRuntimeUiEnabled() && typeof window !== "undefined" ? getRuntimeBus() : null;

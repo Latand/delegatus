@@ -10,7 +10,7 @@ import { parseViewerDeploymentListCursor, viewerDeploymentListLimit, viewerDeplo
   type ViewerDeploymentList, type ViewerDeploymentListOptions, type RuntimeStartupSessionEvidence, type RuntimeStartupOperationCursor } from "./contracts";
 
 
-import type { RuntimeDeliveryAction, RuntimeDeliveryActionClaim, RuntimeEventInput, RuntimeOperationCommand, RuntimeOperationResult, RuntimePendingEffect, RuntimeReceiptStatus, RuntimeReplay, RuntimeRetryOptions, RuntimeSession, RuntimeSessionRead, RuntimeSnapshot, RuntimeSocketRequest, RuntimeSocketResponse, RuntimeTransitionDetails, RuntimeTransitionOptions, ViewerDeploymentReceipt, ViewerDeploymentRequest, ViewerDeploymentStatus } from "./contracts";
+import type { SessionHead, RuntimeDeliveryAction, RuntimeDeliveryActionClaim, RuntimeEventInput, RuntimeOperationCommand, RuntimeOperationResult, RuntimePendingEffect, RuntimeReceiptStatus, RuntimeReplay, RuntimeRetryOptions, RuntimeSession, RuntimeSessionRead, RuntimeSnapshot, RuntimeSocketRequest, RuntimeSocketResponse, RuntimeTransitionDetails, RuntimeTransitionOptions, ViewerDeploymentReceipt, ViewerDeploymentRequest, ViewerDeploymentStatus } from "./contracts";
 import { RUNTIME_RPC_DEADLINE_MS, RUNTIME_SNAPSHOT_DEADLINE_MS, VIEWER_DEPLOYMENT_DEADLINE_MS } from "./deadlines";
 import { runtimeHostSocket } from "./flags";
 import { recordBlockingWait } from "@/lib/blockingWaits";
@@ -170,10 +170,11 @@ export interface RuntimeHostClient {
   }>;
   startupSessionEvidence?(ids: readonly string[], options?: RuntimeReadOptions & { includeEvidence?: boolean; pendingOperationsAfter?: RuntimeStartupOperationCursor }): Promise<RuntimeStartupSessionEvidence | null>;
   filesRevision?(): Promise<number>;
-  snapshot(signal?: AbortSignal, options?: { voiceBodiesFor?: string[]; timeoutMs?: number }): Promise<RuntimeSnapshot>;
+  snapshot(signal?: AbortSignal, options?: { workspaceIds?: string[]; voiceBodiesFor?: string[]; timeoutMs?: number }): Promise<RuntimeSnapshot>;
   /** The same snapshot as the UTF-8 JSON the host encoded, for a caller that
       only forwards it. Optional: a client without it answers `snapshot`. */
   snapshotBytes?(signal?: AbortSignal, options?: { voiceBodiesFor?: string[]; timeoutMs?: number }): Promise<Uint8Array>;
+  workspaceHeads?(signal: AbortSignal, summaryIds?: string[]): Promise<{ snapshotSeq: number; sessions: SessionHead[]; snapshot?: RuntimeSnapshot }>;
   events(after: number, signal?: AbortSignal): Promise<RuntimeReplay>;
   waitEvents(after: number, timeoutMs?: number, signal?: AbortSignal): Promise<RuntimeReplay>;
   append(event: RuntimeEventInput, authorize: () => void): Promise<unknown>;
@@ -292,14 +293,20 @@ export class UnixRuntimeHostClient implements RuntimeHostClient {
       return (await this.snapshot(undefined, { voiceBodiesFor: [] })).filesRevision;
     }
   }
-  snapshot(signal?: AbortSignal, options?: { voiceBodiesFor?: string[]; timeoutMs?: number }): Promise<RuntimeSnapshot> {
+  snapshot(signal?: AbortSignal, options?: { workspaceIds?: string[]; voiceBodiesFor?: string[]; timeoutMs?: number }): Promise<RuntimeSnapshot> {
     // The deadline belongs to this caller, never to the wire protocol.
-    const params = options?.voiceBodiesFor ? { voiceBodiesFor: options.voiceBodiesFor } : undefined;
+    const params = options?.workspaceIds || options?.voiceBodiesFor
+      ? { workspaceIds: options.workspaceIds, voiceBodiesFor: options.voiceBodiesFor } : undefined;
     return this.call("snapshot", params, options?.timeoutMs ?? this.snapshotTimeoutMs, signal) as Promise<RuntimeSnapshot>;
   }
   snapshotBytes(signal?: AbortSignal, options?: { voiceBodiesFor?: string[]; timeoutMs?: number }): Promise<Uint8Array> {
     const params = options?.voiceBodiesFor ? { voiceBodiesFor: options.voiceBodiesFor } : undefined;
     return this.call("snapshot", params, options?.timeoutMs ?? this.snapshotTimeoutMs, signal, true) as Promise<Uint8Array>;
+  }
+  async workspaceHeads(signal: AbortSignal, summaryIds?: string[]) {
+    const result = await this.call("snapshot", { workspaceHeads: true, summaryIds }, this.snapshotTimeoutMs, signal);
+    if (!result || typeof result !== "object" || !("workspaceHeads" in result)) throw new Error("workspace snapshot unavailable");
+    return result.workspaceHeads as { snapshotSeq: number; sessions: SessionHead[]; snapshot?: RuntimeSnapshot };
   }
   events(after: number, signal?: AbortSignal): Promise<RuntimeReplay> { return this.call("events", { after }, this.timeoutMs, signal) as Promise<RuntimeReplay>; }
   waitEvents(after: number, timeoutMs = 15_000, signal?: AbortSignal): Promise<RuntimeReplay> { return this.call("wait", { after, timeoutMs }, timeoutMs + 1_000, signal) as Promise<RuntimeReplay>; }

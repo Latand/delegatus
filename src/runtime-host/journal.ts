@@ -26,7 +26,7 @@ import { Database } from "bun:sqlite";
 
 import { codexAnswerMatchesDispatch, sameCodexRequest } from "@/lib/runtime/codexRequestReceipt";
 import {
-  RUNTIME_SCHEMA_VERSION, DeploymentAdmissionClosedError,
+  RUNTIME_SCHEMA_VERSION, RUNTIME_SNAPSHOT_INACTIVE_SESSION_LIMIT, type SessionHead, DeploymentAdmissionClosedError,
   compactViewerDeploymentError, parseViewerDeploymentListCursor, viewerDeploymentListCursor, viewerDeploymentListLimit,
   type ViewerDeploymentList, type ViewerDeploymentListOptions,
   RUNTIME_DELIVERY_DISCARDED_REASON,
@@ -122,7 +122,7 @@ export class RuntimeJournalAdmissionDeadlineError extends Error {
   }
 }
 
-export const RUNTIME_SNAPSHOT_INACTIVE_SESSION_LIMIT = 128;
+export { RUNTIME_SNAPSHOT_INACTIVE_SESSION_LIMIT };
 export const RUNTIME_SNAPSHOT_TERMINAL_DEPLOYMENT_LIMIT = 50;
 export const RUNTIME_SNAPSHOT_STALE_EDGE_RETENTION_MS = 7 * 24 * 60 * 60 * 1_000;
 /** The parsed-entity cache has to hold one whole snapshot population in both
@@ -2008,10 +2008,10 @@ export class RuntimeJournal {
 
   /** Older receipts recover kill authorship from their durable command. Audit
       events and their hashes remain intact; reasons never classify an origin. */
-  private presentReceipt(receipt: RuntimeOperationReceipt): RuntimeOperationReceipt {
+  private presentReceipt(receipt: RuntimeOperationReceipt, recoverOrigin = true): RuntimeOperationReceipt {
     if (receipt.status === "queued" && receipt.reason === "input-window-full"
       && this.now() - Date.parse(receipt.at) >= INPUT_WINDOW_RECHECK_MS) return { ...receipt, inputWindowOverdue: true };
-    if (receipt.kind !== "kill" || receipt.origin !== undefined) return receipt;
+    if (!recoverOrigin || receipt.kind !== "kill" || receipt.origin !== undefined) return receipt;
     const row = this.db.query<{ automatic: number | null }, [string]>(`
       SELECT json_type(request_json, '$.onlyIfIdle') = 'object' AS automatic
       FROM operations WHERE operation_id = ? AND json_extract(request_json, '$.kind') = 'kill'
@@ -2019,16 +2019,47 @@ export class RuntimeJournal {
     return row ? { ...receipt, origin: row.automatic ? "system" : "operator" } : receipt;
   }
 
-  private presentSession(session: RuntimeSession): RuntimeSession {
+  private presentSession(session: RuntimeSession, recoverOrigin = true): RuntimeSession {
     const presented = presentSession(session);
-    return { ...presented, recentReceipts: presented.recentReceipts.map((receipt) => this.presentReceipt(receipt)) };
+    return { ...presented, recentReceipts: presented.recentReceipts.map((receipt) => this.presentReceipt(receipt, recoverOrigin)) };
   }
 
   snapshot(): RuntimeSnapshot {
-    return this.snapshotAt(this.now());
+    return this.snapshotAt(this.now()).snapshot;
   }
 
-  private snapshotAt(now: number, voiceBodiesFor?: readonly string[], detached = true): RuntimeSnapshot {
+  // Session identities and revisions share one read fence, independent of
+  // the installation's inactive display window.
+  workspaceHeads(summaryIds?: string[]) {
+    if (summaryIds) {
+      // A stream needs the private position, every revision (even outside
+      // the display window) and the selected bodies from one SQLite read.
+      const { snapshot, heads } = this.snapshotAt(this.now(), [], true, { ids: summaryIds, includeHeads: true });
+      return { snapshotSeq: snapshot.snapshotSeq, sessions: heads!, snapshot };
+    }
+    this.db.exec("BEGIN");
+    try {
+      return { snapshotSeq: this.publishedSeq(), sessions: this.readSessionHeads() };
+    } finally { this.db.exec("ROLLBACK"); }
+  }
+
+  private readSessionHeads() {
+    // Preserve the display order through workspace filtering, before applying the limit.
+    return this.db.query<SessionHead, []>(this.sessionHostMetadata.ready
+      ? `SELECT entities.id AS conversationId, revision, inactive
+         FROM session_host_metadata AS metadata JOIN entities ON entities.kind = 'session' AND entities.id = metadata.id
+         ORDER BY metadata.checkpoint_seq DESC, metadata.id DESC`
+      : `SELECT id AS conversationId, revision, COALESCE(json_extract(state_json, '$.host') IN ('dead','unhosted'), 0) AS inactive
+         FROM entities WHERE kind = 'session' ORDER BY checkpoint_seq DESC, id DESC`).all();
+  }
+
+  workspaceSnapshot(ids: string[], voiceBodiesFor?: string[]) {
+    return this.snapshotAt(this.now(), voiceBodiesFor, true, { ids }).snapshot;
+  }
+
+  private snapshotAt(now: number, voiceBodiesFor?: readonly string[], detached = true,
+    workspace?: { ids: string[]; includeHeads?: boolean }) {
+    const workspaceIds = workspace && JSON.stringify(workspace.ids);
     this.db.exec("BEGIN");
     try {
       // Pin the main database: every stamp and body below comes from this read.
@@ -2036,6 +2067,8 @@ export class RuntimeJournal {
       this.prepareEntityReads();
       this.readingSnapshot = true;
       this.detachedSnapshot = detached;
+      // A member cannot depend on the globally retained command for a legacy kill origin.
+      const sessions = this.snapshotSessionValues(voiceBodiesFor, workspaceIds).map(session => this.presentSession(session, workspaceIds === undefined));
       const snapshot: RuntimeSnapshot = {
         schemaVersion: RUNTIME_SCHEMA_VERSION,
         snapshotSeq,
@@ -2043,19 +2076,22 @@ export class RuntimeJournal {
         serverTime: new Date(now).toISOString(),
         runtime: { hostEpoch: Number(this.meta("host_epoch")), health: this.meta("health") },
         filesRevision: Number(this.meta("files_revision")),
-        sessions: this.snapshotSessionValues(voiceBodiesFor).map((session) => this.presentSession(session)),
+        sessions,
         attentions: this.entityValues<RuntimeAttention>("attention"),
-        recentOperations: visibleReceipts(
-          this.recentEntityValues<RuntimeOperationReceipt>("operation", 100),
-        ).map((receipt) => this.presentReceipt(runtimePresentationReceipt(receipt))),
-        edges: this.snapshotEdgeValues(now),
+        // Each session already retains its eight latest receipts across journal compaction.
+        recentOperations: workspaceIds === undefined
+          ? visibleReceipts(this.recentEntityValues<RuntimeOperationReceipt>("operation", 100))
+            .map(receipt => this.presentReceipt(runtimePresentationReceipt(receipt)))
+          : sessions.flatMap(session => session.recentReceipts),
+        edges: workspaceIds === undefined ? this.snapshotEdgeValues(now) : [],
         flows: this.scopedValues<RuntimeSnapshot["flows"][number]["value"]>("flow"),
         workflows: this.scopedValues<RuntimeSnapshot["workflows"][number]["value"]>("workflow"),
         tasks: this.scopedValues<RuntimeSnapshot["tasks"][number]["value"]>("task"),
-        deployments: this.snapshotDeploymentValues(),
+        deployments: workspaceIds === undefined ? this.snapshotDeploymentValues() : [],
       };
+      const heads = workspace?.includeHeads ? this.readSessionHeads() : undefined;
       this.db.exec("COMMIT");
-      return snapshot;
+      return { snapshot, heads };
     } catch (error) {
       try { this.db.exec("ROLLBACK"); } catch { /* transaction already closed */ }
       this.clearEntityReads();
@@ -2091,7 +2127,7 @@ export class RuntimeJournal {
     /* Collection and serialization are measured apart: the two have different
        fixes, and a cache hit above costs neither. */
     this.snapshotRebuilds += 1;
-    const snapshot = measureBlocking("snapshot-collect", "runtime-journal", () => performanceSpans.sync("runtime.collect", () => this.snapshotAt(now, voiceBodiesFor, false)));
+    const snapshot = measureBlocking("snapshot-collect", "runtime-journal", () => performanceSpans.sync("runtime.collect", () => this.snapshotAt(now, voiceBodiesFor, false).snapshot));
     const json = measureBlocking("snapshot-serialize", "runtime-journal", () => performanceSpans.sync("runtime.stringify", () => JSON.stringify(snapshot)));
     if (voiceBodiesFor === undefined || voiceBodiesFor.length === 0)
       this.snapshotCaches.set(scope, { changes, expiresAt: this.snapshotEdgeExpiry(now), json });
@@ -4188,13 +4224,18 @@ export class RuntimeJournal {
     return value;
   }
 
-  private snapshotSessionValues(voiceBodiesFor?: readonly string[]): RuntimeSession[] {
+  private snapshotSessionValues(voiceBodiesFor?: readonly string[], workspaceIds?: string): RuntimeSession[] {
     // SQLite removes the heavy bodies before they cross into JS. The original
     // entity, receipts, tombstones and full snapshot API remain unchanged.
     // The stamp comes from the compact metadata row once it is ready, so
     // checking it never walks a large body's overflow pages.
     const stamp = this.sessionHostMetadata.ready ? "metadata.checkpoint_seq" : "entities.checkpoint_seq";
-    return this.snapshotSessionRows<{ id: string; stamp: number }>(`entities.id AS id, ${stamp} AS stamp`, [])
+    const rows = workspaceIds === undefined
+      ? this.snapshotSessionRows<{ id: string; stamp: number }>(`entities.id AS id, ${stamp} AS stamp`, [])
+      : this.db.query<{ id: string; stamp: number }, [string]>(
+        "SELECT id, checkpoint_seq AS stamp FROM entities WHERE kind = 'session' AND id IN (SELECT value FROM json_each(?))",
+      ).all(workspaceIds);
+    return rows
       .map(row => this.snapshotEntity<RuntimeSession>("session", row.id, row.stamp,
         voiceBodiesFor !== undefined && row.id !== (voiceBodiesFor[0] ?? ""), true))
       .sort((left, right) => left.conversationId.localeCompare(right.conversationId));

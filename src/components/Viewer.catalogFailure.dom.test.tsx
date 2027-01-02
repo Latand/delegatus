@@ -107,13 +107,13 @@ afterEach(() => {
 /** Everything `Viewer` fetches. Only `/api/files` is under test; every other
     endpoint 404s so its owner takes its own "no data" path rather than needing
     a hand-built fixture here. */
-function stubFetch(filesResponse: () => Response) {
+function stubFetch(filesResponse: (url: string) => Response) {
   let filesCalls = 0;
   globalThis.fetch = mock(async (input: string | URL | Request) => {
     const url = String(input);
     if (url.startsWith("/api/files")) {
       filesCalls += 1;
-      return filesResponse();
+      return filesResponse(url);
     }
     return new Response("not found", { status: 404 });
   }) as unknown as typeof fetch;
@@ -198,6 +198,43 @@ test("a project restored from localStorage names the catalog failure instead of 
   /* And never the affirmative idle copy for a catalog nobody could read. */
   expect(host.textContent).not.toContain(en["common.nothingRunning"]);
   expect(host.textContent).not.toContain(en["overview.firstRunTitle"]);
+});
+
+for (const hash of ["#p=hidden", "#f=%2Fhidden.jsonl"]) {
+  test(`an access key refusal keeps the catalog error for ${hash}`, async () => {
+    dom.location.hash = hash;
+    const calls = stubFetch(() => new Response("access denied: key required", { status: 403 }));
+    const host = await mountViewer();
+    expect(calls()).toBeGreaterThan(0);
+    expect(host.querySelector("[data-project-access-denied]")).toBeNull();
+    expect(host.querySelector("[data-catalog-error]")).toBeTruthy();
+  });
+}
+
+for (const hash of ["#p=hidden", "#p=unknown", "#f=%2Fhidden.jsonl", "#f=%2Funknown.jsonl"]) {
+  test(`a refused link shows only the same access notice for ${hash}`, async () => {
+    dom.location.hash = hash;
+    stubFetch(url => url.includes("project=") && hash.startsWith("#p=") || url.includes("path=")
+      ? new Response(null, { status: 403, headers: { "x-llv-workspace-error": "workspace_forbidden" } }) : Response.json([]));
+    const host = await mountViewer();
+    expect(host.textContent).toBe(en["viewer.noProjectAccess"] + en["viewer.backToOverview"]);
+    await act(async () => host.querySelector("button")!.click());
+    expect(host.querySelector("[data-project-access-denied]")).toBeNull();
+  });
+}
+
+test("a confirmed member's open board learns from its presence request that the project is out of reach", async () => {
+  const { setTeamViewForTests } = await import("@/components/team/teamClient");
+  setTeamViewForTests({ mode: "team", members: [], me: {
+    id: "member", name: "member", role: "member", initials: "A", status: "active", color: "teal", telegram: null,
+  }, methods: { approval: false, telegram: { available: false, botUsername: null }, passkey: { available: false } } });
+  try {
+    dom.location.hash = "#p=hidden";
+    stubFetch(url => url.includes("project=")
+      ? new Response(null, { status: 403, headers: { "x-llv-workspace-error": "workspace_forbidden" } }) : Response.json([]));
+    const host = await mountViewer();
+    expect(host.querySelector("[data-project-access-denied]")).not.toBeNull();
+  } finally { act(() => setTeamViewForTests(null)); }
 });
 
 test("a project restored from a #p= hash gets the same failure treatment", async () => {

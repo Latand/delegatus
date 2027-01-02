@@ -1,5 +1,7 @@
+import { createHash } from "node:crypto";
+import { agentRegistry } from "@/lib/agent/registry";
 import type { FilesResponse } from "@/lib/types";
-import type { RuntimeEvent, RuntimeSnapshot } from "@/lib/runtime/contracts";
+import { RUNTIME_SNAPSHOT_INACTIVE_SESSION_LIMIT, type RuntimeEvent, type RuntimeSnapshot, type SessionHead } from "@/lib/runtime/contracts";
 import { workspaceConversationProject, workspaceConversationResolver } from "./workspaceRoute";
 import type { workspaceScope } from "./workspaceAccess";
 
@@ -48,17 +50,53 @@ export function workspaceFiles(scope: Scope, source: FilesResponse): FilesRespon
   };
 }
 
-export async function workspaceRuntime(scope: Scope, snapshot: RuntimeSnapshot, refresh?: () => Scope | null): Promise<RuntimeSnapshot> {
+// A journal revision counts events of exactly one session. Adding only
+// visible session heads gives a cursor independent of the installation.
+export function workspaceSequence(sessions: readonly { revision: number }[]): number {
+  return sessions.reduce((sum, session) => sum + session.revision, 0);
+}
+
+export function workspaceCursor(scope: Scope, sessions: readonly { conversationId: string }[]): string {
+  return createHash("sha256").update(JSON.stringify([
+    scope.memberId, scope.projectFilter.allowed, sessions.map(row => row.conversationId).sort(),
+  ])).digest("base64url");
+}
+
+// Resolve a population against one registry and alias view, without a database read per id.
+export function visibleSessions<T extends { conversationId: string }>(scope: Scope, rows: readonly T[],
+  resolve: Awaited<ReturnType<typeof workspaceConversationResolver>>) {
+  const registry = agentRegistry().readOnlySnapshot();
+  return rows.filter(({ conversationId: id }) => {
+    // The scope canonicalizes project keys. Aliases, paths and cwd fallbacks
+    // still go through the full conversation resolver.
+    const row = id.startsWith("conversation_") && !registry.conversationAliases[id]
+      ? registry.conversations[id] : undefined;
+    const project = row?.projectOwnership?.project?.trim() || row?.generations.at(-1)?.launchProfile?.project?.trim();
+    return scope.access(project || resolve(id)) !== "none";
+  });
+}
+
+/** Heads arrive newest first. Only the body request has a display limit. */
+export function workspaceSessionIds(visible: readonly SessionHead[]): string[] {
+  let ended = 0;
+  return visible.filter(row => !row.inactive || ++ended <= RUNTIME_SNAPSHOT_INACTIVE_SESSION_LIMIT).map(row => row.conversationId);
+}
+
+export async function workspaceRuntime(scope: Scope, snapshot: RuntimeSnapshot, refresh?: () => Scope | null,
+  heads: readonly Pick<SessionHead, "conversationId" | "revision">[] = snapshot.sessions): Promise<RuntimeSnapshot> {
   if (scope.owner) return snapshot;
-  const projects = new Map<string, string | null>();
-  const admitted = new Set<string>();
   const resolve = await workspaceConversationResolver();
-  for (const session of snapshot.sessions) projects.set(session.conversationId, resolve(session.conversationId));
   const latest = refresh ? refresh() : scope;
-  for (const [id, project] of projects) if (latest?.access(project) !== "none" && latest) admitted.add(id);
+  const visible = latest ? visibleSessions(latest, heads, resolve) : [];
+  const admitted = new Set(visible.map(row => row.conversationId));
   scope = latest ?? { ...scope, access: () => "none" };
   return {
     ...snapshot,
+    // A reconnect must not reveal changes to boards outside this scope.
+    filesRevision: 0,
+    snapshotSeq: workspaceSequence(visible),
+    workspaceCursor: workspaceCursor(scope, visible),
+    retentionFloorSeq: 0,
     sessions: snapshot.sessions.filter(row => admitted.has(row.conversationId)),
     attentions: snapshot.attentions.filter(row => admitted.has(row.conversationId)),
     recentOperations: snapshot.recentOperations.filter(row => admitted.has(row.conversationId)),

@@ -87,6 +87,72 @@ const LAUNCH: LaunchOptions = { headless: true, args: ["--no-sandbox"], ...(proc
 /** Where a memory-profile block keeps its frames: under MEMORY_PROFILE_OUT when set, otherwise under .artifacts. */
 const memoryOut = (name: string) => process.env.MEMORY_PROFILE_OUT ? path.resolve(process.env.MEMORY_PROFILE_OUT, name) : path.resolve(".artifacts", name);
 
+describe("orchestrator project accounts", () => {
+  browserTest("project account choices and denied links", async () => {
+    const out = path.join(process.env.LLV_EVIDENCE_DIR ?? ".artifacts", "seat-accounts");
+    fs.mkdirSync(out, { recursive: true });
+    const server = await serveEvidenceFixture(fs.mkdtempSync(path.join(os.tmpdir(), "seat-frames-")));
+    const browser = await chromium.launch(LAUNCH);
+    try {
+      for (const width of [390, 1440]) for (const lang of ["en", "uk"] as const) for (const theme of ["light", "dark"] as const) {
+        const phone = width === 390;
+        for (const pool of ["allowed", "missing", "denied", "login", "rotate-login"]) {
+          const rotate = pool === "rotate-login";
+          const scenario = rotate ? "seat-head" : "orchestrator-first";
+          const { context, page, pageErrors } = await openFixture(browser, `${server.base}?scenario=${scenario}&pool=${pool}`, { width, height: phone ? 844 : 960 }, theme, lang, "reduce", phone);
+          try {
+            const shot = async (name: string) => {
+              await page.screenshot({ path: path.join(out, `${name}-${width}-${lang}-${theme}.png`), animations: "disabled" });
+              expect(pageErrors).toEqual([]);
+            };
+            if (pool === "denied") {
+              await page.locator("[data-project-access-denied]").waitFor();
+              await shot(pool);
+              continue;
+            }
+            if (rotate) {
+              if (phone) await page.locator("[data-mobile2-open=seat]").first().click();
+              else await page.locator("[data-attention-toast-dismiss]").first().click({ timeout: 2000 }).catch(() => {});
+              await page.locator("[data-orchestrator-rotate]").first().click();
+              await page.locator('[data-orchestrator-draft="rotate"]').waitFor();
+            } else {
+              if (phone) await page.locator("[data-mobile2-seat-invitation]").click();
+              await page.locator("[data-orchestrator-runs-on-change]").click();
+            }
+            const selected = page.locator('[data-launch-account][aria-checked="true"]');
+            const warning = page.locator("[data-seat-account-warning]");
+            if (phone) {
+              const row = page.locator("[data-launch-account-row]");
+              await row.waitFor();
+              expect(await row.evaluate(node => node.scrollWidth <= node.clientWidth)).toBe(true);
+            }
+            if (pool === "missing" || pool.endsWith("login")) {
+              await warning.waitFor();
+              if (pool.endsWith("login")) {
+                const login = warning.locator("button");
+                await login.scrollIntoViewIfNeeded();
+                expect(await login.textContent()).toContain("Account B");
+                expect(await login.evaluate(node => node.scrollWidth <= node.clientWidth)).toBe(true);
+              }
+              expect(await selected.count()).toBe(0);
+              expect(await page.locator("[data-orchestrator-confirm]").isDisabled()).toBe(true);
+              await shot(pool);
+            } else {
+              await selected.waitFor();
+              expect(await selected.getAttribute("data-launch-account")).toBe("spare");
+              await shot(pool);
+              await page.locator('[data-launch-account="primary"]').click();
+              await warning.waitFor();
+              expect(await selected.getAttribute("data-launch-account")).toBe("primary");
+              await shot("foreign");
+            }
+          } finally { await context.close(); }
+        }
+      }
+    } finally { await browser.close(); server.stop(); }
+  }, 240_000);
+});
+
 describe("public provisioning step", () => {
   browserTest("provisioning step and age fit the desktop board", async () => {
     const { captureProvisioningStepGeometry, ownedBrowserSocketEnvironment } = await import("./issue1695BrowserHarness");
@@ -59600,6 +59666,145 @@ describe("agent attention while writing", () => {
       }
     } finally { await browser.close(); server.stop(); }
   }, 120_000);
+});
+
+describe("live workspace board", () => {
+  browserTest("an invited member sees owner writes across a disconnect and an API restart", async () => {
+    const { TeamStore } = await import("@/lib/team/store");
+    const { createWorkspace } = await import("@/lib/team/workspaces");
+    const { MEMBER_COOKIE, mintSession } = await import("@/lib/team/sessions");
+    const scratch = fs.mkdtempSync(path.join(os.tmpdir(), "live-board-"));
+    const store = new TeamStore(path.join(scratch, "team", "team.sqlite"));
+    const createdAt = "2026-01-01T00:00:00.000Z";
+    const person = (role: "owner" | "member") => {
+      const row = { id: "m_" + role, name: role, role, color: "teal" as const, status: "active" as const,
+        telegram: null, createdAt, createdBy: "claim", revokedAt: null };
+      store.insertMember(row);
+      return row;
+    };
+    const owner = person("owner"), member = person("member");
+    const workspace = "w_" + "a".repeat(32);
+    createWorkspace(store, owner, { id: workspace, name: "Shared", projects: ["atlas"] });
+    store.putWorkspaceMember(workspace, member.id, "member", owner.id, createdAt);
+    const start = async () => {
+      const ready = Promise.withResolvers<string>();
+      const child = Bun.spawn([process.execPath, path.join(import.meta.dir, "workspaceBoardServer.fixture.ts")], {
+        env: { ...process.env, LLV_STATE_DIR: scratch }, stderr: "inherit",
+        ipc(message) { if (typeof message === "string") ready.resolve(message); },
+      });
+      void child.exited.then(code => ready.reject(new Error("board API exited " + code)));
+      return { origin: await ready.promise, stop: async () => { child.kill(); await child.exited; } };
+    };
+    let api: Awaited<ReturnType<typeof start>> | undefined;
+    const failures: string[] = [];
+    const proxy = async (request: Request) => {
+      if (!api) return new Response(null, { status: 503 });
+      const url = new URL(request.url);
+      const headers = new Headers(request.headers);
+      headers.set("accept-encoding", "identity");
+      const response = await fetch(api.origin + url.pathname + url.search, { headers, method: request.method, body: request.body });
+      if (response.status >= 400) failures.push(`${request.method} ${url.pathname} ${response.status}`);
+      return response;
+    };
+    const routes: Record<string, unknown> = { "/api/team": proxy, "/api/team/workspaces": proxy, "/api/tasks": proxy, "/api/files": proxy };
+    const server = await serveEvidenceFixture(path.join(scratch, "bundle"), undefined, routes);
+    const browser = await chromium.launch(LAUNCH);
+    type Board = typeof window & { liveBoard: {
+      requests: string[]; connection(): string;
+      createTask: typeof import("@/components/tasks/taskApi").createTask;
+      updateTask: typeof import("@/components/tasks/taskApi").updateTask;
+    } };
+    const open = async (actor: typeof owner, width = 1440) => {
+      const context = await browser.newContext({ viewport: { width, height: 700 }, reducedMotion: "reduce" });
+      const session = mintSession(store, actor.id, actor === owner ? "claim" : "invite", { browser: "chrome", surface: "desktop" });
+      await context.addCookies([{ name: MEMBER_COOKIE, value: session.value, url: server.base }]);
+      const page = await context.newPage();
+      await page.goto(server.base + "?scenario=workspace-live&streaming=1" + (actor === member ? "&mux=1" : ""));
+      await page.waitForFunction(() => (window as Board).liveBoard.connection() === "live");
+      if (width === 390) {
+        await page.locator("[data-mobile2-seat-open]").first().click({ timeout: 5000 });
+        await page.locator("[data-orchestrator-sheet-state]").first().waitFor({ timeout: 5000 });
+      } else {
+        await page.locator("[data-kanban-board]").waitFor();
+        if (width === 1440) await page.locator("[data-orchestrator-toggle]").first().click({ timeout: 5000 });
+        await page.locator("[data-orchestrator-panel]").first().waitFor({ timeout: 5000 });
+      }
+      return page;
+    };
+    try {
+      api = await start();
+      // Prime the plain summary before the owner's first board-protocol read.
+      const reader = await open(member);
+      const writer = await open(owner);
+      const tablet = await open(member, 820);
+      const phone = await open(member, 390);
+      const started = performance.now();
+      const requests = (page: Page) => page.evaluate(() => (window as Board).liveBoard.requests);
+      const nextRead = () => reader.waitForResponse(r => r.url().includes("/api/files?view=summary")
+        && Boolean(r.request().headers()["if-none-match"]), { timeout: 5000 });
+      await nextRead();
+      const create = async (text: string, project = "atlas") => {
+        const result = await writer.evaluate(args => (window as Board).liveBoard.createTask(args),
+          { text, project, placement: "unplaced" as const, clientRequestId: "create-" + text });
+        if ("error" in result) throw new Error(result.error);
+        routes["/api/tasks/" + result.task.id] = proxy;
+        return result.task.id;
+      };
+      const visible = async (id: string, status: string, since: number) => {
+        const selector = `.column[data-status="${status}"] .card[data-id="task:${id}"]`;
+        await Promise.all([writer, reader].map(page => page.locator(selector).waitFor({ timeout: 5000 })));
+        const elapsed = performance.now() - since;
+        console.log("workspace board", status, Math.round(elapsed), "ms");
+        expect(elapsed).toBeLessThan(5000);
+      };
+      for (const phase of ["live", "reconnect", "restart"]) {
+        if (phase === "restart") {
+          const prior = api;
+          api = undefined;
+          await prior.stop();
+          expect((await nextRead()).status()).toBe(503);
+          api = await start();
+        }
+        if (phase === "reconnect") {
+          const lost = reader.waitForEvent("requestfailed", { predicate: r => r.url().includes("/api/files?view=summary"), timeout: 5000 });
+          await reader.context().setOffline(true);
+          await lost;
+        }
+        const id = await create(phase);
+        const created = performance.now();
+        if (phase === "reconnect") await reader.context().setOffline(false);
+        await visible(id, "inbox", created);
+        expect(await writer.evaluate(id => (window as Board).liveBoard.updateTask(id, { status: "done" }), id)).toBeNull();
+        await visible(id, "done", performance.now());
+      }
+      const foreign = await create("outside", "other");
+      const unchanged = await nextRead();
+      expect(unchanged.status()).toBe(304);
+      expect(failures).toEqual([]);
+      expect(await reader.locator(`.card[data-id="task:${foreign}"]`).count()).toBe(0);
+      await reader.waitForTimeout(Math.max(0, 65_000 - (performance.now() - started)));
+      const { workspaceRouteDecision } = await import("@/lib/team/workspaceRoutes");
+      const ownerOnly = (request: string) => {
+        const url = new URL(request, server.base);
+        return url.pathname.startsWith("/api/") && (workspaceRouteDecision(url.pathname) === "owner"
+          || (url.pathname === "/api/files" && url.searchParams.get("view") === "storage-health"));
+      };
+      for (const page of [reader, tablet, phone]) expect((await requests(page)).filter(ownerOnly)).toEqual([]);
+      const calls = await requests(writer);
+      expect(calls.filter(url => url.startsWith("/api/monitor/seat-tick/settings")).length).toBeGreaterThanOrEqual(2);
+      for (const path of ["/api/files?view=storage-health", "/api/self-update/events", "/api/view/presence", "/api/attention?",
+        "/api/external-relay/conversations", "/api/accounts", "/api/account-project-bindings", "/api/resources", "/api/limits", "/api/telegram",
+        "/api/onboarding", "/api/telemetry", "/api/staging", "/api/operator/settings", "/api/voice-companion/settings"]) {
+        expect(calls.some(url => url.startsWith(path)), path).toBe(true);
+      }
+    } finally {
+      await browser.close();
+      server.stop();
+      await api?.stop();
+      store.close();
+      fs.rmSync(scratch, { recursive: true, force: true });
+    }
+  }, 90_000);
 });
 
 describe("project removal", () => {

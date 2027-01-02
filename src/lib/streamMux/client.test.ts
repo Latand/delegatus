@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 
-import { createStreamMux, followPageLifecycle, type EventStream, type StreamEvent, type StreamMuxDeps } from "./client";
+import { createStreamMux, followPageLifecycle, followReader, type EventStream, type StreamEvent, type StreamMuxDeps } from "./client";
 import { encodeMuxEvent, createSseParser, type MuxOp } from "./protocol";
 
 /** An EventSource under the test's hand. */
@@ -607,4 +607,41 @@ test("reconnect delays retain their exact progression, cap, and success reset", 
   await h.advance(1);
   expect(h.physical()).toHaveLength(count + 1);
   h.mux.suspend();
+});
+
+test("a late team answer selects one shared transport for owner and solo, direct only for a member", async () => {
+  const { refreshTeamView, setTeamViewForTests } = await import("@/components/team/teamClient");
+  const original = globalThis.fetch;
+  try {
+    for (const role of ["owner", "solo", "member"] as const) {
+      setTeamViewForTests(null);
+      const h = harness();
+      const stop = followReader(h.mux);
+      const reply = Promise.withResolvers<Response>();
+      globalThis.fetch = Object.assign(() => reply.promise, { preconnect: original.preconnect });
+      const loaded = refreshTeamView();
+      const channel = h.mux.open("/api/runtime/stream?after=0");
+      h.mux.open("/api/logs/stream").close();
+      expect(h.sources).toEqual([]);
+      reply.resolve(Response.json(role === "solo" ? { mode: "solo" } : { mode: "team", me: { id: role, role }, members: [] }));
+      await loaded;
+      expect(h.sources).toHaveLength(1);
+      if (role === "member") {
+        expect(h.sources[0].url).toBe("/api/runtime/stream?after=0");
+        expect(h.posts).toEqual([]);
+      } else {
+        const second = h.mux.open("/api/self-update/events");
+        h.sources[0].say("ready", "");
+        await h.settle();
+        expect(h.sources.map(row => row.url)).toEqual([expect.stringMatching(/^\/api\/streams\?/)]);
+        expect(h.posts.flatMap(post => post.ops)).toHaveLength(2);
+        second.close();
+      }
+      channel.close();
+      stop();
+    }
+  } finally {
+    globalThis.fetch = original;
+    setTeamViewForTests(null);
+  }
 });

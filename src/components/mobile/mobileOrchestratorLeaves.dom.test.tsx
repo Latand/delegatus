@@ -9,6 +9,7 @@ import { resetMobileNavForTests } from "./mobileNav";
 import { translate } from "@/lib/i18n";
 import { ORCHESTRATOR_PROMPT_VERSION } from "@/lib/orchestrator/prompt";
 import type { FileEntry } from "@/lib/types";
+import { soloReader } from "@/test-helpers/soloReader";
 
 /*
  * The seat card in the phone's OTHER two leaves (PRD #976 decision 5, issue
@@ -27,6 +28,7 @@ import type { FileEntry } from "@/lib/types";
  * with its own data — order it, search it, empty it — can reach the pin.
  */
 
+soloReader();
 const actualRuntimeHooks = await import("@/hooks/useRuntime");
 const actualConversationCatalogHooks = await import("@/hooks/useConversationCatalog");
 const inertRuntime = { enabled: false, connection: "offline" as const, resyncedAt: null, store: emptyStore() };

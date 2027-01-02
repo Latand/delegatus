@@ -185,7 +185,16 @@ export class RuntimeHost {
         if (!this.runtimeHostHealth) throw new Error("runtime-host startup evidence is unavailable");
         result = this.runtimeHostHealth();
       } else if (request.method === "files-revision") result = this.journal.filesRevision();
-      else if (request.method === "snapshot") result = new PreserializedJson(this.journal.snapshotJson(Array.isArray(request.params?.voiceBodiesFor)
+      else if (request.method === "snapshot" && request.params?.workspaceHeads === true) {
+        const ids = request.params.summaryIds;
+        if (ids !== undefined && (!Array.isArray(ids) || ids.some(id => typeof id !== "string"))) throw new Error("invalid workspace sessions");
+        result = { workspaceHeads: this.journal.workspaceHeads(ids) };
+      } else if (request.method === "snapshot" && request.params?.workspaceIds !== undefined) {
+        const ids = request.params.workspaceIds;
+        if (!Array.isArray(ids) || ids.some(id => typeof id !== "string")) throw new Error("invalid workspace sessions");
+        const voice = request.params.voiceBodiesFor;
+        result = this.journal.workspaceSnapshot(ids, Array.isArray(voice) ? voice.slice(0, 1) : undefined);
+      } else if (request.method === "snapshot") result = new PreserializedJson(this.journal.snapshotJson(Array.isArray(request.params?.voiceBodiesFor)
         ? request.params.voiceBodiesFor.filter((id): id is string => typeof id === "string").slice(0, 1)
         : undefined));
       else if (request.method === "session-read") result = this.journal.readSession({

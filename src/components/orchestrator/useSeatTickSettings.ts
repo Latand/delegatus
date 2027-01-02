@@ -1,5 +1,6 @@
 "use client";
 
+import { useOwnerReadsWithheld } from "@/components/team/teamClient";
 import { useCallback, useEffect, useRef, useState } from "react";
 
 import type { SeatTickSettingsAnswer } from "@/lib/monitor/seatTickSettingsAnswer";
@@ -267,6 +268,7 @@ function newest(first: SeatTickSettingsAnswer | null, second: SeatTickSettingsAn
  * over. Writes go through the route as they always did.
  */
 export function useSeatTickSettings(project: string, enabled: boolean, view: "panel" | "summary" = "panel", carried: SeatTickSettingsAnswer | null = null): SeatTickSettingsRead {
+  const withheld = useOwnerReadsWithheld();
   const key = `${project}:${view}`;
   const carriedNow = view === "summary" && carried?.project === project && carried.view === "summary" ? carried : null;
   const carriedRef = useRef(carriedNow);
@@ -324,6 +326,7 @@ export function useSeatTickSettings(project: string, enabled: boolean, view: "pa
   }, [view, enabled, setOwn]);
 
   const refresh = useCallback(async () => {
+    if (withheld) return;
     try {
       settle(project, await fetchSeatTickSettings(project, undefined, view));
     } catch {
@@ -331,7 +334,7 @@ export function useSeatTickSettings(project: string, enabled: boolean, view: "pa
          so with its own tone. */
       setFailed(true);
     }
-  }, [project, view, settle]);
+  }, [project, view, settle, withheld]);
 
   /* The carried reading is also this tab's cached one, as a read of its own would
      leave it, so the panel's overtaken-record rule sees it. */
@@ -343,7 +346,7 @@ export function useSeatTickSettings(project: string, enabled: boolean, view: "pa
     }
   }, [key, carriedNow]);
 
-  const reads = enabled && carriedNow === null;
+  const reads = !withheld && enabled && carriedNow === null;
   useEffect(() => {
     if (!reads) return;
     const controller = new AbortController();
@@ -427,8 +430,8 @@ export function useSeatTickSettings(project: string, enabled: boolean, view: "pa
 
   return {
     project,
-    answer: shown,
-    record: current,
+    answer: withheld ? null : shown,
+    record: withheld ? null : current,
     failed,
     saving: pending !== null && pending.project === key,
     error,

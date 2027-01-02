@@ -2,6 +2,7 @@
 
 import { useEffect, useMemo, useState } from "react";
 
+import { startLaunchRead } from "@/components/draft/launchRead";
 import { CATALOG_REFRESH_EVENT, type LaunchAccountCatalog, type LaunchEngine } from "@/components/draft/AgentLaunchControls";
 import type { AccountOption } from "@/components/RuntimePill";
 import { useTeamView } from "@/components/team/teamClient";
@@ -33,21 +34,16 @@ export function useProjectAccounts(project: string, enabled: boolean): ProjectAc
   const [answer, setAnswer] = useState<{ project: string; view: ProjectAccountsView } | null>(null);
   useEffect(() => {
     if (!enabled || !project) return;
-    let cancelled = false;
-    const read = () => {
-      void fetch(`/api/team/project-accounts?project=${encodeURIComponent(project)}`, { cache: "no-store" })
-        .then(async (response) => {
-          if (!response.ok || cancelled) return;
-          const body = await response.json() as ProjectAccountsView;
-          if (!cancelled) setAnswer({ project, view: body });
-        })
-        .catch(() => {});
-    };
-    read();
-    window.addEventListener(CATALOG_REFRESH_EVENT, read);
+    const reader = startLaunchRead(async signal => {
+      const response = await fetch(`/api/team/project-accounts?project=${encodeURIComponent(project)}`, { cache: "no-store", signal });
+      if (response.ok) return await response.json() as ProjectAccountsView;
+    }, view => {
+      if (view) setAnswer({ project, view });
+    });
+    window.addEventListener(CATALOG_REFRESH_EVENT, reader.refresh);
     return () => {
-      cancelled = true;
-      window.removeEventListener(CATALOG_REFRESH_EVENT, read);
+      reader.stop();
+      window.removeEventListener(CATALOG_REFRESH_EVENT, reader.refresh);
     };
   }, [project, enabled]);
   return enabled && answer?.project === project ? answer.view : null;

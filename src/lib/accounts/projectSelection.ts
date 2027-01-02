@@ -248,9 +248,10 @@ export function selectProjectAccount(input: ProjectAccountSelectionInput): Proje
        explicit seam — a second copy riding on this return value would be a
        second place for the two to disagree. */
     if (!input.ranking && input.requestedChoice === "explicit") return { kind: "available", accountId: requestedId };
-    // When the incumbent has left the binding, report the actual project list,
-    // including accounts that could continue only on their own seat.
-    if (input.ranking === "seat-recovery" && requestedId === input.incumbentId && (input.engine === "claude" || input.engine === "codex")) {
+    // Report the actual project list for an account outside it, including
+    // accounts that could continue only on their own seat. A replacement that
+    // dropped the incumbent's pin names no incumbent here.
+    if (input.ranking === "seat-recovery" && (input.engine === "claude" || input.engine === "codex")) {
       const bound = allowedAccountIdsForProject(input.project, input.engine, input.bindings);
       if (bound && !bound.includes(requestedId)) return { kind: "not_allowed", accountId: requestedId, allowedAccountIds: bound };
     }
