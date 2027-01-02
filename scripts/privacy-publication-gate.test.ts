@@ -5191,11 +5191,11 @@ describe("mergeBoundaryReview", () => {
     const pair = `${approved.name} <${approved.email}>`;
     const different = `${other.name} <${other.email}>`;
     const record = async (author: string, committer: string, options: {
-      parent?: string; message?: string; malformed?: boolean; encoding?: string;
+      parent?: string; message?: string; malformed?: boolean; encoding?: string; stray?: string;
     } = {}) => {
-      const { parent = base, message = "Fixture", malformed, encoding } = options;
+      const { parent = base, message = "Fixture", malformed, encoding, stray } = options;
       const body = `tree ${tree}\n` + (parent ? `parent ${parent}\n` : "")
-        + `author ${author} 1 +0000\ncommitter ${committer} 1 +0000\n`
+        + `author ${author} 1 +0000\n` + (stray ? `${stray}\n` : "") + `committer ${committer} 1 +0000\n`
         + (encoding ? `encoding ${encoding}\n` : "") + `\n${message}\n`;
       const object = await runPrivacyTestProcess({
         cmd: ["git", "hash-object", "-t", "commit", "-w", "--stdin", ...(malformed ? ["--literally"] : [])], cwd: repo,
@@ -5209,7 +5209,7 @@ describe("mergeBoundaryReview", () => {
       expect(await scan(repo, count, { landedBase: base })).toBe(output);
       return output;
     };
-    return { repo, pair, different, record, scan, check };
+    return { repo, base, pair, different, record, scan, check };
   }
 
   test.each(["author", "committer"])("raw %s header refuses extra space around the name or the address", async (field) => {
@@ -5258,6 +5258,29 @@ describe("mergeBoundaryReview", () => {
     // Git reads only the last of two committers; each one is reviewed here.
     await runGit(repo, ["update-ref", "HEAD", await record(pair, `${different} 1 +0000\ncommitter ${pair}`, { malformed: true })]);
     expect(await check(1)).toContain(" committer identity contains known_value");
+  }, 30000);
+
+  test("only parents directly after the tree make a forge-committed commit a merge", async () => {
+    const { repo, base, record, scan } = await rawPairFixture();
+    const quiet = `Fixture Tool <${["noreply", "example.invalid"].join("@")}>`;
+    const forge = `GitHub <${["noreply", "github.com"].join("@")}>`;
+    const side = await record(quiet, quiet, { message: "Side" });
+    const merge = `${base}\nparent ${side}`;
+    const verdict = async (parents: string, count: number, options: Parameters<typeof record>[2]) => {
+      const tip = await record(quiet, forge, { malformed: true, ...options });
+      await runGit(repo, ["update-ref", "HEAD", tip]);
+      // The layout is one Git reads, with the parents it reads from it.
+      expect(await identityField(repo, "%P")).toBe(parents);
+      for (const landedBase of [undefined, base]) await scan(repo, count, { finding: "email_address", landedBase });
+    };
+    await verdict(`${base} ${side}`, 0, { parent: merge });
+    await verdict(`${base} ${side}`, 0, { parent: merge, stray: "parent zz" });
+    await verdict(base, 1, {});
+    for (const stray of [`parent ${base}`, `parent ${side}`, "parent zz", `parent ${base}\nparent ${side}`]) {
+      await verdict(base, 1, { stray });
+      await verdict("", 1, { parent: "", stray });
+    }
+    await verdict(base, 1, { parent: `${base}\nfixture header\nparent ${side}` });
   }, 30000);
 
   test("local replacements cannot change the original range, messages or recorded identities", async () => {

@@ -3015,14 +3015,16 @@ function recordedIdentity(line: Buffer, field: CommitIdentity["field"], commit: 
 function branchIdentities(commits: BranchCommit[]): CommitIdentity[] {
   const identities: CommitIdentity[] = [];
   for (const { commit, headers } of commits) {
-    let parentCount = 0;
+    // Git reads parents only from the unbroken run directly after the tree. A
+    // parent line anywhere else does not make the commit a merge.
+    const parents = /^tree .*\n((?:parent .*\n)*)/.exec(headers.toString("latin1"))?.[1] ?? "";
+    const parentCount = parents.split("\n").length - 1;
     const recorded: CommitIdentity[] = [];
     for (let start = 0; start < headers.length;) {
       const newline = headers.indexOf(10, start);
       const end = newline < 0 ? headers.length : newline;
       const line = headers.subarray(start, end);
       start = end + 1;
-      if (line.indexOf("parent ") === 0) parentCount++;
       for (const field of ["author", "committer"] as const) {
         if (line.indexOf(`${field} `) === 0) recorded.push(recordedIdentity(line, field, commit, parentCount));
       }
