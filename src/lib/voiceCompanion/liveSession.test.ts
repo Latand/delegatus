@@ -3971,11 +3971,14 @@ test("a concurrent policy denial stays sticky and fences the slower and next Voi
   }
 });
 
-test("API hands-free requests distinguish commands from quotes across replies and silent delegations", async () => {
+const MODE_ROWS = 16;
+for (let from = 0; from < handsFreeCommands.length; from += MODE_ROWS) test(`API hands-free requests distinguish commands from quotes across replies and silent delegations, from row ${from + 1}`, async () => {
   const f = fixture("synthetic-credential", undefined, () => Date.UTC(2026, 10, 4, 12));
   const s = await f.service.start({ project: "fixture", locale: "uk", sdp: "v=0" });
+  const rows = handsFreeCommands.slice(from, from + MODE_ROWS);
   try {
-    for (const [i, { prefix, reply, text, enabled, refused }] of handsFreeCommands.entries()) {
+    await f.admission.setHandsFree(s.sessionId, !rows[0].enabled, "tap");
+    for (const [i, { prefix, reply, text, enabled, refused }] of rows.entries()) {
       const at = i * 5000;
       if (prefix && !reply) {
         f.provider.responder = (_, index) => backendResponse(`resp_${index}`, [message("Go on.")]);
