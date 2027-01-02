@@ -11,9 +11,6 @@ import { StateDot } from "./StateDot";
 import { projectStateLine } from "./stateWords";
 
 const FOCUS = "focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/40";
-/* A question to the operator tints its whole row. The tint lies over the row's ground, so a selected or hovered one still
-   shows its own. The gold token, because the warning's brown turns to the grey of a selected row when it is this thin. */
-const ASKS = "bg-linear-to-r from-crown/20 to-crown/6";
 const BESIDE = besideRow("[data-rail-line]");
 
 export interface RowFacts {
@@ -27,12 +24,12 @@ export interface RowFacts {
   latest: number;
 }
 
-function RowName({ row, active }: { row: RowFacts; active: boolean }) {
+function RowName({ row, strong }: { row: RowFacts; strong: boolean }) {
   const { t } = useLocale();
   const tone = fleetTone(row.fleet);
   return (
     /* A long name takes a second line; it is never cut. */
-    <span data-rail-name="" className={`min-w-0 text-body leading-[18px] [overflow-wrap:anywhere] ${active ? "font-semibold" : tone === "quiet" || tone === "stopped" ? "text-secondary" : ""}`}>
+    <span data-rail-name="" className={`min-w-0 text-body leading-[18px] [overflow-wrap:anywhere] ${strong ? "font-semibold" : tone === "quiet" || tone === "stopped" ? "text-secondary" : ""}`}>
       {row.name}
       {row.crowned ? <><Crown data-rail-pinned-mark="" className="ml-1.5 inline h-3 w-3 -translate-y-px fill-crown text-crown" aria-hidden /><span className="sr-only">, {t("rail.pinned")}</span></> : null}
       {row.place ? <span data-rail-place="" className={`block text-label font-normal leading-[15px] ${tone === "form" ? "" : "text-muted"}`}>{row.place}</span> : null}
@@ -75,8 +72,9 @@ export function ProjectRow({ row, active, now, stop, menuOpen, error, rowRef, tr
           event.preventDefault();
           onMenu({ from: "pointer", x: event.clientX });
         }}
-        className={`group relative flex min-h-7 w-full items-center gap-2 rounded-control pl-[13px] pr-1 has-[[data-hint]:focus-visible]:bg-canvas ${active || menuOpen ? "bg-canvas" : "hover:bg-canvas"} ${fleet.forms ? ASKS : ""}`}
+        className={`group relative flex min-h-7 w-full items-center gap-2 rounded-control pl-[13px] pr-1 has-[[data-hint]:focus-visible]:bg-canvas ${active || menuOpen ? "bg-canvas" : "hover:bg-canvas"}`}
       >
+        {fleet.forms > 0 && <span aria-hidden className="pointer-events-none absolute left-0 h-4 w-[3px] rounded-full bg-warning" />}
         <Hint label={name} text={words} place={BESIDE} tabIndex={tabIndex}><StateDot tone={fleetTone(fleet)} /></Hint>
         <button
           type="button"
@@ -93,7 +91,7 @@ export function ProjectRow({ row, active, now, stop, menuOpen, error, rowRef, tr
           }}
           className={`flex min-w-0 flex-1 items-center rounded-[6px] py-[3px] text-left ${FOCUS}`}
         >
-          <RowName row={row} active={active} />
+          <RowName row={row} strong={active || fleet.forms > 0} />
         </button>
         <span className="relative grid h-6 w-6 shrink-0 place-items-center">
           {fleet.working ? (
@@ -147,7 +145,7 @@ export function ProjectOption({ id, row, marked, now, optionRef, onPick, onMark 
       className={`flex min-h-7 w-full cursor-pointer items-center gap-2 rounded-control py-[3px] pl-[13px] pr-1 ${marked ? "bg-canvas" : ""}`}
     >
       <StateDot tone={fleetTone(row.fleet)} />
-      <span className="flex min-w-0 flex-1"><RowName row={row} active={false} /></span>
+      <span className="flex min-w-0 flex-1"><RowName row={row} strong={false} /></span>
       <span className="grid h-6 w-6 shrink-0 place-items-center text-ui tabular-nums text-secondary">{row.fleet.working || null}</span>
     </div>
   );
