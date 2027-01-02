@@ -1,3 +1,4 @@
+import { scanDeliverySessions } from "../src/lib/runtime/claudeDeliveryStore";
 /** Offline Phase 2 replay. Never imports the live index service or writes engine stores. */
 import fs from "node:fs";
 import path from "node:path";
@@ -252,14 +253,17 @@ export function retrieve(db: Database, message: Message, mode: "strict" | "recal
  * Does not instantiate the live ledger (which also exposes write methods). */
 function claudeOrigins(directory: string): Map<string, string> {
   const origins = new Map<string, string>();
-  if (!fs.existsSync(directory)) return origins;
-  for (const name of fs.readdirSync(directory).filter(n => n.endsWith(".jsonl"))) {
+  const filename = path.join(path.dirname(directory), "runtime-events.sqlite");
+  const collect = (contents: string) => {
     const queued = new Map<string, string>();
-    for (const line of fs.readFileSync(path.join(directory, name), "utf8").split("\n").filter(Boolean)) {
+    for (const line of contents.split("\n").filter(Boolean)) {
       const r = JSON.parse(line);
       if (r.kind === "queued") queued.set(r.entry.id, r.entry.origin?.kind ?? (r.entry.selectedContext ? "operator" : "unknown"));
       if (r.kind === "delivered" && r.engineMessageId && queued.has(r.entryId)) origins.set(r.engineMessageId, queued.get(r.entryId)!);
     }
+  };
+  if (!scanDeliverySessions(filename, (_, contents) => collect(contents)) && fs.existsSync(directory)) {
+    for (const name of fs.readdirSync(directory).filter(n => n.endsWith(".jsonl"))) collect(fs.readFileSync(path.join(directory, name), "utf8"));
   }
   return origins;
 }

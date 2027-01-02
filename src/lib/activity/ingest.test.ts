@@ -85,6 +85,59 @@ function stored<T>(read: (store: ActivityStore) => T): T {
   }
 }
 
+test.each(["brief", "expired"])("Claude operator evidence survives journal lock (%s)", async duration => {
+  const { Database } = await import("bun:sqlite");
+  const { emptyLaunchProfile } = await import("@/lib/accounts/migration/contracts");
+  const { deliveryBusy, deliveryDatabase, importClaudeDeliveries } = await import("@/lib/runtime/claudeDeliveryStore");
+  const { FileClaudeDeliveryLedger } = await import("@/lib/runtime/claudeStreamBrokerHost");
+  const previous = process.env.LLV_STATE_DIR;
+  const root = process.env.LLV_STATE_DIR = path.join(dir, "state");
+  fs.mkdirSync(root);
+  const registry = new AgentRegistry(path.join(root, "registry.json"), undefined, undefined, { sqliteMode: "off" });
+  const db = new Database(deliveryDatabase(root));
+  let busy = false;
+  const unlock = (action: unknown) => {
+    if (action !== "read" || busy) return;
+    busy = true;
+    if (duration === "brief") db.exec("ROLLBACK");
+  };
+  try {
+    const sessionId = "activity";
+    const cwd = "/work/harbor";
+    const file = write("activity.jsonl", [{ ...claudeTyped("2026-09-23T08:00:00Z", "echo", "inspect"),
+      sessionId, entrypoint: "sdk", promptSource: "sdk" }]);
+    const begun = registry.beginSpawnRequest({ engine: "claude", cwd, transport: "structured",
+      accountId: "work", launchProfile: emptyLaunchProfile({ cwd, title: "Inspect" }) });
+    if (begun.kind !== "created") throw new Error("Missing spawn receipt");
+    expect(registry.settleSpawn(begun.receipt.launchId, { key: { engine: "claude", sessionId },
+      artifactPath: file, cwd, accountId: "work", status: "starting", host: null,
+      claimEpoch: 0, claimOwner: null, pendingAction: "spawn" }).kind).toBe("settled");
+    await importClaudeDeliveries(root);
+    const ledger = new FileClaudeDeliveryLedger();
+    ledger.recordQueued(sessionId, { id: "send", text: "inspect", origin: { kind: "operator" } }, "turn-started");
+    expect(await ledger.confirmDurable(sessionId, "send", "echo")).toBe("accepted");
+    const run = () => ingest([source(file, "claude")], { resolver: () => conversationResolver(registry.readOnlySnapshot()) });
+    deliveryBusy.subscribe(unlock);
+    db.exec("PRAGMA journal_mode=DELETE; BEGIN EXCLUSIVE");
+    let result = await run();
+    if (duration === "expired") {
+      expect(result.failures[0]?.error).toMatch(/locked|busy|deadline/i);
+      expect(stored(store => store.fileCursor(file))).toBeFalsy();
+      db.exec("ROLLBACK");
+      result = await run();
+    }
+    expect(result.inputsWritten).toBe(1);
+    expect(busy).toBeTrue();
+    expect(stored(store => store.localRowsAfter(0, 10).map(row => row.author))).toEqual(["operator"]);
+    expect((await run()).filesSkipped).toBe(1);
+  } finally {
+    deliveryBusy.unsubscribe(unlock);
+    db.close();
+    registry.close();
+    if (previous === undefined) delete process.env.LLV_STATE_DIR; else process.env.LLV_STATE_DIR = previous;
+  }
+});
+
 test("a new transcript at production registry size avoids hydrating unrelated history", async () => {
   const previous = process.env.LLV_STATE_DIR;
   process.env.LLV_STATE_DIR = path.join(dir, "state");

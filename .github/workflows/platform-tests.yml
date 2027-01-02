@@ -181,6 +181,7 @@ jobs:
             src/lib/mcp/http.test.ts
             src/lib/runtime/handoffQueueStore.test.ts
             src/lib/runtime/cpuAdmissionBudget.test.ts
+            src/lib/runtime/claudeDeliveryStore.test.ts
             src/lib/runtime/deliveryProgress.test.ts
             src/lib/runtime/deploymentLedger.test.ts
             src/lib/runtime/runtimeImageStore.test.ts

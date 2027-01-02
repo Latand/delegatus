@@ -9,6 +9,7 @@ import { afterEach, expect, test } from "bun:test";
 
 import { RuntimeJournal } from "@/runtime-host/journal";
 import { ClaudeStreamBrokerHost, FileClaudeDeliveryLedger } from "./claudeStreamBrokerHost";
+import { importClaudeDeliveries } from "./claudeDeliveryStore";
 import { DeliveryProgressStore } from "./deliveryProgress";
 import type { RuntimeEvent } from "./engineHost";
 import { projectEngineHostEvent } from "./engineHostEvents";
@@ -86,15 +87,25 @@ async function waitFor(check: () => boolean | Promise<boolean>, label: string): 
   throw new Error(`timed out waiting for ${label}`);
 }
 
-async function fixture() {
+/** Where the broker keeps its deliveries: plain files, files beside a journal
+    that is not activated yet, or the activated SQLite journal. */
+type DeliveryStore = "files" | "inactive-journal" | "sqlite";
+
+async function fixture(store: DeliveryStore = "files") {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), "llv-long-tool-turn-"));
   const journal = new RuntimeJournal(path.join(directory, "runtime.sqlite"), { structuredHosts: true });
   const progress = new DeliveryProgressStore(path.join(directory, "progress.sqlite"));
+  const deliveries = path.join(directory, "claude-delivery-ledger");
+  const database = path.join(directory, "runtime.sqlite");
+  if (store === "sqlite") await importClaudeDeliveries(directory, database);
+  const openLedger = () => store === "files" ? new FileClaudeDeliveryLedger(deliveries)
+    : new FileClaudeDeliveryLedger(deliveries, false, database);
+  const ledger = openLedger();
   const child = new FakeClaude();
   const events = new Map<string, RuntimeEvent[]>();
   const host = await ClaudeStreamBrokerHost.start({
     cwd: directory,
-    deliveryLedger: new FileClaudeDeliveryLedger(path.join(directory, "deliveries")),
+    deliveryLedger: ledger,
     readTranscript: () => [],
     readAuthStatus: () => ({ loggedIn: true, authMethod: "claude.ai", subscriptionType: "max", version: UNVERIFIED_CLI_VERSION }),
     /* A fixture never signals a process: the fake child's own kill is the
@@ -151,7 +162,21 @@ async function fixture() {
     await Bun.sleep(0);
     expect(await host.health()).toMatchObject({ status: "active", activeTurnRef: "stage-turn" });
   };
-  return { journal, progress, child, host, queue, receipt, seatSend, echo, startLongToolTurn };
+  /** Another broker of the same session and the same delivery records. */
+  const openBroker = async () => {
+    const child = new FakeClaude();
+    const broker = await ClaudeStreamBrokerHost.start({
+      cwd: directory, sessionId: host.identity.sessionId, deliveryLedger: openLedger(), readTranscript: () => [],
+      readAuthStatus: () => ({ loggedIn: true, authMethod: "claude.ai", subscriptionType: "max", version: UNVERIFIED_CLI_VERSION }),
+      signalProcess: () => { throw new Error("fixture has no process group"); },
+      processIdentity: () => "fixture-identity",
+      spawnProcess: (() => child as unknown as ChildProcessWithoutNullStreams),
+      eventStore: { load: () => [], append: () => {} },
+    });
+    cleanups.push(() => broker.release());
+    return { host: broker, child };
+  };
+  return { journal, progress, child, host, queue, ledger, openLedger, openBroker, receipt, seatSend, echo, startLongToolTurn };
 }
 
 test("a seat message reaches a Claude turn inside a long tool call, and an interrupt stops that tool and settles", async () => {
@@ -248,4 +273,47 @@ test("an interrupt that finds no running turn settles at once with that reason a
   await waitFor(() => f.receipt("idle-interrupt")?.status === "failed", "the idle interrupt receipt");
   expect(f.receipt("idle-interrupt")?.reason).toBe(NO_RUNNING_TURN_REASON);
   expect(f.child.interrupts()).toHaveLength(0);
+});
+
+/** Ends the long tool turn as the first claim of the next input begins. */
+function endTurnDuringClaim(f: Awaited<ReturnType<typeof fixture>>): unknown[] {
+  const fences: unknown[] = [];
+  const queueDurable = f.ledger.queueDurable.bind(f.ledger);
+  f.ledger.queueDurable = (session, entry, ...rest) => {
+    fences.push(entry.expectedTurnId);
+    if (fences.length === 1) f.child.emitJson({ type: "result", subtype: "success", is_error: false, session_id: session,
+      uuid: "turn-result", result: "done" });
+    return queueDurable(session, entry, ...rest);
+  };
+  return fences;
+}
+
+test.each([
+  ["steer-or-queue", "sqlite"], ["interrupt-active", "sqlite"], ["steer-or-queue", "inactive-journal"],
+] as const)("a turn that ends while a %s message is claimed (%s) leaves one frame and a live host", async (policy, store) => {
+  const f = await fixture(store);
+  const competitor = await f.openBroker();
+  await f.startLongToolTurn();
+  const fences = endTurnDuringClaim(f);
+  f.seatSend("late", "Direction change", policy === "interrupt-active" ? { policy, origin: { kind: "operator" } } : {});
+  const late = () => f.child.userTexts().filter(text => text === "Direction change").length;
+  const drains: Promise<unknown>[] = [];
+  await waitFor(() => { drains.push(f.queue.drain()); return late() > 0; }, "the retried write");
+  /* The turn fence belongs to the attempt: the running turn first, then idle. */
+  expect(fences).toEqual(["stage-turn", null]);
+  const stored = (await f.openLedger().loadDurable(f.host.identity.sessionId)).find(row => row.entry.id === "late");
+  expect(stored).toMatchObject({ entry: { expectedTurnId: null }, disposition: "turn-started", legacyDispatch: true, delivered: false });
+  const entry = { id: "late", text: "Direction change", expectedTurnId: null };
+  const restarted = store === "sqlite" ? await f.openBroker() : null;
+  if (restarted) for (const broker of [competitor, restarted]) {
+    expect(String(await broker.host.send(entry).catch(error => error))).toContain("input remains fenced");
+    expect((await broker.host.health()).status).not.toBe("dead");
+  }
+  f.echo("late-user", "Direction change");
+  await waitFor(() => f.receipt("late")?.status === "delivered", "the message to arrive");
+  await Promise.all(drains);
+  expect(await f.host.health()).toMatchObject({ status: "active", activeTurnRef: "late" });
+  const successor = await f.openBroker();
+  expect(await successor.host.send(entry)).toEqual({ outcome: "turn-started", turnId: "late" });
+  expect([late(), ...[competitor, restarted, successor].map(broker => broker?.child.userTexts().length ?? 0)]).toEqual([1, 0, 0, 0]);
 });

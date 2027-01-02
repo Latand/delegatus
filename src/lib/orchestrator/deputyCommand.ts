@@ -1,6 +1,6 @@
 import { statePath } from "@/lib/configDir";
 import { StateLockDeferredError, waitForStateLock } from "@/lib/state/lockWait";
-import { RuntimeImageStore, RuntimeImageWriterBusyError } from "@/lib/runtime/runtimeImageStore";
+import { RuntimeImageStore, RuntimeImageWriterBusyError, storeRuntimeImages } from "@/lib/runtime/runtimeImageStore";
 import { tryConversationActuation } from "@/lib/deliveryActuation";
 import { withViewerOperation } from "@/lib/viewerLoopMonitor";
 import { withAccountMutationLockAsync } from "@/lib/accounts/accountMutation";
@@ -317,7 +317,7 @@ async function askOnce(input: AskInParallelInput, ports: DeputyCommandPorts): Pr
     if (!busy) {
       return refuseAdmission("seat_not_busy", "the orchestrator is not working on anything now; send the message to it directly", 409);
     }
-    const imageRefs = images.length ? await deputyImages(store => store.putMany(images)) : [];
+    const imageRefs = images.length ? await storeRuntimeImages(images) : [];
     /* Step 2. */
     const begun = await withAccountMutationLockAsync(() => {
       // Admission may have queued behind a rotation; recheck the same epoch.

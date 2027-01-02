@@ -1,7 +1,7 @@
 import fs from "node:fs";
 
 import { claudeQueuedPromptUser, claudeUserText, isClaudeInterruptSentinelText, isClaudeTurnWindowMeta } from "@/lib/claudeProtocolUser";
-import { claudeMessageProvenance } from "@/lib/runtime/claudeMessageProvenance";
+import { claudeTranscriptEvidence, type DeliveredMessageProvenance } from "@/lib/runtime/claudeMessageProvenance";
 import { decodeCodexStructuredUserText } from "@/lib/runtime/codexStructuredUserText";
 import { readStructuredUserMetadata } from "@/lib/selection/structuredUserMetadata";
 
@@ -562,8 +562,7 @@ function codexNativeUserPrompt(record: RecordLike) {
 /** Tool results and metadata never stand in for a delivered prompt. SDK
     envelopes need the broker's authorship join: human and controller sends
     share that envelope in production. Missing provenance stays external. */
-function stagePrompts(records: RecordLike[], codex: boolean, transcriptPath: string, authorship?: ReturnType<typeof claudeMessageProvenance>): Array<NonNullable<StageTurnEvidence["prompts"]>[number] & { recordIndex: number }> {
-  const provenance = authorship ?? (codex ? {} : claudeMessageProvenance(transcriptPath));
+function stagePrompts(records: RecordLike[], codex: boolean, provenance: Record<string, DeliveredMessageProvenance>): Array<NonNullable<StageTurnEvidence["prompts"]>[number] & { recordIndex: number }> {
   return records.flatMap<NonNullable<StageTurnEvidence["prompts"]>[number] & { recordIndex: number }>((record, recordIndex) => {
     const ts = recordTs(record, 0);
     // A native row without time still participates in physical prompt order.
@@ -652,7 +651,7 @@ async function readRecoveryWindow(pathname: string, codex: boolean, startedAt: n
     let hasUndatedExternalPrompt = false;
     let externalPromptAfterCut = false;
     let automaticPromptAfterCut = false;
-    const authorship = codex ? undefined : claudeMessageProvenance(pathname);
+    const authorship = codex ? {} : (await claudeTranscriptEvidence(pathname)).provenance;
     // A line spanning reads is kept as its parts and joined once at its end.
     let pending: Buffer[] = [];
     const consume = (bytes: Buffer): boolean => {
@@ -671,7 +670,7 @@ async function readRecoveryWindow(pathname: string, codex: boolean, startedAt: n
         retainedBytes = 0;
         externalPromptAfterCut = automaticPromptAfterCut = false;
       }
-      for (const prompt of stagePrompts([record], codex, pathname, authorship)) {
+      for (const prompt of stagePrompts([record], codex, authorship)) {
         if (prompt.origin === "external") {
           lastExternalPromptIndex = promptCount;
           newestExternalPromptAt = Math.max(newestExternalPromptAt ?? 0, prompt.ts);
@@ -843,7 +842,7 @@ export async function durableStageTurnEvidence(
   const requestedCutOpen = recoveryWindowVerified ? windowRequestedCutOpen
     : overflow ? overflow.requestedCutOpen
       : afterCutAt === 0 && !historyComplete && chain.requestedOpen() ? undefined : chain.requestedOpen();
-  const prompts = stagePrompts(evidenceRead.records, codex, transcriptPath);
+  const prompts = stagePrompts(evidenceRead.records, codex, codex ? {} : (await claudeTranscriptEvidence(transcriptPath)).provenance);
   // Native prompt rows and their authorship join must describe one snapshot
   // whenever recovery reads them. A raced append cannot turn a confirmed
   // automatic prompt into human input.

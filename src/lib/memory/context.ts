@@ -9,12 +9,12 @@ import { cleanEnvelope } from "./selection";
 interface MemoryTurn { role: string; text: string; citationText?: string }
 
 /** A bounded prefix for the opening request and the existing bounded tail reader. */
-export function memoryTurnContext(filename: string, engine: "claude" | "codex", latest: string, conversation?: string) {
+export function memoryTurnContext(filename: string, engine: "claude" | "codex", latest: string, conversation?: string, provenance?: ReturnType<typeof claudeMessageProvenance>) {
   let fd: number | undefined;
   try {
     fd = fs.openSync(filename, "r");
     const size = fs.fstatSync(fd).size;
-    const claudeOrigins = engine === "claude" ? claudeMessageProvenance(filename) : {};
+    const claudeOrigins = engine === "claude" ? provenance ?? claudeMessageProvenance(filename) : {};
     const terminalOrigins = memoryIndex().terminalContextOrigins(filename, engine, conversation);
     const roleFor = (role: string, text: string, sourceId?: string, offset?: number) => {
       if (role !== "user") return role;

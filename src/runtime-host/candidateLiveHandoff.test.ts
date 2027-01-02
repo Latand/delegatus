@@ -475,7 +475,7 @@ test.each([0, 1])("a replacement activation supplies its own health and custody 
   expect(claims).toEqual([total, total]);
 });
 
-test.each(["settled", "held alias", "revoked", "other fence", "restarted controller", "replaced registry name",
+test.each(["settled", "changed delivery", "held alias", "revoked", "other fence", "restarted controller", "replaced registry name",
   "startup", "startup with settlement sweep", "startup with changed cuts", "covered progress", "covered progress withdrawn", "unrelated progress", "ambiguous progress", "changed journal writer", "reinstalled registry trigger", "completed launch", "pending first message", "pending adoption setup",
   "late replay", "late replay cancelled", "late registry", "late registry cancelled",
   "brief reservation", "sustained reservation", "reservation then owed", "reservation then withdrawn", "held cut at fence"] as const)(
@@ -529,7 +529,10 @@ test.each(["settled", "held alias", "revoked", "other fence", "restarted control
       const turnId = launchId ? "spawn_message_" + launchId : "input-1";
       const writer = { sessionId: key.sessionId, writerId: uuid(11), process: { pid: native.pid, startIdentity: native.startIdentity } };
       const inputUuid = uuid(12), resultUuid = uuid(13);
-      const broker = new FileClaudeDeliveryLedger(path.join(directory, "claude-delivery-ledger"));
+      const sql = scenario === "settled" || scenario === "changed delivery";
+      if (sql) await (await import("@/lib/runtime/claudeDeliveryStore")).importClaudeDeliveries(directory);
+      const broker = new FileClaudeDeliveryLedger(path.join(directory, "claude-delivery-ledger"), false,
+        sql ? process.env.LLV_RUNTIME_JOURNAL : undefined);
       await broker.recordNativeIntent(key.sessionId, { id: turnId, text: "fixture" }, "turn-started",
         { ...writer, version: 1, inputUuid, intent: "may-have-written" });
       expect(await broker.confirmNativeResult(key.sessionId, { ...writer, version: 1, inputUuids: [inputUuid], status: "completed", turnId, resultUuid })).toBe("accepted");
@@ -539,6 +542,7 @@ test.each(["settled", "held alias", "revoked", "other fence", "restarted control
       ledger.append(key.sessionId, { kind: "turn-started", turnId, seq: 1 });
       ledger.append(key.sessionId, { kind: "turn-ended", turnId, claudeResultUuid: resultUuid, status: "completed", seq: 2 });
       ledger.append(key.sessionId, { kind: "session-status", status: "unhosted", seq: 3 });
+      await ledger.pendingSync(key.sessionId);
       const exitKey = createHash("sha256").update(JSON.stringify([native.pid, native.startIdentity, native.bootEpoch])).digest("hex");
       fs.mkdirSync(path.join(directory, "host-exits"));
       fs.writeFileSync(path.join(directory, "host-exits", exitKey + ".exit.json"), JSON.stringify({ at: readyHealth.checkedAt, code: 0, signal: null }));
@@ -677,6 +681,8 @@ test.each(["settled", "held alias", "revoked", "other fence", "restarted control
       if (scenario === "held cut at fence") expect(cutStore.record(cutInput).obligation.state).toBe("owed");
       const proof = readMarkerFenceObservations(directory, candidate, predecessor, fence, census, before, status, witness);
       expect(Boolean(proof)).toBe(!["held alias", "held cut at fence", "pending first message", "pending adoption setup"].includes(scenario));
+      if (scenario === "changed delivery") await broker.recordNativeIntent(key.sessionId, { id: "late", text: "pending" }, "turn-started",
+        { ...writer, version: 1, inputUuid: uuid(14), intent: "may-have-written" });
       writeJsonDurably(saved, { revision: candidate.revision, census, predecessor, fenced: true, fenceEpoch: fence.epoch, markerSources: proof });
       let active: HotStateAuthority = { ...authority, epoch: fence.epoch + 1, activationOwner: successor,
         releaseRevision: candidate.revision, activationReadyAt: readyHealth.checkedAt, releaseReadyAt: readyHealth.checkedAt };

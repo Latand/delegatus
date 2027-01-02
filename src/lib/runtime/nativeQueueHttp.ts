@@ -29,7 +29,7 @@ import { admissionRecordStanding, recordDirectWait, stillAtStep, stillOwnsRecord
 import { STRUCTURED_DELIVERY_TIMING } from "./structuredDeliveryQueue";
 import { structuredHostsEnabled } from "./flags";
 import { admitRuntimeImagePayload, type RuntimeImageAdmissionResult } from "./runtimeImageAdmission";
-import { runtimeImageStore, type RuntimeImageUpload } from "./runtimeImageStore";
+import { storeRuntimeImages, type RuntimeImageUpload } from "./runtimeImageStore";
 import type { StructuredImageRef } from "./structuredContent";
 import { kickStructuredDeliveryQueue } from "./structuredDeliverySignal";
 
@@ -38,7 +38,7 @@ interface Dependencies {
   enabled(): boolean;
   kick(): void;
   admitImages(images: unknown): RuntimeImageAdmissionResult;
-  storeImages(uploads: readonly RuntimeImageUpload[]): StructuredImageRef[];
+  storeImages(uploads: readonly RuntimeImageUpload[]): StructuredImageRef[] | Promise<StructuredImageRef[]>;
   nativeSnapshot?(conversationId: string): Promise<NativeQueueSnapshot | null>;
   /** Where a hand-off's owner row is written (A8); the Viewer's registry by default. */
   registry?(): AgentRegistry;
@@ -49,7 +49,7 @@ interface Dependencies {
 const defaults: Dependencies = {
   client: runtimeHostClient, enabled: structuredHostsEnabled, kick: kickStructuredDeliveryQueue,
   admitImages: (images) => admitRuntimeImagePayload({ images }),
-  storeImages: (uploads) => runtimeImageStore().putMany(uploads),
+  storeImages: storeRuntimeImages,
   nativeSnapshot: async (id) => {
     const native = structuredDeliveryHostForConversation(id)?.nativeQueue;
     if (!native) return null;
@@ -110,7 +110,8 @@ export async function handleNativeQueue(request: NextRequest, dependencies: Depe
     if (Array.isArray(payload.images) && payload.images.some((image) => image && typeof image === "object" && "base64" in image)) {
       const admitted = dependencies.admitImages(payload.images);
       if (admitted.error) return NextResponse.json({ error: admitted.error.error }, { status: admitted.error.status });
-      body = { ...(body as Record<string, unknown>), images: dependencies.storeImages(admitted.images) };
+      try { body = { ...(body as Record<string, unknown>), images: await dependencies.storeImages(admitted.images) }; }
+      catch { return NextResponse.json({ error: "runtime image storage is unavailable" }, { status: 503 }); }
       inlinePictures = true;
     }
     /* #1652: a general attachment takes the road it takes on an ordinary send.

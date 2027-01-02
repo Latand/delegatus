@@ -1,3 +1,4 @@
+import { deliverySnapshot } from "@/lib/runtime/claudeDeliveryStore";
 import { stateLockAttempt } from "@/lib/state/lockWait";
 import { markerProgressCurrent } from "./markerDeliveryProgress";
 import { markerJournalCurrent, readMarkerJournal } from "./historicalJournal";
@@ -217,6 +218,7 @@ export function settledMarkerKeys(directory: string, candidate: ViewerReleaseIde
         && markerRegistryCurrent(path.join(directory, "agent-registry.sqlite"), row.registry, otherHosts)
         && replayQueueStillAcknowledged(path.join(directory, "handoff-queue.sqlite"), sources.boundary,
           markerBinding(sources.boundary, key, row.identity, row.scope, row.registry, row.journal, row.native), row.replay)
+        && (deliverySnapshot({ filename: journalFile, session: key.slice("claude:".length), action: "revision" })?.revision ?? null) === row.native.deliveryRevision
         && markerJournalCurrent(journalFile, sources.boundary, key, row.scope.ids, row.journal.tokens, journalDb)
         && readCuts(row.scope.ids).revision === row.native.interruptionRevision) settled.push(key);
     }

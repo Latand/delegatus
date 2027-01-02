@@ -3,7 +3,7 @@ import { NextRequest, NextResponse } from "next/server";
 
 import type { ViewerConversationId } from "@/lib/accounts/migration/contracts";
 import { agentRegistry, readOnlyConversationLookupFromSnapshot } from "@/lib/agent/registry";
-import { claudeMessageProvenance, type DeliveredMessageProvenance } from "@/lib/runtime/claudeMessageProvenance";
+import { claudeTranscriptEvidence, type DeliveredMessageProvenance } from "@/lib/runtime/claudeMessageProvenance";
 import { deliveredMessageOccurrences } from "@/lib/runtime/deliveredMessageOccurrences";
 import { deliveryDedupToken, NATIVE_QUEUE_DELIVERY_KEY } from "@/lib/runtime/deliveryDedup";
 import type { DeliveredMessageOccurrence } from "@/lib/runtime/messageOrigin";
@@ -59,7 +59,7 @@ export interface MessageProvenanceResponse {
  * serves both engines, since a legacy paste's transcript row looks the same
  * on each.
  */
-function workspaceGET(req: NextRequest): NextResponse<MessageProvenanceResponse | ApiError> {
+async function workspaceGET(req: NextRequest): Promise<NextResponse<MessageProvenanceResponse | ApiError>> {
   const rejection = rejectCrossOrigin(req);
   if (rejection) return rejection;
   const path = req.nextUrl.searchParams.get("path") ?? "";
@@ -68,7 +68,8 @@ function workspaceGET(req: NextRequest): NextResponse<MessageProvenanceResponse 
   }
   /* A seat's message names its seat: Legatus's own reads «Legatus», not «Orchestrator». */
   const snapshot = () => agentRegistry().readOnlySnapshot();
-  const claude = Object.entries(claudeMessageProvenance(path));
+  const evidence = await claudeTranscriptEvidence(path);
+  const claude = Object.entries(evidence.provenance);
   const named = seatSenderRoles(claude.map(([, entry]) => entry), snapshot);
   const messages = Object.fromEntries(claude.map(([id], index) => [id, named[index]!]));
   const occurrences = seatSenderRoles(deliveredMessageOccurrences(path), snapshot);
@@ -78,7 +79,7 @@ function workspaceGET(req: NextRequest): NextResponse<MessageProvenanceResponse 
     ...occurrences.flatMap((entry) => (entry.submissionId ? [entry.submissionId] : [])),
     ...Object.values(submissions),
   ];
-  const memory = memoryForTranscript(path);
+  const memory = memoryForTranscript(path, evidence.states);
   return NextResponse.json(
     { messages, occurrences, submissions, memoryOffers: memory.offers, memoryPaths: memory.paths, memoryNone: memory.none, senders: { ...queuedSenders(path), ...messageSenders(ids, conversationScope(path)) } },
     { headers: { "Cache-Control": "no-store" } },
