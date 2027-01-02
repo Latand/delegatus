@@ -92,8 +92,9 @@ export function LaunchChipsView({
         {/* The launch id is the handle an operator quotes while a launch is still
             being chased — pending, settling, or failed (issue #1138). A launch
             that worked is identified by the conversation it became, so only the
-            success states drop the id from their chips. */}
-        {launch.state !== "recovered" && launch.state !== "live-late-success" ? (
+            success states drop the id from their chips. A failed launch on the
+            phone drops it too: there it says the outcome, the reason and Retry. */}
+        {launch.state !== "recovered" && launch.state !== "live-late-success" && !(phone && launch.state === "failed") ? (
           <span
             data-launch-chip="id"
             title={t("spawnCard.launch", { id: launch.launchId })}

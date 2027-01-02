@@ -6,6 +6,8 @@ import { noteShownBesideSummary, TaskSummaryPanel } from "@/components/tasks/Tas
 import { ArrowDown, ArrowLeftRight, Bot, ArrowRight, ArrowUp, ArrowUpDown, Ban, Boxes, Check, ChevronDown, CircleCheck, CircleX, Eye, EyeOff, Flag, Inbox, Link2, Minus, Palette, Pause, Pencil, Play, Plus, ScrollText, Timer, UserRoundCheck, Workflow } from "lucide-react";
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 
+import { browserZone, dateTimeText } from "@/components/activity/format";
+import { roleNameById } from "@/components/builderCopy";
 import { EngineMark } from "@/components/EngineMark";
 import { ChevronRight } from "@/components/icons";
 import { TaskMotionLine } from "@/components/kanban/TaskMotionLine";
@@ -13,7 +15,7 @@ import { TaskStepsLine } from "@/components/kanban/TaskStepsLine";
 import { TaskHoldEditor } from "@/components/kanban/TaskHoldEditor";
 import { TASK_COLOR_HEX } from "@/components/kanban/KanbanCard";
 import { dismissUnstartedLaunch, dismissUnstartedLaunches } from "@/components/kanban/kanbanAssignments";
-import { KANBAN_STATUSES, summarizePipeline, workingStageConversations, type KanbanPipeline, type KanbanRecordedConversation, type KanbanUnstartedLaunch } from "@/components/kanban/kanbanModel";
+import { KANBAN_STATUSES, summarizePipeline, workingStageConversations, type KanbanPipeline, type KanbanRecordedConversation, type KanbanStageConversation, type KanbanUnstartedLaunch } from "@/components/kanban/kanbanModel";
 import { cardWaitsForCpu, pastAttemptLabel, pastAttemptState, pastAttemptTone, pipelineTitle } from "@/components/kanban/PipelineSection";
 import { browserPipelinePorts, type PipelinePorts } from "@/components/kanban/pipelinePorts";
 import { RemoteLane, useManagedOnText } from "@/components/kanban/RemoteLanes";
@@ -33,7 +35,7 @@ import { PhonePrototypeRow } from "@/components/prototypeReview/PrototypeReviewB
 import { finishesTaskOffer, toggleFinishesTask } from "@/components/pipelines/finishesTask";
 import { taskFinishWaitCount } from "@/lib/pipelines/taskFinish";
 import { blockAgeSeconds, laneMergeUnsettled, pipelineEnded, screenCurrentStageId } from "@/components/pipelines/pipelineBlockModel";
-import { attemptConversation, latestAttempt, stageConfigurable, stageNames } from "@/components/pipelines/pipelineModel";
+import { attemptConversation, latestAttempt, stageConfigurable, stageDisplayName, stageNames } from "@/components/pipelines/pipelineModel";
 import { stageConversationFile } from "@/components/pipelines/cloudConversation";
 import { isCloudConversationPath } from "@/lib/pipelines/cloudStage";
 import { humanizeDuration } from "@/components/turnDuration";
@@ -372,6 +374,8 @@ function AskCard({ file, now, onOpen }: { file: FileEntry; now: number; onOpen: 
   );
 }
 
+const openRecorded = (ref: KanbanRecordedConversation) => { window.location.hash = formatConversationHash({ conversationId: ref.conversationId ?? undefined, path: ref.path ?? "" }); };
+
 function RecordedConversations({ rows }: { rows: readonly KanbanRecordedConversation[] }) {
   const { t } = useLocale();
   return (
@@ -383,7 +387,7 @@ function RecordedConversations({ rows }: { rows: readonly KanbanRecordedConversa
             data-phone-task-not-loaded={ref.key}
             aria-label={t("kanban.past.elsewhereOpenAria", { n: index + 1 })}
             className="flex min-h-11 w-full items-center gap-2 py-1.5 pl-3 pr-2.5 text-left text-ui font-semibold text-primary active:bg-sunken focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-accent/40"
-            onClick={() => { window.location.hash = formatConversationHash({ conversationId: ref.conversationId ?? undefined, path: ref.path ?? "" }); }}
+            onClick={() => openRecorded(ref)}
           >
             <span className="min-w-0 flex-1 truncate">{t("kanban.past.elsewhereRow", { n: index + 1 })}</span>
             <ChevronRight className="h-4 w-4 shrink-0 text-muted" aria-hidden />
@@ -394,17 +398,51 @@ function RecordedConversations({ rows }: { rows: readonly KanbanRecordedConversa
   );
 }
 
-function EarlierConversations({ taskId, rows }: { taskId: string; rows: readonly KanbanRecordedConversation[] }) {
-  const { t } = useLocale();
+/** The conversations the task's lanes ran, newest first, each named by its
+    stage and attempt over its date and lane. The list scrolls inside 4.6 rows
+    of 57 px: the cut shows the next row's name, so the list reads as going on. */
+function EarlierConversations({ taskId, rows, pipelines }: { taskId: string; rows: readonly KanbanStageConversation[]; pipelines: readonly Pipeline[] }) {
+  const { t, locale } = useLocale();
   const [open, setOpen] = useMobileScreenState({ kind: "task", id: taskId }, "stageConversations", false);
   return (
     <div className="shrink-0 overflow-hidden rounded-[12px] bg-card shadow-1">
-      <button type="button" className={ROW} data-phone-task-earlier="" aria-expanded={open} onClick={() => setOpen(value => !value)}>
+      <button type="button" className={`${ROW} min-h-12`} data-phone-task-earlier="" aria-expanded={open} onClick={() => setOpen(value => !value)}>
         <ScrollText className="h-4 w-4 shrink-0 text-muted" aria-hidden />
-        <span className="min-w-0 flex-1 text-ui font-semibold text-secondary">{t("mobile2.task.earlierConversations", { count: rows.length })}</span>
-        <ChevronRight className={`h-4 w-4 shrink-0 text-muted ${open ? "rotate-90" : ""}`} aria-hidden />
+        <span className="min-w-0 flex-1 truncate text-body font-semibold text-primary">{t("mobile2.task.earlierConversations", { count: rows.length })}</span>
+        <ChevronRight className={`h-[18px] w-[18px] shrink-0 text-muted ${open ? "rotate-90" : ""}`} aria-hidden />
       </button>
-      {open ? <RecordedConversations rows={rows} /> : null}
+      {open ? (
+        <ul className="m-0 flex max-h-[262px] list-none flex-col overflow-y-auto p-0">
+          {rows.map((ref) => {
+            const pipeline = pipelines.find((one) => one.id === ref.laneId);
+            const stage = pipeline?.stages.find((one) => one.id === ref.stageId);
+            const name = stage || ref.stageId ? stageDisplayName(t, stage ?? { id: ref.stageId!, kind: "run" }) : roleNameById(t, "reviewer");
+            const label = pastAttemptLabel(t, ref.place, name);
+            const detail = [
+              ref.atMs ? dateTimeText(ref.atMs, locale, browserZone()) : null,
+              ref.relaunch ? t("mobile2.task.earlierRelaunch", { n: ref.relaunch }) : null,
+              pipeline ? pipelineTitle(t, pipeline) : ref.laneId ? t("mobile2.task.earlierLane", { id: ref.laneId }) : null,
+            ].filter(Boolean).join(" · ");
+            return (
+              <li key={ref.key} className="shrink-0 border-t border-border">
+                <button
+                  type="button"
+                  data-phone-task-not-loaded={ref.key}
+                  aria-label={t("kanban.past.openAria", { label: [label, detail].filter(Boolean).join(", ") })}
+                  className="flex min-h-14 w-full items-center gap-2 py-1.5 pl-3 pr-2.5 text-left active:bg-sunken focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-accent/40"
+                  onClick={() => openRecorded(ref)}
+                >
+                  <span className="flex min-w-0 flex-1 flex-col gap-0.5">
+                    <span className="truncate text-ui font-semibold text-primary">{label}</span>
+                    {detail ? <span className="truncate text-label tabular-nums text-muted">{detail}</span> : null}
+                  </span>
+                  <ChevronRight className="h-4 w-4 shrink-0 text-muted" aria-hidden />
+                </button>
+              </li>
+            );
+          })}
+        </ul>
+      ) : null}
     </div>
   );
 }
@@ -1491,7 +1529,7 @@ export function MobileTaskScreen(props: MobileTaskScreenProps) {
                       error, and opens its launch view, where Retry lives. Two or
                       more fold behind one summary row. */}
                   {unstarted.length ? <UnstartedLaunches taskId={taskId} title={title} launches={unstarted} onOpen={props.onOpenConversation} /> : null}
-                  {stageRefs.length ? <EarlierConversations taskId={taskId} rows={stageRefs} /> : null}
+                  {stageRefs.length ? <EarlierConversations taskId={taskId} rows={stageRefs} pipelines={props.pipelines} /> : null}
                   {!remote && !agents.length && !stageRefs.length && !unstarted.length && !card?.drafts.length && !partialRefs && !notLoadedRefs.length ? (
                     <p className="m-0 px-1 text-ui text-muted">{t("mobile2.kanban.noAgents")}</p>
                   ) : null}

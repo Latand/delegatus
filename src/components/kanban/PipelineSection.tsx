@@ -17,7 +17,7 @@ import { LIVE_CHIP_STATES, loopArcs, type LoopArc } from "@/components/pipelines
 import { fmtAge } from "@/components/utils";
 
 import type { KanbanPipeline, KanbanRecordedConversation } from "./kanbanModel";
-import { attemptArrivals, fixRoundMarks, graphOrder, layoutGraph, routeEdge, STAGE_TONE, wireFired, type GraphEdge, type PastAttempt, type ReviewRound, type RoundMark } from "./pipelineGraph";
+import { attemptArrivals, fixRoundMarks, graphOrder, layoutGraph, routeEdge, STAGE_TONE, wireFired, type GraphEdge, type PastAttempt, type PastAttemptPlace, type ReviewRound, type RoundMark } from "./pipelineGraph";
 import { stageIdentity, type EdgeCount } from "./stageIdentity";
 import { CountCircle, engineWord, identityTitle, StageIdentity } from "./identityMarks";
 import { ChevronRight, svgProps } from "./kanbanGlyphs";
@@ -572,7 +572,7 @@ function edgeContent(t: TFunction, edge: GraphEdge, count: EdgeCount, branching:
 /** A past attempt's name: the stage and which attempt, round or helper
     conversation it was. The desktop card and the phone's pipeline screen
     both list them in these words. */
-export function pastAttemptLabel(t: TFunction, row: PastAttempt, stage: string): string {
+export function pastAttemptLabel(t: TFunction, row: PastAttemptPlace, stage: string): string {
   if (row.kind === "helper") return t("kanban.past.helper", { stage, n: row.n });
   if (row.kind === "round") return row.ambiguous ? t("kanban.past.attemptRound", { stage, attempt: row.ordinal ?? row.attempt ?? 0, n: row.n }) : t("kanban.past.round", { stage, n: row.n });
   /* The label every surface gives a stage's attempt (#1865): the name alone

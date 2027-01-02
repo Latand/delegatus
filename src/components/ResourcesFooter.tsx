@@ -7,7 +7,6 @@ import { modelDisplayName } from "@/lib/agent/models";
 import { createFreshAwareCoalescer } from "@/lib/asyncCoalescer";
 import { useLocale, type MessageKey, type TFunction } from "@/lib/i18n";
 import type { DiskPressure, DiskVolume } from "@/lib/state/diskPressure";
-import type { MemoryPressure } from "@/lib/state/memoryPressure";
 import type { ResourceSession, ResourcesPayload, ResourcesViewer } from "@/lib/types";
 import { seatKey } from "@/lib/seatWords";
 
@@ -59,10 +58,29 @@ export function resourceMeters(data: ResourcesPayload) {
   }) : [];
   const notice = memory && reasons.length ? { ...memory, reasons } : null;
   const memoryWarning = ramInk !== muted || !!notice;
+  /* Why the warning stands when no episode names its threshold. */
+  const memoryCause = !memoryWarning || notice ? null : memoryStalled ? "stalled" as const : low ? 10 : 30;
   const lowDisk = lowDiskVolumes(data.diskPressure);
   // PSI and disk space are sampled independently of the system counters.
   const visible = !!system || data.sessions.length > 0 || memoryWarning || lowDisk.length > 0;
-  return { ram, load, swap, ramInk, cpuInk, swapInk, notice, memoryWarning, lowDisk, visible };
+  return { ram, load, swap, ramInk, cpuInk, swapInk, notice, memoryWarning, memoryCause, lowDisk, visible };
+}
+
+type MemoryWarning = Pick<ReturnType<typeof resourceMeters>, "notice" | "memoryCause">;
+
+/** The reasons of a memory warning in words; no warning stands without one. */
+function memoryReasons(t: TFunction, { notice, memoryCause }: MemoryWarning): string[] {
+  return [
+    memoryCause === "stalled" ? t("resources.memoryStalled") : memoryCause ? t("resources.memoryRamLow", { percent: memoryCause }) : null,
+    notice?.reasons.includes("swap") ? t("resources.memorySwapHigh", { percent: String(notice.swapWarnPercent) }) : null,
+    notice?.reasons.includes("tmp") ? t("resources.memoryTmpHigh", { amount: `${(notice.tmpWarnBytes / 1e9).toFixed(0)} GB` }) : null,
+  ].filter((reason) => reason !== null);
+}
+
+/** The warning with its reasons on one line; null while memory is fine. */
+export function memoryWarningText(t: TFunction, readings: MemoryWarning): string | null {
+  const reasons = memoryReasons(t, readings);
+  return reasons.length ? `${t("resources.memoryHigh")}: ${reasons.join(" · ")}` : null;
 }
 
 /** A poll that failed or lost its system probe keeps the previous numbers on
@@ -176,7 +194,7 @@ export function useResources() {
   const reload = useCallback((fresh?: boolean) => loadRef.current(fresh), []);
   const readings = snap && resourceMeters(snap.data);
   const warnings = [
-    readings?.memoryWarning ? t("resources.memoryHigh") : null,
+    readings ? memoryWarningText(t, readings) : null,
     readings?.lowDisk.length ? t("resources.diskLow") : null,
   ].filter((text) => text !== null);
   // Mount the live region before the first poll so its first warning is an update.
@@ -269,7 +287,7 @@ function PhoneReadings({ snap, reload, readings, warnings, status }: ResourcePan
 
   const { system, sessions, viewer, sessionsStale, sessionsCapturedAt } = snap.data;
   const staleReason = resourcesStaleReason(t, snap);
-  const attention = !system && readings.memoryWarning ? t("resources.memoryHigh") : staleReason;
+  const attention = (system ? null : memoryWarningText(t, readings)) ?? staleReason;
 
   return (
     <div ref={panelRef} className="relative shrink-0" data-resources-footer>
@@ -289,7 +307,7 @@ function PhoneReadings({ snap, reload, readings, warnings, status }: ResourcePan
             {system && viewer ? <span className="block" data-testid="resources-viewer-line" title={t("resources.viewerHint")}><MeterLine label={t("resources.viewer")} value={viewerAmount(viewer, t)} percent={null} color="var(--color-muted)" bar={false} /></span> : null}
             {system ? <span data-meter-note="" className="block break-words pb-0.5 text-[10px] leading-[13px] text-muted">{t("resources.captured", { age: fmtAge(Date.parse(system.capturedAt) / 1000) })}</span> : null}
           </button>
-          {readings.memoryWarning ? <MemoryPressureNotice pressure={readings.notice} lines /> : null}
+          {readings.memoryWarning ? <MemoryPressureNotice readings={readings} lines /> : null}
           {snap.data.diskPressure ? <DiskPressureNotice pressure={snap.data.diskPressure} lines inset={SHEET_EDGE} /> : null}
         </div>
       ) : null}
@@ -396,18 +414,15 @@ async function killSession(
 }
 
 /** A current warning can precede a cleanup episode. Only an episode supplies thresholds and cleanup details. */
-export function MemoryPressureNotice({ pressure, lines = false }: { pressure: MemoryPressure | null; lines?: boolean }) {
+export function MemoryPressureNotice({ readings, lines = false }: { readings: MemoryWarning; lines?: boolean }) {
   const { t } = useLocale();
-  if (pressure && !pressure.episode) return null;
-  const warnings = pressure ? [
-    ...(pressure.reasons.includes("swap") ? [t("resources.memorySwapHigh", { percent: String(pressure.swapWarnPercent) })] : []),
-    ...(pressure.reasons.includes("tmp") ? [t("resources.memoryTmpHigh", { amount: `${(pressure.tmpWarnBytes / 1e9).toFixed(0)} GB` })] : []),
-  ] : [];
-  if (pressure && warnings.length === 0) return null;
+  const pressure = readings.notice;
+  const warnings = memoryReasons(t, readings);
+  if (warnings.length === 0) return null;
   const cleanup = pressure ? t("resources.memorySweep") : undefined;
   if (lines) return (
     <div role={pressure ? "status" : undefined} data-memory-pressure="" data-meter-note="" className="mx-4 break-words pb-1 text-[10px] leading-[13px] text-warning" title={cleanup}>
-      <strong>{t("resources.memoryHigh")}</strong>{warnings.length ? `: ${warnings.join(" · ")}` : null}
+      <strong>{t("resources.memoryHigh")}</strong>{`: ${warnings.join(" · ")}`}
     </div>
   );
   return (

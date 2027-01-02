@@ -728,7 +728,7 @@ function MonthChart({ data, tint, hatchId }: { data: MonthPayload; tint: string;
             style={week.current ? { background: `color-mix(in srgb, ${tint} 9%, transparent)` } : undefined}>
             <span>{day(week.start)} – {day(week.end)}</span>
             <span className="h-1.5 overflow-hidden rounded-full bg-border"><span className="block h-full" style={{ width: `${used}%`, background: color }} /></span>
-            <span className="text-right">{used} %</span>
+            <span className="text-right">{t("burndown.month.spent", { pct: used })}</span>
             <span className={`flex flex-wrap gap-x-1 font-normal text-muted ${compact ? "col-span-3" : ""}`}>
               <span className={hit ? "font-semibold text-danger" : ""}>{note}</span>
               {week.incomplete && !hit ? <span>{t("burndown.month.unknown")}</span> : null}

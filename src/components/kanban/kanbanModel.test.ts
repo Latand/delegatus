@@ -978,6 +978,40 @@ test("the report's two cards: days of stage attempts that started list no launch
   }
 });
 
+test("each earlier conversation carries what the task's records hold: lane, stage, attempt, relaunch and start, newest first", () => {
+  const at = (day: number) => `2026-09-${String(day).padStart(2, "0")}T10:00:00.000Z`;
+  const row = (clientAttemptId: string, day: number) => ({ launchId: `launch-${day}`, clientAttemptId, path: null, conversationId: `conversation_${day}`, panePid: null, state: "linked", error: null, at: at(day), engine: "codex" });
+  const subject = task("facts", "inbox", [], { assignments: [
+    /* A lane that left the board; its stage id holds underscores. */
+    row("pipeline_0a1b2c3d_verify_voice_1", 1),
+    row("pipeline_0a1b2c3d_verify_voice_2", 2),
+    row("handshake_retry_2_pipeline_0a1b2c3d_verify_voice_2", 3),
+    row("pipeline_0a1b2c3d_build_1", 4),
+    /* A retired review flow names no round. */
+    row("flow_9f8e7d6c_4b1d", 5),
+    /* A lane the board still holds: its own record answers. */
+    row("pipeline_own01_build_2", 6),
+    row("mcp_spawn_helper", 7),
+  ] as unknown as BoardTask["assignments"] });
+  const own = ownLane("own01", "facts", "closed", [{ stage: "build", n: 1, conversationId: "conversation_gone" }, { stage: "build", n: 2, conversationId: "conversation_6" }, { stage: "build", n: 3, conversationId: "conversation_7" }]);
+  const attempts = own.runs[0]!.attempts;
+  attempts[0]!.startedAt = at(20);
+  attempts[1]!.startedAt = at(21);
+  attempts[2]!.startedAt = at(22);
+  attempts[2]!.historical = true;
+  const card = model([subject], [], { pipelines: [own] }).columns.inbox.cards[0]!;
+  expect(card.stageRefs.map(({ conversationId, laneId, stageId, place, relaunch, atMs }) => [conversationId, laneId, stageId, place.kind, place.n, place.of, relaunch, atMs])).toEqual([
+    ["conversation_7", "own01", "build", "helper", 1, 2, 0, Date.parse(at(22))],
+    ["conversation_6", "own01", "build", "attempt", 2, 2, 0, Date.parse(at(21))],
+    ["conversation_gone", "own01", "build", "attempt", 1, 2, 0, Date.parse(at(20))],
+    ["conversation_5", "9f8e7d6c", null, "attempt", 1, 1, 0, Date.parse(at(5))],
+    ["conversation_4", "0a1b2c3d", "build", "attempt", 1, 1, 0, Date.parse(at(4))],
+    ["conversation_3", "0a1b2c3d", "verify_voice", "attempt", 2, 2, 2, Date.parse(at(3))],
+    ["conversation_2", "0a1b2c3d", "verify_voice", "attempt", 2, 2, 0, Date.parse(at(2))],
+    ["conversation_1", "0a1b2c3d", "verify_voice", "attempt", 1, 2, 0, Date.parse(at(1))],
+  ]);
+});
+
 test("of the same card, a launch of the task's own still shows: a minted one opens by its id, a never-minted one past the grace did not start", () => {
   const iso = (seconds: number) => new Date(seconds * 1000).toISOString();
   const direct = { launchId: "launch-direct", clientAttemptId: "mcp_spawn_direct", path: null, conversationId: "conversation_direct", panePid: null, state: "linked", error: null, at: iso(NOW - 2 * 86_400), engine: "codex" };

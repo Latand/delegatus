@@ -752,7 +752,7 @@ export function attemptStateLabel(t: TFunction, state: PipelineAttemptState): st
 
 /** Short label a chip shows: the role's localized display name, or the stage id
     for raw role-less stages. */
-export function stageChipLabel(t: TFunction, stage: PipelineStage): string {
+export function stageChipLabel(t: TFunction, stage: Pick<PipelineStage, "id" | "kind" | "role">): string {
   if (stage.role?.roleId) return roleNameById(t, stage.role.roleId);
   if (stage.kind === "review-loop") return t("pipelineStrip.reviewStage");
   return stage.id;
@@ -769,7 +769,7 @@ const OPAQUE_STAGE_ID = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$|^[0-9a-f]
  * names nothing (`stage-2`) (#1765). Stage ids are unique inside a pipeline, so
  * two stages of one pipeline never read alike.
  */
-export function stageDisplayName(t: TFunction, stage: PipelineStage): string {
+export function stageDisplayName(t: TFunction, stage: Pick<PipelineStage, "id" | "kind" | "role">): string {
   const role = stageChipLabel(t, stage);
   const words = stage.id.replace(/[-_]+/g, " ").trim();
   if (!words || GENERIC_STAGE_ID.test(stage.id) || OPAQUE_STAGE_ID.test(stage.id)) return role;

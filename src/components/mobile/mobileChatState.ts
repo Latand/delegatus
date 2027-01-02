@@ -7,6 +7,7 @@ import type { Pipeline, PipelineStage } from "@/lib/pipelines/types";
 import type { FileEntry } from "@/lib/types";
 
 import { heldStuckDelivery } from "../attention";
+import { launchNeverStarted } from "../launchHistoryModel";
 import { mobileRowState } from "./mobileBoardModel";
 import { latestAttempt, stageChipState, type StageChipState } from "../pipelines/pipelineModel";
 import { clockDuration } from "../turnDuration";
@@ -180,10 +181,15 @@ export function chatStateBits(t: TFunction, file: FileEntry, options: ChatStateO
   const tone = TONES[key];
   const age = fmtAge(file.mtime);
   /* With no age to tell, the phrase ends at its word: no separator before nothing. */
-  const aged = (message: "mobile2.chat.stateKilledAge" | "mobile2.chat.stateStalled" | "mobile2.chat.stateWaiting" | "mobile2.chat.stateQuestion" | "mobile2.chat.stateReturned" | "mobile2.chat.stateDone") => {
+  const aged = (message: "mobile2.chat.stateKilledAge" | "mobile2.chat.stateStalled" | "mobile2.chat.stateWaiting" | "mobile2.chat.stateQuestion" | "mobile2.chat.stateReturned" | "mobile2.chat.stateDone" | "mobile2.chat.stateLaunchFailed") => {
     const phrase = t(message, { age });
     return age ? phrase : phrase.replace(/\s*·\s*$/u, "");
   };
+  /* A launch that never started says so wherever its state is worded, in the
+     word its window uses. The key stays, so the sections keep their members. */
+  if (key !== "offline" && launchNeverStarted(file)) {
+    return { key, tone: "danger", phrase: aged("mobile2.chat.stateLaunchFailed"), badge: key === "waiting" ? t("mobile2.chat.badgeWaiting") : null };
+  }
   switch (key) {
     case "offline":
       return { key, tone, phrase: t("mobile2.chat.stateOffline"), badge: null };

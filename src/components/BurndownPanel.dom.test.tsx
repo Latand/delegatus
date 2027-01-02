@@ -1026,8 +1026,13 @@ test("a planned reset inside the month keeps its row without drawing offscreen r
   await act(async () => { tab(host, "Month").click(); });
   const rows = host.querySelectorAll("[data-month-row]");
   expect(rows).toHaveLength(2);
-  expect(rows[1]!.textContent).toContain("52 %");
+  expect(rows[1]!.textContent).toContain("52%");
   expect(rows[1]!.textContent).toContain("48% left");
+  await act(async () => { setLocale("uk"); });
+  const ukrainian = host.querySelectorAll("[data-month-row]")[1]!.textContent;
+  await act(async () => { setLocale("en"); });
+  expect(ukrainian).toContain("52 %");
+  expect(ukrainian).toContain("лишалося 48 %");
   const marker = host.querySelector("[data-month-reset=planned]")!;
   expect(Number(marker.getAttribute("x1"))).toBeGreaterThan(0);
   expect(marker.parentElement!.querySelectorAll("path, circle")).toHaveLength(0);

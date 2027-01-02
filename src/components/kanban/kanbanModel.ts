@@ -5,7 +5,7 @@ import { prototypeWaitsOnOperator } from "@/lib/prototypeReview/model";
 import { reviewerBindingTargetsForRound } from "@/components/flows/flowModel";
 import { conversationIdentity } from "@/lib/accounts/identity";
 import type { ReviewGroup as Flow } from "@/components/flows/reviewGroup";
-import type { Pipeline, PipelineStage } from "@/lib/pipelines/types";
+import type { Pipeline, PipelineStage, PipelineStageAttempt } from "@/lib/pipelines/types";
 import { groupHideState, isSeatConversation, seatAssignment, seatOnlyTask, type GroupHideState, type GroupResurfaceReason, type SeatRefs } from "@/lib/tasks/groupHide";
 import { LAUNCH_NOT_STARTED_ERROR, TASK_COLORS, taskPriority, type BoardTask, type TaskColor, type TaskPriority, type TaskStatus } from "@/lib/tasks/types";
 import { taskMotion, type TaskMotion } from "@/lib/tasks/motion";
@@ -26,7 +26,7 @@ import { laneMovedAt } from "@/lib/pipelines/laneMovement";
 import { bandHoldsMembers } from "@/components/scheme/taskBands";
 
 import { glyphTier, type GlyphTier } from "./modelGlyph";
-import { pastAttempts, type PastAttempt, type WorkingConversations } from "./pipelineGraph";
+import { pastAttempts, type PastAttempt, type PastAttemptPlace, type WorkingConversations } from "./pipelineGraph";
 import { summarizePipeline, type KanbanLoop, type KanbanPipeline, type KanbanStageChip } from "./pipelineSummary";
 import { awaitsName, placeholderTitle } from "./placeholderTitle";
 import { reuseKanbanModel, structurallyEqual } from "./reuseKanbanModel";
@@ -110,7 +110,7 @@ export interface KanbanCard {
       its pipeline's chips and Past attempts. */
   notLoadedRefs: KanbanRecordedConversation[];
   /** The other unloaded conversations, including attempts of lanes no longer on the board. */
-  stageRefs: KanbanRecordedConversation[];
+  stageRefs: KanbanStageConversation[];
   /** The task's own launches that did not start, on evidence only: a failed
       receipt at once, and a launch that never minted a conversation past the
       grace a starting launch gets. None is a conversation; the card offers to
@@ -177,6 +177,20 @@ export interface KanbanRecordedConversation {
   conversationId: string | null;
 }
 
+/** Such a conversation a lane ran, with what the task's own records say of it. */
+export interface KanbanStageConversation extends KanbanRecordedConversation {
+  /** The lane that ran it: a pipeline's id, or a retired review flow's. */
+  laneId: string | null;
+  /** Null for a review whose lane record is gone: the record names only the flow. */
+  stageId: string | null;
+  /** Which of the stage's attempts, rounds or helpers it is. */
+  place: PastAttemptPlace;
+  /** Which relaunch of the same attempt, 0 for its first launch. */
+  relaunch: number;
+  /** When it started, epoch ms; 0 when no record says. */
+  atMs: number;
+}
+
 /** A launch recorded on the task that did not start. */
 export interface KanbanUnstartedLaunch {
   key: string;
@@ -200,6 +214,21 @@ export const LAUNCH_START_GRACE_MS = 10 * 60_000;
     and `handshake_retry_<k>_…` when it retries a handshake) and the review-flow
     engine (`flow_<id>_…`) give their own launches. */
 const ENGINE_ATTEMPT_ID = /^(?:pipeline|flow|handshake_retry)_/;
+/** The same ids taken apart. A stage id may hold underscores, a lane id never does. */
+const STAGE_ATTEMPT_ID = /^(?:handshake_retry_(\d+)_)?pipeline_([^_]+)_(.+)_(\d+)$/;
+const FLOW_ATTEMPT_ID = /^flow_([^_]+)_/;
+
+/** What a stage's launch says of itself by its client attempt id, when its lane is not on this board. */
+function stageLaunchFacts(clientAttemptId: string | null | undefined): Pick<KanbanStageConversation, "laneId" | "stageId" | "place" | "relaunch"> {
+  const attempt = STAGE_ATTEMPT_ID.exec(clientAttemptId ?? "");
+  const n = attempt ? Number(attempt[4]) : 1;
+  return {
+    laneId: attempt?.[2] ?? FLOW_ATTEMPT_ID.exec(clientAttemptId ?? "")?.[1] ?? null,
+    stageId: attempt?.[3] ?? null,
+    place: { kind: "attempt", n, of: n, attempt: null, ordinal: n, ambiguous: false },
+    relaunch: Number(attempt?.[1] ?? 0),
+  };
+}
 
 /** A projected launch placeholder whose launch failed: nothing ever ran. */
 function failedLaunchPlaceholder(file: FileEntry): boolean {
@@ -843,17 +872,18 @@ function deriveKanbanModel(input: KanbanModelInput, cache?: ModelCache): KanbanM
        the helpers its agents brought in and its review rounds, and the rounds
        of the task's review flows. Each lives in its pipeline's chips and Past
        attempts, never in the card's own lists. */
-    const attemptKeys = new Set<string>();
-    const addAttemptKeys = (...keys: Array<string | null | undefined>) => {
-      for (const key of keys) if (key) attemptKeys.add(key);
+    type RanBy = { pipeline: Pipeline; stageId: string; attempt: PipelineStageAttempt; round?: Flow["rounds"][number] } | { flow: Flow; round: Flow["rounds"][number] };
+    const attemptKeys = new Map<string, RanBy>();
+    const addAttemptKeys = (ranBy: RanBy, ...keys: Array<string | null | undefined>) => {
+      for (const key of keys) if (key && !attemptKeys.has(key)) attemptKeys.set(key, ranBy);
     };
     for (const pipeline of [...cardPipelines.values(), ...(workflow?.executions ?? []).map((execution) => execution.pipeline)]) {
       for (const run of pipeline.runs) for (const attempt of run.attempts) {
-        addAttemptKeys(attempt.conversationId, attempt.launchId, attempt.agentPath);
-        for (const round of (attempt.flowId ? flowsById.get(attempt.flowId)?.rounds : undefined) ?? []) addAttemptKeys(round.reviewerConversationId, round.reviewerPath);
+        addAttemptKeys({ pipeline, stageId: run.stageId, attempt }, attempt.conversationId, attempt.launchId, attempt.agentPath);
+        for (const round of (attempt.flowId ? flowsById.get(attempt.flowId)?.rounds : undefined) ?? []) addAttemptKeys({ pipeline, stageId: run.stageId, attempt, round }, round.reviewerConversationId, round.reviewerPath);
       }
     }
-    for (const flow of workflow?.flows ?? []) for (const round of flow.rounds) addAttemptKeys(round.reviewerConversationId, round.reviewerPath);
+    for (const flow of workflow?.flows ?? []) for (const round of flow.rounds) addAttemptKeys({ flow, round }, round.reviewerConversationId, round.reviewerPath);
     const assignmentOf = (reference: { launchId: string | null; conversationId: string | null; path: string | null }, live = false) => task?.assignments.find((candidate) => (!live || candidate.state !== "failed")
       && ((reference.launchId && candidate.launchId === reference.launchId)
         || (reference.conversationId && candidate.conversationId === reference.conversationId)
@@ -866,7 +896,27 @@ function deriveKanbanModel(input: KanbanModelInput, cache?: ModelCache): KanbanM
     /* Conversations: what the band carries, plus durable rows it could not
        resolve to a transcript on this board. */
     const identities = new Set<string>();
-    const stageRefs: KanbanRecordedConversation[] = [];
+    const stageRefs: KanbanStageConversation[] = [];
+    /* Its lane's record names the attempt; a lane that left the board is read
+       off the assignment the launch wrote on the task. */
+    const stageConversation = (ref: KanbanRecordedConversation, reference: { launchId: string | null; conversationId: string | null; path: string | null }): KanbanStageConversation => {
+      const assignment = assignmentOf(reference);
+      const launch = stageLaunchFacts(assignment?.clientAttemptId);
+      const at = (stamp: string | null | undefined) => parseMs(stamp ?? assignment?.at) || 0;
+      const ranBy = [reference.conversationId, reference.launchId, reference.path].map((key) => (key ? attemptKeys.get(key) : undefined)).find(Boolean);
+      if (!ranBy) return { ...ref, ...launch, atMs: at(null) };
+      if ("flow" in ranBy) return { ...ref, laneId: ranBy.flow.id, stageId: null, place: { kind: "round", n: ranBy.round.n, of: 1, attempt: null, ordinal: 1, ambiguous: false }, relaunch: 0, atMs: at(ranBy.round.startedAt) };
+      const { pipeline, stageId, attempt, round } = ranBy;
+      const helper = Boolean(attempt.historical);
+      const peers = stageAttempts(pipeline, stageId).filter((one) => Boolean(one.historical) === helper);
+      const ordinal = peers.indexOf(attempt) + 1;
+      return {
+        ...ref, laneId: pipeline.id, stageId,
+        place: { kind: round ? "round" : helper ? "helper" : "attempt", n: round?.n ?? ordinal, of: peers.length, attempt: round ? attempt.n : null, ordinal, ambiguous: Boolean(round) && peers.length > 1 },
+        relaunch: 0,
+        atMs: at(round?.startedAt ?? attempt.startedAt),
+      };
+    };
     const notLoadedRefs: KanbanRecordedConversation[] = [];
     const neverMinted: { kind: string; state: string; conversationId: string | null; launchId: string | null; path: string | null }[] = [];
     for (const member of members) identities.add(conversationIdentity(member.file));
@@ -903,8 +953,9 @@ function deriveKanbanModel(input: KanbanModelInput, cache?: ModelCache): KanbanM
       const transcript = reference.path && !reference.path.startsWith("spawn:") ? reference.path : null;
       if (transcript || (reference.conversationId && reference.state !== "failed")) {
         identities.add(identity);
-        const refs = stageWork(reference) ? stageRefs : notLoadedRefs;
-        refs.push({ key: identity, path: transcript, conversationId: reference.conversationId });
+        const ref = { key: identity, path: transcript, conversationId: reference.conversationId };
+        if (stageWork(reference)) stageRefs.push(stageConversation(ref, reference));
+        else notLoadedRefs.push(ref);
         return;
       }
       if (!reference.conversationId) neverMinted.push(reference);
@@ -914,6 +965,13 @@ function deriveKanbanModel(input: KanbanModelInput, cache?: ModelCache): KanbanM
       if (execution.basis !== "explicit") continue;
       for (const reference of execution.references) countReference(reference);
     }
+    /* A lane that left the board has no attempt count: a stage ran as often as
+       its highest recorded number. Newest first, as the lanes' own history. */
+    const ranTimes = new Map<string, number>();
+    const stageKey = (ref: KanbanStageConversation) => `${ref.laneId}\u0000${ref.stageId}`;
+    for (const ref of stageRefs) ranTimes.set(stageKey(ref), Math.max(ranTimes.get(stageKey(ref)) ?? 0, ref.place.of));
+    for (const ref of stageRefs) ref.place.of = ranTimes.get(stageKey(ref))!;
+    stageRefs.sort((a, b) => b.atMs - a.atMs);
     const unstarted: KanbanUnstartedLaunch[] = [];
     const unstartedKeys = new Set<string>();
     const nowMs = now * 1000;

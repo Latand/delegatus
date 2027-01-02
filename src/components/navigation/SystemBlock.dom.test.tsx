@@ -300,6 +300,7 @@ test("Telegram stands last among the accounts with its state, and opens its pane
   expect(document.activeElement === row).toBe(true);
 });
 
+const STALLED = `${t("resources.memoryHigh")}: ${t("resources.memoryStalled")}`;
 const machine = { ramTotal: 64 * GIB, ramAvailable: 24 * GIB, swapTotal: 8 * GIB, swapUsed: 2 * GIB, loadAverage: 6, cpuCores: 24, capturedAt: new Date(NOW * 1000).toISOString() };
 const meters = (host: Element) => [...host.querySelectorAll("[data-system-readings] [data-meter-line]")].map((meter) => [
   meter.querySelector("[data-meter-label]")!.textContent, meter.querySelector("[data-meter-value]")!.textContent, meter.querySelector("[data-meter-bar]")?.getAttribute("data-meter-bar") ?? null,
@@ -341,12 +342,13 @@ for (const disk of [false, true]) {
     expect(button).not.toBeNull();
     expect(status).not.toBeNull();
     expect(button!.getAttribute("aria-describedby")).toBe(status!.id);
-    const reason = t(disk ? "resources.diskLow" : "resources.memoryHigh");
+    const reason = disk ? t("resources.diskLow") : STALLED;
     expect(status!.textContent).toBe(reason);
     if (disk) expect(button!.querySelector('[data-disk-level="critical"]')).not.toBeNull();
     else expect(button!.querySelector("[data-testid=resources-stale-dot]")?.getAttribute("title")).toBe(reason);
     await click(button);
-    expect(host.querySelector("[data-system-warnings]")?.textContent).toContain(reason);
+    const words = host.querySelector("[data-system-warnings]")?.textContent;
+    for (const part of reason.split(": ")) expect(words).toContain(part);
     system = { system: null, memoryStalled: false };
     await advance(30_000);
     expect(host.querySelector("[data-system-readings], [data-resources-panel]")).toBeNull();
@@ -368,8 +370,8 @@ test("the open desktop details explain stalls without claiming cleanup and clear
   expect(summary()).toBeNull();
   system = { system: sample, memoryStalled: true };
   await advance(30_000);
-  expect(status.textContent).toBe(t("resources.memoryHigh"));
-  expect(summary()?.textContent).toBe(status.textContent);
+  expect(status.textContent).toBe(STALLED);
+  expect(summary()?.textContent).toBe(STALLED.replace(": ", ""));
   system = { system: sample, memoryStalled: false };
   await advance(30_000);
   expect(status.textContent).toBe("");
@@ -395,7 +397,7 @@ test("the first poll with stalls announces pressure and recovery clears it even 
 
   system = snapshot(true);
   await advance(30_000);
-  expect(status.textContent).toBe(t("resources.memoryHigh"));
+  expect(status.textContent).toBe(`${t("resources.memoryHigh")}: ${t("resources.memorySwapHigh", { percent: "50" })}`);
   expect(swap()).toBe("var(--color-danger)");
   expect(host.querySelector("[data-memory-pressure]")!.textContent).toContain(t("resources.memoryHigh"));
 

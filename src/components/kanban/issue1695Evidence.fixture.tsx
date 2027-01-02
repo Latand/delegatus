@@ -1899,8 +1899,9 @@ function laneAssignments(prefix: string, daysAgo: number, lanes: ReadonlyArray<r
     rows.push({ launchId: `launch-${prefix}-${n}`, clientAttemptId, path: null, conversationId: `conversation_${prefix}-${n}`, panePid: null, state: "linked", error: null, at: iso(daysAgo * 24 * 60 * MIN - n * 25 * MIN), engine: n % 3 ? "claude" : "codex" });
   };
   lanes.forEach(([lane, stages], laneIndex) => stages.forEach((stageId, index) => {
-    add(`pipeline_${lane}_${stageId}_${index + 1}`);
-    if (laneIndex === 1 && index === 1) for (let retry = 1; retry <= 3; retry += 1) add(`handshake_retry_${retry}_pipeline_${lane}_${stageId}_${index + 1}`);
+    const id = `pipeline_${lane}_${stageId}_${stages.slice(0, index + 1).filter((one) => one === stageId).length}`;
+    add(id);
+    if (laneIndex === 1 && index === 1) for (let retry = 1; retry <= 3; retry += 1) add(`handshake_retry_${retry}_${id}`);
   }));
   for (let round = 1; round <= rounds; round += 1) add(`flow_${prefix}${round}_round${round}`);
   return rows;

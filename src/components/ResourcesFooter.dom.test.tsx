@@ -545,7 +545,8 @@ for (const lines of [false, true]) {
       element.remove();
     });
     const draw = (pressure: MemoryPressure) => {
-      flushSync(() => { root.render(<MemoryPressureNotice pressure={pressure} lines={lines} />); });
+      const notice = pressure.episode ? pressure : null;
+      flushSync(() => { root.render(<MemoryPressureNotice readings={{ notice, memoryCause: null }} lines={lines} />); });
       return element.querySelector<HTMLElement>("[data-memory-pressure]");
     };
     const calm: MemoryPressure = {
@@ -621,7 +622,7 @@ for (const scenario of ["stalls only", "critical disk only", "stalls with meters
         active = true;
         await nextPoll();
       }
-      const reason = translate("en", disk ? "resources.diskLow" : "resources.memoryHigh");
+      const reason = disk ? translate("en", "resources.diskLow") : "Memory pressure: Programs are waiting for memory";
       expect(dot()?.getAttribute("data-resources-attention")).toBe(disk ? "danger" : "warning");
       expect(dot()?.getAttribute("aria-label")).toBe(reason);
       if (!system) toggle();
@@ -852,17 +853,18 @@ test("the folded block is one line with its dot amber or red by the worst readin
   });
   try {
     expect(await fold({})).toEqual({ level: "none", spoken: null, text: "SystemRAM 25%CPU 25%" });
-    expect((await fold({ system: { ...calm, ramAvailable: 3 * GiB } })).level).toBe("warning");
+    expect(await fold({ system: { ...calm, ramAvailable: 3 * GiB } })).toMatchObject({ level: "warning", spoken: "Memory pressure: Less than 30% of RAM is free" });
     expect((await fold({ system: { ...calm, ramAvailable: GiB } })).level).toBe("danger");
     expect((await fold({ system: { ...calm, loadAverage: 8 } })).level).toBe("danger");
     const swapped = { ...calm, swapUsed: 6 * GiB };
     const episode = { episode: "open", reasons: ["swap"], swapWarnPercent: 50 };
     expect(await fold({ system: swapped, memoryPressure: episode })).toMatchObject({ level: "none", spoken: null });
     expect(await fold({ system: { ...swapped, swapUsed: 8 * GiB }, memoryPressure: episode, memoryStalled: false })).toMatchObject({ level: "none", spoken: null });
-    expect(await fold({ system: swapped, memoryStalled: true }, "warning")).toMatchObject({ level: "warning", spoken: "Swap 75% · Memory pressure" });
-    expect(await fold({ system: { ...swapped, swapUsed: 8 * GiB }, memoryStalled: true }, "danger")).toMatchObject({ level: "danger", spoken: "Swap 100% · Memory pressure" });
-    expect(await fold({ memoryStalled: true })).toMatchObject({ level: "warning", spoken: "Memory pressure" });
-    expect(await fold({ system: { ...swapped, ramAvailable: GiB }, memoryStalled: false })).toMatchObject({ level: "danger", spoken: "Memory pressure" });
+    expect(await fold({ system: swapped, memoryStalled: true }, "warning")).toMatchObject({ level: "warning", spoken: "Swap 75% · Memory pressure: Programs are waiting for memory" });
+    expect(await fold({ system: { ...swapped, swapUsed: 8 * GiB }, memoryStalled: true }, "danger")).toMatchObject({ level: "danger", spoken: "Swap 100% · Memory pressure: Programs are waiting for memory" });
+    expect(await fold({ system: swapped, memoryPressure: episode, memoryStalled: true }, "warning")).toMatchObject({ spoken: "Swap 75% · Memory pressure: Swap is over 50% used" });
+    expect(await fold({ memoryStalled: true })).toMatchObject({ level: "warning", spoken: "Memory pressure: Programs are waiting for memory" });
+    expect(await fold({ system: { ...swapped, ramAvailable: GiB }, memoryStalled: false })).toMatchObject({ level: "danger", spoken: "Memory pressure: Less than 10% of RAM is free" });
 
     // macOS reports available pages and swap usage without a PSI file.
     const mac = (pages: number) => ({
@@ -870,7 +872,7 @@ test("the folded block is one line with its dot amber or red by the worst readin
       ramAvailable: parseVmStat(`Mach Virtual Memory Statistics: (page size of 16384 bytes)\nPages free: ${pages}.\nPages inactive: 0.\n`),
     });
     expect(await fold({ system: mac(524288) })).toMatchObject({ level: "none", spoken: null });
-    expect(await fold({ system: mac(65536) }, "warning")).toMatchObject({ level: "danger", spoken: "Swap 75% · Memory pressure" });
+    expect(await fold({ system: mac(65536) }, "warning")).toMatchObject({ level: "danger", spoken: "Swap 75% · Memory pressure: Less than 10% of RAM is free" });
     /* The service's weights are not a reading of this block and put no dot on it. */
     expect((await fold({ servicePriority: { viewer: { cpu: 100, io: 100 }, agents: { cpu: 20, io: 20 }, warning: true } })).level).toBe("none");
     expect(await fold(disk("warning"))).toMatchObject({ level: "warning", spoken: translate("en", "resources.diskLow") });

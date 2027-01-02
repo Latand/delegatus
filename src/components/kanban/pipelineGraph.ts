@@ -644,10 +644,8 @@ export function routeEdge(layout: GraphLayout, edge: GraphEdge): EdgeRoute | nul
 
 /* ── Past attempts ────────────────────────────────────────────────────────── */
 
-export interface PastAttempt {
-  key: string;
-  pipelineId: string;
-  stageId: string;
+/** Which of its stage's runs a past conversation is: what its label is made of. */
+export interface PastAttemptPlace {
   /** "attempt": a finished attempt of the stage; "round": a finished review round
       of one of its attempts; "helper": a conversation a stage agent brought in. */
   kind: "attempt" | "round" | "helper";
@@ -664,6 +662,12 @@ export interface PastAttempt {
   /** For a round: whether the stage has rounds under more than one attempt, so
       the label must name the attempt. */
   ambiguous: boolean;
+}
+
+export interface PastAttempt extends PastAttemptPlace {
+  key: string;
+  pipelineId: string;
+  stageId: string;
   /** The attempt's state, or the round's verdict. */
   state: string;
   verdict: string | null;

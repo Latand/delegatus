@@ -40594,7 +40594,8 @@ describe("memory pressure on the System block", () => {
               const loadState = state === "tmp" ? "over" : "calm";
               const disk = state === "disk" ? "&disk-role=all" : "";
               const memory = state === "swap" || state === "tmp" || state === "stalls";
-              const reason = memory ? translate(lang, "resources.memoryHigh") : disk ? translate(lang, "resources.diskLow") : "";
+              const cause = state === "swap" ? translate(lang, "resources.memorySwapHigh", { percent: "50" }) : state === "tmp" ? translate(lang, "resources.memoryTmpHigh", { amount: "4 GB" }) : translate(lang, "resources.memoryStalled");
+              const reason = memory ? `${translate(lang, "resources.memoryHigh")}: ${cause}` : disk ? translate(lang, "resources.diskLow") : "";
               const { context, page, pageErrors } = await openFixture(browser,
                 `${server.base}?disk-density=${density}&memory=${state}&load=${loadState}&service-priority=io-warning${disk}`, size, scheme, lang, "reduce", density === "full", 2);
               try {
@@ -40664,11 +40665,10 @@ describe("memory pressure on the System block", () => {
                 if (notice) {
                   const words = await notice.innerText();
                   expect(words).toContain(translate(lang, "resources.memoryHigh"));
+                  expect(words).toContain(cause);
                   if (state === "stalls") {
-                    expect(words, frame).toBe(reason);
+                    expect(words.replace("\n", ": "), frame).toBe(reason);
                     if (density === "window") await page.locator("[data-resources-panel]").screenshot({ path: path.join(out, `${frame}-details.png`) });
-                  } else {
-                    expect(words).toContain(state === "swap" ? translate(lang, "resources.memorySwapHigh", { percent: "50" }) : translate(lang, "resources.memoryTmpHigh", { amount: "4 GB" }));
                   }
                 } else expect(await page.locator("[data-memory-pressure]").count()).toBe(0);
                 expect(pageErrors).toEqual([]);

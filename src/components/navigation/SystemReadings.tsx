@@ -5,7 +5,7 @@ import { createPortal } from "react-dom";
 
 import { useLocale } from "@/lib/i18n";
 
-import { CleanupPanel, DiskLines, DiskPressureNotice, MemoryPressureNotice, MeterLines, readingsInWords, type ResourcePanelProps, resourcesStaleReason, useResources } from "../ResourcesFooter";
+import { CleanupPanel, DiskLines, DiskPressureNotice, MemoryPressureNotice, memoryWarningText, MeterLines, readingsInWords, type ResourcePanelProps, resourcesStaleReason, useResources } from "../ResourcesFooter";
 import { WorktreeDrilldown } from "../resources/WorktreeDrilldown";
 import { useOutsidePress } from "./useFlyout";
 
@@ -38,7 +38,7 @@ function DesktopReadings({ host, snap, reload, readings, warnings, status }: Res
     return () => window.removeEventListener("keydown", key);
   }, [open]);
   const { sessions, viewer, diskPressure: disk } = snap.data;
-  const memory = readings.memoryWarning ? t("resources.memoryHigh") : null;
+  const memory = memoryWarningText(t, readings);
   const stale = resourcesStaleReason(t, snap);
   return (
     <div className="-mx-2 shrink-0 border-t border-border px-2 pt-1">
@@ -74,7 +74,7 @@ function DesktopReadings({ host, snap, reload, readings, warnings, status }: Res
               /* A shortage in words, above the sessions, the background work and the worktrees that can end it. */
               summary={warnings.length ? (
                 <section data-system-warnings="" className="border-b border-border px-3 py-1">
-                  {readings.memoryWarning ? <MemoryPressureNotice pressure={readings.notice} /> : null}
+                  {readings.memoryWarning ? <MemoryPressureNotice readings={readings} /> : null}
                   {disk ? <DiskPressureNotice pressure={disk} merged /> : null}
                 </section>
               ) : null}

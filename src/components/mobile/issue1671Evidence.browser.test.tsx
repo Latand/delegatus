@@ -465,7 +465,7 @@ describe("projects sheet system line", () => {
             const reason = translate(lang, "resources.memoryHigh");
             if (!(await dot.getAttribute("aria-label"))?.includes(reason)) fail("the dot omits memory pressure");
             const notes = await open.locator("[data-memory-pressure]").allTextContents();
-            if (notes.length !== 1 || notes[0] !== reason) fail("the readings must explain current pressure without cleanup");
+            if (notes.length !== 1 || notes[0] !== `${reason}: ${translate(lang, "resources.memoryStalled")}`) fail("the readings must explain current pressure without cleanup");
             /* The fixture still sends a wrong service weight and /tmp's size; the block has no reading for either. */
             for (const word of ["/tmp", "20 ·", "100 ·"]) if (text.includes(word)) fail(`the open readings show ${word}`);
             /* The last words of the block come into view by scrolling the readings alone. */
@@ -18259,7 +18259,7 @@ describe("account burndown chart on the phone", () => {
           expect(await panel.locator("[data-month-reset=early]").count()).toBe(8);
           expect(await panel.locator("[data-month-reset=planned], [data-burndown-hit], [data-burndown-nodata]").count()).toBe(3);
           const partial = await panel.locator("[data-month-row]").nth(6).innerText();
-          expect(partial).toContain("58 %");
+          expect(partial).toContain(lang === "uk" ? "58 %" : "58%");
           expect(partial).toContain(lang === "uk" ? "лишалося 42 %" : "42% left");
           expect(partial).toContain("00:00");
           expect(partial).toContain(translate(lang, "burndown.month.unknown"));
@@ -19521,10 +19521,27 @@ describe("phone launch retry and earlier lane conversations", () => {
               expect(await page.locator("[data-phone-task-agents]").innerText()).not.toContain(translate(lang, "mobile2.kanban.noAgents"));
               expect(await page.locator("[data-phone-task-not-loaded]").count()).toBe(0);
               const earlier = await target("[data-phone-task-earlier]");
+              /* One set with the Files row above it: height, title, chevron. */
+              const look = (selector: string) => page.locator(selector).evaluate((row) => {
+                const title = getComputedStyle(row.querySelector("span")!);
+                const chevron = row.querySelector("svg:last-child")!.getBoundingClientRect();
+                return [row.getBoundingClientRect().height, title.fontSize, title.fontWeight, title.color, chevron.width, chevron.right];
+              });
+              expect(await look("[data-phone-task-earlier]")).toEqual(await look("[data-phone-task-files]"));
               expect(await probe.evaluate(data => data.requests)).toEqual(["GET /api/attention"]);
               await earlier.tap();
               const rows = page.locator("[data-phone-task-not-loaded]");
               expect(await rows.count()).toBe(43);
+              const words = await rows.allInnerTexts();
+              expect(new Set(words).size).toBe(43);
+              expect(words.filter((text) => text.includes("\n")).length).toBe(43);
+              /* The row under the cut shows its whole name, and its second line goes on below. */
+              expect(await rows.evaluateAll((nodes) => {
+                const edge = nodes[0]!.closest("ul")!.getBoundingClientRect().bottom;
+                const cut = nodes.find((node) => node.getBoundingClientRect().bottom > edge)!;
+                const [name, detail] = [...cut.querySelectorAll("span > span")].map((line) => line.getBoundingClientRect());
+                return name!.bottom <= edge && detail!.bottom > edge;
+              })).toBe(true);
               await shot("list");
               const last = await target('[data-phone-task-not-loaded="conversation_sqlite-43"]');
               await last.tap();
@@ -19543,13 +19560,13 @@ describe("phone launch retry and earlier lane conversations", () => {
                 await page.locator('[data-phone-task-lane="p-needs_decision"] [data-open-conversation="build"]').first().tap();
               } else await page.locator("[data-phone-launch-open]").tap();
               await page.locator('[data-launch-state="failed"]').waitFor();
-              const frame = await shot(stage ? "stage" : "failed");
-              const contrast = await launchIdContrast(page, frame);
-              console.log("phone launch ID contrast", tag, id, contrast.toFixed(2));
-              expect(contrast).toBeGreaterThanOrEqual(4.5);
+              await shot(stage ? "stage" : "failed");
+              const failed = translate(lang, "mobile2.chat.stateLaunchFailed").split(" ")[0]!;
+              expect(await page.locator("[data-mobile2-chat-state]").first().innerText()).toStartWith(failed);
+              expect(await page.locator('[data-launch-chip="id"]').count()).toBe(0);
               expect(await page.locator("[data-launch-retry]").count()).toBe(1);
               expect(await page.locator("[data-launch-chip-line] .truncate").evaluateAll(nodes =>
-                nodes.length === 3 && nodes.every(node => node.scrollWidth <= node.clientWidth + 1))).toBe(true);
+                nodes.length === 2 && nodes.every(node => node.scrollWidth <= node.clientWidth + 1))).toBe(true);
               const retry = await target("[data-launch-retry]");
               await retry.tap();
               if (stage) {
@@ -19578,6 +19595,10 @@ describe("phone launch retry and earlier lane conversations", () => {
                 await probe.evaluate(data => data.release?.());
                 await page.locator("[data-draft-pane]").waitFor({ state: "detached" });
                 await page.locator("[data-launch-chips]").waitFor();
+                /* A launch still on its way keeps its id, readable. */
+                const contrast = await launchIdContrast(page, await page.screenshot());
+                console.log("phone launch ID contrast", tag, contrast.toFixed(2));
+                expect(contrast).toBeGreaterThanOrEqual(4.5);
               }
             }
           } catch (error) {
