@@ -502,6 +502,9 @@ export type PipelineStageAttempt = {
       account its predecessor was cut or lost on. Claude work never moves to
       another account by itself (operator decision, 2026-12-19). */
   claudeAccountKept?: string;
+  /** An owner decision before sending uncredited legacy text. Resume the
+      same attempt and delivery key once the owner adopts the named text. */
+  textConfirmation?: { state: PipelineAttemptState; prompt?: true; answerId?: string };
   /** Answer that created this continuation; forces lease-free activation. */
   decisionAnswerId?: string;
   /** Lineage-adopted evidence. Historical attempts never drive the execution cursor. */

@@ -5,6 +5,7 @@ import { DELIVERY_UNVERIFIED_AFTER_ACTUATION } from "@/lib/runtime/unverifiedDel
 import { declaredClassSchema, repeatReasonSchema, type RepeatReason } from "./accounting";
 import { settleClosedPipelineAttempts } from "./closeAttempts";
 import { conversationWorkspacePrincipal, memberWorkspacePrincipal, requireMemberWorkspacePrincipal, workspacePrincipalAllows } from "@/lib/team/workspacePrincipal";
+import { readOrchestratorSeatStore } from "@/lib/orchestrator/seatStore";
 import { existingTeamStore } from "@/lib/team/store";
 import { assertWorkspaceExecution } from "@/lib/team/workspaceExecution";
 import { reserveProactiveLane, recordProactiveScopeReview, proactiveScopeReviewEvidence } from "@/lib/tasks/proactiveLane";
@@ -245,7 +246,7 @@ import { productionDeputyPrincipal } from "@/lib/orchestrator/deputies";
 import { mayAnswerPipelineDecision } from "./pipelineDecisionAuthority";
 import { automaticPublication, matchesPublicationChallenge, retryRequired, validRetry } from "./publicationGrant";
 import type { PublicationOrigin } from "./types";
-import { canonicalOrchestratorProject, orchestratorSeatSlotFor } from "@/lib/orchestrator/seats";
+import { canonicalOrchestratorProject, orchestratorSeatSlotFor, seatWorkspaceFromMessage } from "@/lib/orchestrator/seats";
 import type {
   CreatePipelineRequest,
   EffectivePipelineRole,
@@ -6065,38 +6066,106 @@ function pendingStageOverride(pipeline: Pipeline, stage: PipelineStage, attempt:
     && edit.appliesFromAttempt !== null && edit.appliesFromAttempt > attempt.n);
 }
 
-function pipelineActorMember(actor: PipelineBriefer | { kind: "member"; memberId: string } | undefined): string | undefined {
-  if (actor?.kind === "member") return actor.memberId;
-  if (actor?.kind === "agent" && actor.conversationId) {
-    return turnWorkspacePrincipal(id => agentRegistry().conversation(id as ViewerConversationId), actor.conversationId)?.memberId;
-  }
-}
-
 function pipelineTextAuthor(actor: PipelineBriefer | null | undefined, memberId?: string): MessageOrigin {
   if (actor?.kind !== "agent") return admitTextAuthor({ kind: "operator" }, memberId ?? null);
   if (!actor.conversationId) return admitTextAuthor({ kind: "agent" }, memberId ?? null);
-  return admitTextAuthor({ kind: "agent", conversationId: actor.conversationId }, memberId ?? pipelineActorMember(actor) ?? null);
+  return admitTextAuthor({ kind: "agent", conversationId: actor.conversationId }, memberId ??
+    turnWorkspacePrincipal(id => agentRegistry().conversation(id as ViewerConversationId), actor.conversationId)?.memberId ?? null);
+}
+
+/** Only new orders speak for the current turn. For older orders, a fixed
+    launch or designation takes precedence over the writers at the time.
+    Null means that the owner must decide before we send this text. */
+function legacyTextAuthor(pipeline: Pipeline, row?: PipelineGraphEdit | PipelineDecisionAnswer): MessageOrigin | null {
+  if (row?.actor.kind !== "agent") return storedTextAuthor(undefined,
+    row?.actor.kind === "member" ? row.actor.memberId : pipeline.workspace?.memberId);
+  const id = row.actor.conversationId;
+  if (!id) return null;
+  const launch = agentRegistry().conversation(id as ViewerConversationId)?.generations.at(-1)?.launchProfile?.workspace;
+  const team = existingTeamStore();
+  const author = (id: string) => {
+    const member = team?.member(id);
+    return storedTextAuthor(undefined, member?.role === "owner" && member.status === "active" ? undefined : id);
+  };
+  if (launch && !launch.fromMessage) return author(launch.memberId);
+
+  const { file } = readOrchestratorSeatStore(["slots", "revocations"]);
+  if (!file) throw new Error("workspace seat authority is unavailable");
+  const seat = Object.values(file.seats).find(item =>
+    item.conversationId === id && item.activatedAt && item.activatedAt <= row.at);
+  if (seat && !seatWorkspaceFromMessage(seat)) return seat.workspace ? author(seat.workspace.memberId) : storedTextAuthor();
+  // A retired installation seat still owns orders from its recorded term.
+  // Member launches retain their fixed workspace on the generation above.
+  const retired = file.revocations.find(item => item.conversationId === id
+    && item.activatedAt && item.activatedAt <= row.at && row.at <= item.revokedAt);
+  if (retired) {
+    const previous = file.rollbacks[retired.project];
+    if (previous?.seatEpoch !== retired.seatEpoch || !previous.workspace) return storedTextAuthor();
+    if (!seatWorkspaceFromMessage(previous)) return author(previous.workspace.memberId);
+  }
+
+  const writers = team?.messageAuthorsForConversation(id) ?? [];
+  const last = writers.findLastIndex(writer => writer.at <= row.at);
+  if (last < 0) return null;
+  const writer = writers[last]!;
+  for (let i = last - 1; i >= 0 && writers[i]!.at === writer.at; i--)
+    if (writers[i]!.memberId !== writer.memberId) return null;
+  return author(writer.memberId);
 }
 
 function decisionOrigin(pipeline: Pipeline, id: string): MessageOrigin {
   const answer = pipeline.decisionAnswers?.find(row => row.clientRequestId === id);
   if (answer?.origin !== undefined) return storedTextAuthor(answer.origin);
-  return storedTextAuthor(undefined, pipelineActorMember(answer?.actor) ?? pipeline.workspace?.memberId);
+  return legacyTextAuthor(pipeline, answer) ?? { kind: "operator", teammate: true };
 }
 
 function attemptInputAuthor(pipeline: Pipeline, attempt: PipelineStageAttempt): MessageOrigin | undefined {
   return attempt.inputOrigin ?? (attempt.decisionAnswerId ? decisionOrigin(pipeline, attempt.decisionAnswerId) : undefined);
 }
 
-function stageInputOrigin(pipeline: Pipeline, bound: PipelineStage, attempt: PipelineStageAttempt): MessageOrigin {
-  const member = pipeline.workspace?.memberId;
+/** Freeze the author before reserving a launch, replaying an old reservation,
+    or sending a decision back to its original conversation. */
+function prepareStoredText(pipeline: Pipeline, stage: PipelineStage, attempt: PipelineStageAttempt,
+  ports: PipelinePorts, continuationId?: string): boolean {
+  const bound = attempt.definition ?? stage;
   // Older overrides recorded the changed fields only in the summary. Ignore
   // later runtime changes and edits reserved for a future attempt.
-  const edit = bound.promptOrigin === undefined ? pipeline.graphEdits?.findLast(row =>
-    row.stageId === bound.id && (row.appliesFromAttempt ?? 1) <= attempt.n &&
+  const edit = !continuationId && bound.promptOrigin === undefined ? pipeline.graphEdits?.findLast(row =>
+    row.stageId === stage.id && (row.appliesFromAttempt ?? 1) <= attempt.n &&
     (row.action === "add-stage" || row.action === "override-stage" &&
       /^changed (?:[a-z ]+, )*prompt(?:, | of stage )/.test(row.summary))) : undefined;
-  const prompt = storedTextAuthor(bound.promptOrigin, pipelineActorMember(edit?.actor) ?? member);
+  const id = continuationId ?? (attempt.inputOrigin ? undefined : attempt.decisionAnswerId);
+  const answer = id ? pipeline.decisionAnswers?.find(row => row.clientRequestId === id && row.origin === undefined) : undefined;
+  const prompt = edit && legacyTextAuthor(pipeline, edit);
+  const input = answer && legacyTextAuthor(pipeline, answer);
+  if (prompt) bound.promptOrigin = prompt;
+  if (input && answer) {
+    if (continuationId) answer.origin = input;
+    else attempt.inputOrigin = input;
+  }
+  if (prompt !== null && input !== null) return true;
+
+  bindAttemptDefinition(stage, attempt, ports);
+  // The activation drain releases an unstarted reservation when it parks.
+  // Re-enter pending with the same attempt number and client attempt id.
+  const resume = attempt.activation && !attempt.launchId ? "pending" : attempt.state;
+  attempt.textConfirmation = { state: resume, ...(prompt === null ? { prompt: true } : {}),
+    ...(input === null ? { answerId: id } : {}) };
+  const preview = (value: string) => redactBounded(value.replace(/\s+/g, " "), 240);
+  const text = [prompt === null && preview(bound.prompt), input === null && answer && preview(answer.answer)].filter(Boolean).join(" / ");
+  const question = operatorLocale() === "en"
+    ? `Author unknown. Reply “Confirm” to send this text to the agent: “${text}”`
+    : `Автор невідомий. Щоб надіслати цей текст агенту, дайте відповідь «Підтверджую» — «${text}»`;
+  attempt.verdict = { status: "needs_decision" };
+  attempt.completedAt = ports.now();
+  attempt.output = question;
+  parkPipelineState(pipeline, question, attempt);
+  return false;
+}
+
+function stageInputOrigin(pipeline: Pipeline, bound: PipelineStage, attempt: PipelineStageAttempt): MessageOrigin {
+  const member = pipeline.workspace?.memberId;
+  const prompt = storedTextAuthor(bound.promptOrigin, member);
   const source = attemptInputAuthor(pipeline, attempt) ?? prompt;
   const author = withContributors(source, [prompt, storedTextAuthor(pipeline.taskOrigin, member),
     pipeline.spec ? storedTextAuthor(pipeline.specOrigin, member) : undefined]);
@@ -10207,6 +10276,11 @@ async function continueRestoredClaudeStage(
     await persist();
   }
   const recovery = attempt.restoreContinuation!;
+  if (recovery.decisionAnswerId && !recovery.acceptedAt
+    && !prepareStoredText(pipeline, stage, attempt, ports, recovery.decisionAnswerId)) {
+    await persist();
+    return true;
+  }
   const parkRestore = async (reason: string) => {
     const detail = restoreParkDetail(stage.id, recovery.count, reason);
     // The deadline becomes the time of the park: a message after it reopens the stage.
@@ -11457,6 +11531,10 @@ async function spawnCorrelatedRunStage(
     /* Carry the text-free role-memory selector through every spawn. Clean
        stages carry only their clean mark. */
     const memory = stageMemoryForLaunch(pipeline, stage, attempt.effectiveRole.roleId ?? null);
+    if (spawnInput.promptOrigin === undefined && !prepareStoredText(pipeline, stage, attempt, ports)) {
+      await persist();
+      return;
+    }
     const bound = attemptStage(stage, attempt);
     const previousOutput = attempt.activatedBy ? attempt.input ?? "" : attempt.input ?? normalizedOutput(pipeline);
     const acceptedSkipHead = acceptedSkipInputHead(pipeline, attempt.activatedBy);
@@ -12091,6 +12169,12 @@ export async function drainRuntimeSwitches(ports: PipelinePorts): Promise<boolea
           await persist([live]); changed = true;
         });
       };
+      if (attempt.textConfirmation) continue;
+      if (!record.retry && !attempt.report && record.mode === "handoff" && !record.handoff?.promptOrigin
+        && !prepareStoredText(pipeline, stage, attempt, ports)) {
+        await checkpoint();
+        continue;
+      }
       // A report accepted before the cut wins. A retry withdraws report and
       // dispatch authority durably before any awaited cleanup can race it.
       if (!record.retry && record.phase === "requested" && attempt.report) {
@@ -14049,6 +14133,11 @@ async function tickRunStage(
   if (attempt.snapshotLaunchRetry?.receiptPending && await reconcileSnapshotLaunch(pipeline, stage, attempt, persist)) return;
   if (!followRoleTable(pipeline, stage, attempt, ports)) return;
   if (isCloudRuntime(attemptStage(stage, attempt).runtime) && !attempt.cloud?.fallback && !["committing", "passed", "skipped"].includes(attempt.state)) {
+    if (!attempt.cloud?.taskId && !attempt.cloud?.claudeSubmission?.complete
+      && !prepareStoredText(pipeline, stage, attempt, ports)) {
+      await persist();
+      return;
+    }
     await tickCloudStage(pipeline, stage, attempt, ports, persist);
     return;
   }
@@ -14283,6 +14372,10 @@ async function tickRunStage(
       }
     }
     bindAttemptDefinition(stage, attempt, ports);
+    if (!prepareStoredText(pipeline, stage, attempt, ports)) {
+      await persist();
+      return;
+    }
     attempt.executionRuntime ??= "local";
     const bound = attemptStage(stage, attempt);
     attempt.state = "spawning";
@@ -20765,6 +20858,10 @@ function editPipelineWorkLinks(pipeline: Pipeline, req: PatchPipelineRequest, ac
 export function decisionAnswerActorRefusal(
   pipeline: Pipeline, actor: PauseResumeActor | null, clientRequestId: unknown, memberId?: string,
 ): PipelinePatchResult | null {
+  if (pipeline.cursor && currentAttempt(pipeline, pipeline.cursor.stageId)?.textConfirmation
+    && (actor?.kind !== "operator" || memberId)) {
+    return { error: "Only the owner can confirm this text", status: 403 };
+  }
   if (!mayAnswerPipelineDecision(pipeline, actor, "decision")) {
     return { error: "only the pipeline creator conversation, the project's current designated seat, or a direct user action can answer this decision", status: 403 };
   }
@@ -20944,6 +21041,37 @@ async function resolveDecision(
   const expectation = expectedStageRefusal(pipeline, req);
   if (expectation) return pipeline.state === "running"
     ? { ...expectation, error: `${expectation.error}; ${decisionRefusalHint(pipeline, stage, attempt)}` } : expectation;
+  if (pipeline.state === "needs_decision" && stage && attempt?.textConfirmation) {
+    if (!/^(confirm|підтверджую)$/iu.test(req.answer.trim())) return { error: attempt.output!, status: 409 };
+    const pending = attempt.textConfirmation;
+    const decision: PipelineDecisionAnswer = {
+      clientRequestId: req.clientRequestId, expectedRevision: answeredRevision, stageId: stage.id, attempt: attempt.n,
+      nextAttempt: attempt.n + 1, sameConversation: true, question: attempt.output!, answer: req.answer, origin, actor: by, at: ports.now(),
+    };
+    // Persist the adoption and reopen the same delivery in one mutation.
+    // The confirmation itself never becomes another instruction to the agent.
+    if (pending.prompt) {
+      if (!attempt.definition) return { error: "The stage definition is missing", status: 409 };
+      attempt.definition.promptOrigin = origin;
+      if (stage.promptOrigin === undefined && stage.prompt === attempt.definition.prompt && !pendingStageOverride(pipeline, stage, attempt)) stage.promptOrigin = origin;
+    }
+    if (pending.answerId) {
+      const answer = pipeline.decisionAnswers?.find(row => row.clientRequestId === pending.answerId);
+      if (!answer) return { error: "The decision answer is missing", status: 409 };
+      answer.origin = origin;
+    }
+    pipeline.decisionAnswers = [...(pipeline.decisionAnswers ?? []), decision];
+    attempt.state = pending.state;
+    delete attempt.textConfirmation;
+    attempt.output = null;
+    attempt.verdict = null;
+    attempt.completedAt = null;
+    attempt.error = null;
+    if (pending.state === "pending") setCursorState(pipeline, stage.id, "pending");
+    pipeline.state = "running";
+    pipeline.stateDetail = null;
+    return { pipeline, decisionAnswer: decision, replayed: false };
+  }
   if (pipeline.state === "needs_decision" && stage && attempt && unresolvedClaudeSubmission(stage, attempt)) {
     if (pipelineControllerJobLanes().includes(pipeline.id)) return { error: "Claude Cloud submission recovery is still settling", status: 409 };
     const decision: PipelineDecisionAnswer = {
@@ -22043,6 +22171,7 @@ async function applyPipelinePatch(
     if (req.action === "resolve-decision") {
       const stage = currentStage(pipeline);
       const attempt = stage && currentAttempt(pipeline, stage.id);
+      if (attempt?.textConfirmation && !callerProven) return { error: "Owner verification required", status: 403 };
       const result = await resolveDecision(pipeline, req, actor, editOrigin(pipeline.project), ports, persist, decisionProducerEvidence, checkout);
       if (result.pipeline && !result.replayed) {
         if (attempt?.pausedHostExit) {
@@ -23015,6 +23144,7 @@ async function applyPipelinePatch(
       }
       if (pipeline.state !== "needs_decision") return { error: "pipeline does not have a stage awaiting retry"
         + (attempt?.publicationRepair ? publicationRepairDeliveryDetail(attempt.publicationRepair) : ""), status: 409 };
+      if (attempt?.textConfirmation) return { error: attempt.output!, status: 409 };
       if (stage && attempt?.publicationTextRepair && !attempt.pullRequestInspection) {
         const repair = attempt.publicationTextRepair;
         const producer = summaryRewriteWorker(pipeline, attempt);
