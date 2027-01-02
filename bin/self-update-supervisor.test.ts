@@ -442,6 +442,33 @@ test.each(["gate-expired", "issuer-changed", "launcher-changed"] as const)("watc
 
 describe("revision-bound Viewer readiness", () => {
   const revision = "a".repeat(40);
+  for (const terminal of [false, true]) {
+    test(`only an explicit worker failure stops startup (terminal=${terminal})`, async () => {
+      let probes = 0;
+      const server = createServer((_, response) => {
+        if (++probes === 1) {
+          response.writeHead(503, { "x-delegatus-startup-failure": terminal ? "mcp-worker" : "unknown" })
+            .end("untrusted detail");
+        } else response.writeHead(200, { "x-delegatus-viewer-revision": revision }).end();
+      });
+      await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
+      try {
+        const { port } = server.address() as { port: number };
+        const ready = waitForViewerReadiness(port, { revision, silenceMs: 5000, sleep: async () => {} });
+        if (terminal) {
+          await expect(ready).rejects.toThrow(/^The MCP task worker could not start\. Reinstall Delegatus\.$/);
+          expect(probes).toBe(1);
+        } else {
+          expect(await ready).toBeTrue();
+          expect(probes).toBe(2);
+        }
+      } finally {
+        server.closeAllConnections();
+        await new Promise<void>(resolve => server.close(() => resolve()));
+      }
+    });
+  }
+
   const fixtureKey = ["readiness", "probe"].join("-");
   const fixtureAuthorization = ["Bearer", fixtureKey].join(" ");
   const authorizationHeader = ["author", "ization"].join("");

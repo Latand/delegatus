@@ -9084,8 +9084,8 @@ describe("the timeline feed", () => {
     };
     const top = phone ? box(field).top : box(field.querySelector(".fld-frame")!).top;
     /* The things that stand over one another: notices and cards by themselves, anything else as the region has it. */
-    const lines = [...region.querySelectorAll<HTMLElement>("[data-payload-key], [data-delivery-echo], [data-receipt-line], [data-testid=native-queue-row]")].filter(shown);
-    const things = [...region.querySelectorAll<HTMLElement>('[data-payload-key], [data-payload-incomplete], [data-delivery-echo], [data-runtime-switch-hold], [data-testid="native-queue-panel"], [data-runtime-receipt-stack]')].filter((thing) => shown(thing) && drawn(thing).bottom - drawn(thing).top > 1);
+    const lines = [...region.querySelectorAll<HTMLElement>("[data-payload-key], [data-receipt-line], [data-testid=native-queue-row]")].filter(shown);
+    const things = [...region.querySelectorAll<HTMLElement>('[data-payload-key], [data-payload-incomplete], [data-runtime-switch-hold], [data-testid="native-queue-panel"], [data-runtime-receipt-stack]')].filter((thing) => shown(thing) && drawn(thing).bottom - drawn(thing).top > 1);
     for (const [index, thing] of things.entries()) {
       const at = drawn(thing);
       if (at.bottom > top + 0.5) faults.push(`${name(thing)} runs ${(at.bottom - top).toFixed(1)} px under the field`);
@@ -9110,7 +9110,7 @@ describe("the timeline feed", () => {
       const words = line.querySelector<HTMLElement>("[data-receipt-message]");
       if (words && box(words).width < 40) faults.push(`${name(line)} has ${box(words).width.toFixed(0)} px for its words`);
       for (const button of line.querySelectorAll<HTMLElement>("button")) if (shown(button) && button.textContent!.trim() && !button.querySelector(".sr-only") && box(button).height > (phone ? 46 : 28)) faults.push(`${name(button)} is ${box(button).height.toFixed(0)} px high`);
-      if (!line.matches("[data-payload-key], [data-delivery-echo]")) continue;
+      if (!line.matches("[data-payload-key]")) continue;
       const middle = (at.top + at.bottom) / 2;
       for (const part of [line.querySelector(":scope > svg"), line.querySelector("[data-payload-reason]"), ...line.querySelectorAll("button > svg")]) if (part && shown(part) && Math.abs((box(part).top + box(part).bottom) / 2 - middle) > 1) faults.push(`${name(line)}: a part of it stands ${((box(part).top + box(part).bottom) / 2 - middle).toFixed(1)} px off its middle`);
     }

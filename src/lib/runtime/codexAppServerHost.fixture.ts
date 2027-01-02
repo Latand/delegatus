@@ -83,6 +83,8 @@ export class FakeAppServer extends EventEmitter {
   paginatedResume = false;
   shellPolicy: Record<string, unknown> = {};
   features: Record<string, unknown> = {};
+  /** More fields of the account's effective Codex configuration. */
+  nativeConfig: Record<string, unknown> = {};
   mcpServers: Record<string, unknown> = {
     playwright: { command: "npx", enabled: true },
     "telegram-readonly": { command: "uv", enabled: true },
@@ -90,6 +92,8 @@ export class FakeAppServer extends EventEmitter {
   modelList: unknown[] = [{ id: "gpt-5.3-codex-spark", isDefault: true, inputModalities: ["text"] }];
   modelListFailuresRemaining = 0;
   threadModel: string | null = null;
+  /** The live status a metadata thread/read answers with; absent until a test sets it. */
+  readStatus: { type: string; activeFlags?: string[] } | null = null;
   threadResponseExtra: Record<string, unknown> = {};
   beforeTurnStartReply: ((turnId: string) => void) | null = null;
   realtimeStartError: string | null = null;
@@ -224,6 +228,7 @@ export class FakeAppServer extends EventEmitter {
     }
     if (method === "config/read") return this.respond(message.id, {
       config: {
+        ...this.nativeConfig,
         mcp_servers: this.mcpServers,
         shell_environment_policy: this.shellPolicy,
         features: this.features,
@@ -263,9 +268,11 @@ export class FakeAppServer extends EventEmitter {
           id: this.threadId,
           ...(!this.omitThreadReadPath ? { path: this.threadPath ?? `/sessions/${this.threadId}.jsonl` } : {}),
           ...(hydrated ? { turns: this.readTurns ?? this.turns } : {}),
+          ...(this.readStatus ? { status: this.readStatus } : {}),
         },
       });
     }
+    if (method === "thread/settings/update") return this.respond(message.id, {});
     if (method === "thread/turns/list") {
       if (!this.paginatedHistory) return this.respondError(message.id, "method not found");
       if (this.turnsError) return this.respondError(message.id, this.turnsError);

@@ -38,11 +38,13 @@ import { accountManager, ProjectAccountRefusedError, resolveHealthySpawnAccount,
 import { emptyLaunchProfile, validExplicitProject } from "@/lib/accounts/migration/contracts";
 import { requestClaudeAccountDecision } from "@/lib/accounts/claudeAccountDecisions";
 import { recordOperatorRequest } from "@/lib/activity/requestLedger";
-import { antigravityBinaryGap, copilotBinaryGap, freshSpecFor, type AgentEngine } from "@/lib/agent/cli";
+import { antigravityBinaryGap, copilotBinaryGap, freshSpecFor, resolveCodexBinary, type AgentEngine } from "@/lib/agent/cli";
 import { NoAntigravityAccountError, UnknownAntigravityAccountError } from "@/lib/accounts/antigravity";
 import { NoCopilotAccountError, UnknownCopilotAccountError } from "@/lib/accounts/copilot";
 import { agentRegistry, prepareAgentRegistry, identityMaterializationFence, SpawnChildLimitError, type SpawnLauncher, type SpawnRequest } from "@/lib/agent/registry";
-import { reasoningFromBody } from "@/lib/agent/efforts";
+import { PERSISTENT_EFFORT, persistentModelRefusal, reasoningFromBody, rememberedEffort } from "@/lib/agent/efforts";
+import { readCodexCliVersion } from "@/lib/accounts/codexCliPersistent";
+import { PersistentModeUnavailableError } from "@/lib/accounts/codexPersistent";
 import { guardedDiskCleanerProfile } from "./cleanerLaunchPolicy";
 import { ownerRelayHandoffSpawnAuthorized } from "@/lib/externalRelay/ownerAuthority";
 import { scheduledCleanerRunProvenance } from "@/lib/cleaner/store";
@@ -426,7 +428,7 @@ export function spawnLauncherFor(
   return { value: null };
 }
 
-type SpawnCommandBody = { startContext?: unknown; engine?: unknown; model?: unknown; cwd?: unknown; prompt?: unknown; title?: unknown; images?: unknown; src?: unknown; parent?: unknown; parentConversationId?: unknown; effort?: unknown; fast?: unknown; serviceTier?: unknown; inheritedServiceTier?: unknown; account?: unknown; accountId?: unknown; clientAttemptId?: unknown; taskId?: unknown; role?: unknown; roleParams?: unknown; confirm?: unknown; reviews?: unknown; allowSubagents?: unknown; mcpServers?: unknown; plugins?: unknown; project?: unknown; supersedes?: unknown; launcherConversationId?: unknown; deployerLauncher?: unknown; notifyLauncher?: unknown; ownerRelayHandoffOnly?: unknown };
+type SpawnCommandBody = { startContext?: unknown; engine?: unknown; model?: unknown; cwd?: unknown; prompt?: unknown; title?: unknown; images?: unknown; src?: unknown; parent?: unknown; parentConversationId?: unknown; effort?: unknown; effortBeforePersistent?: unknown; fast?: unknown; serviceTier?: unknown; inheritedServiceTier?: unknown; account?: unknown; accountId?: unknown; clientAttemptId?: unknown; taskId?: unknown; role?: unknown; roleParams?: unknown; confirm?: unknown; reviews?: unknown; allowSubagents?: unknown; mcpServers?: unknown; plugins?: unknown; project?: unknown; supersedes?: unknown; launcherConversationId?: unknown; deployerLauncher?: unknown; notifyLauncher?: unknown; ownerRelayHandoffOnly?: unknown };
 
 export async function executeSpawnRequest(
   req: NextRequest,
@@ -563,6 +565,11 @@ async function executeParsedSpawnRequest(req: NextRequest, body: SpawnCommandBod
   if (reasoning.error) return NextResponse.json({ error: reasoning.error }, { status: 400 });
   const selectedModel = modelFromBody({ model: body.model === undefined ? role.value?.config.model : body.model });
   if (selectedModel.error) return NextResponse.json({ error: selectedModel.error }, { status: 400 });
+  // The account's own default model is known only after launch, so the mode needs a named one.
+  const persistentRefused = persistentModelRefusal(engine, selectedModel.model, reasoning.effort);
+  const effortBeforePersistent = rememberedEffort(engine, selectedModel.model, reasoning.effort, body.effortBeforePersistent);
+  const rememberedMode = effortBeforePersistent ? { effortBeforePersistent } : {};
+  if (persistentRefused) return NextResponse.json({ error: persistentRefused }, { status: 400 });
   if (body.model !== undefined && body.model !== null && selectedModel.model) {
     const validation = validateLaunchModel(engine, selectedModel.model);
     if ("error" in validation) return NextResponse.json({ error: validation.error }, { status: 400 });
@@ -1082,6 +1089,7 @@ async function executeParsedSpawnRequest(req: NextRequest, body: SpawnCommandBod
       cwd,
       model: selectedModel.model,
       effort: reasoning.effort,
+      ...rememberedMode,
       fast: reasoning.fast,
       parentConversationId,
       allowSubagents: body.allowSubagents === true,
@@ -1184,7 +1192,9 @@ async function executeParsedSpawnRequest(req: NextRequest, body: SpawnCommandBod
       account = existingAttempt && existingAttempt.accountId !== null && !(existingAttempt.accountPin && requestedAccountId)
         ? dependencies.resolveSpawnAccount(existingAttempt.engine, existingAttempt.accountId)
         : await dependencies.resolveHealthySpawnAccount(engine, requestedAccount, spawnProject, selectedModel.model,
-          launchTier ? { id: launchTier, model: selectedModel.model!, required: tierResolution.required } : undefined, ranking, incumbentId());
+          launchTier ? { id: launchTier, model: selectedModel.model!, required: tierResolution.required } : undefined, ranking, incumbentId(),
+          // A retry is answered from its receipt; the host asks again before it starts anything.
+          ...(reasoning.effort === PERSISTENT_EFFORT && !existingAttempt ? [reasoning.effort] : []));
     } catch (error) {
       if (isAccountAdmissionRetryable(error)) throw error;
       /* The record needs the operator, and until it gets them this launch
@@ -1197,6 +1207,9 @@ async function executeParsedSpawnRequest(req: NextRequest, body: SpawnCommandBod
            among accounts they are not shown, so the refusal names none. */
         const hidden = workspacePrincipal && engine !== "copilot" && engine !== "antigravity" && selectedModel.model && launchTier && accountsHiddenFromMember(spawnProject, engine);
         return NextResponse.json({ error: hidden ? hiddenAccountsTierRefusal(selectedModel.model!, launchTier!) : error.message, code: error.code }, { status: 409 });
+      }
+      if (error instanceof PersistentModeUnavailableError) {
+        return NextResponse.json({ error: error.message, code: error.code }, { status: 409 });
       }
       if (error instanceof AccountProjectBindingsUnreadableError) {
         return NextResponse.json({ error: error.message }, { status: 409 });
@@ -1272,6 +1285,7 @@ async function executeParsedSpawnRequest(req: NextRequest, body: SpawnCommandBod
         ...(engine === "codex" ? { omitSkillsInstructions: sessionOrigin === "delegated" } : {}),
         model: selectedModel.model,
         effort: reasoning.effort,
+        replaysAdmission: existingAttempt !== null,
         fast: launchTier ? !["default", "standard"].includes(launchTier) : reasoning.fast,
         serviceTier: launchTier,
         codexHome: engine === "codex" ? launchAccount.home : null,
@@ -1295,6 +1309,7 @@ async function executeParsedSpawnRequest(req: NextRequest, body: SpawnCommandBod
           ...contextProfile,
           ...(diskCleaner || ownerRelayHandoffOnly ? { sandbox: "restricted", permissionMode: "never" } : {}),
           ...(ownerRelayHandoffOnly ? { ownerRelayHandoffOnly: true } : {}),
+          ...rememberedMode,
           cwd,
           parentConversationId,
           ...(workspacePrincipal ? { workspace: workspacePrincipal } : {}),
@@ -1312,7 +1327,14 @@ async function executeParsedSpawnRequest(req: NextRequest, body: SpawnCommandBod
       ? queuedPinnedSpawnTitle(prefersUkrainian(req) ? "uk" : "en", queuedUntil)
       : null;
     const pinTitle = pinFallback ? pinFallbackTitle(req) : null;
-    const spec = specForAccount(account, pinTitle);
+    // The command below is built without waiting, from what this executable just answered.
+    if (reasoning.effort === PERSISTENT_EFFORT && !existingAttempt) await readCodexCliVersion({ binary: resolveCodexBinary(), fresh: true });
+    let spec: ReturnType<typeof specForAccount>;
+    try { spec = specForAccount(account, pinTitle); }
+    catch (error) {
+      if (!(error instanceof PersistentModeUnavailableError)) throw error;
+      return NextResponse.json({ error: error.message, code: error.code }, { status: 409 });
+    }
     workspaceAccountId = account.accountId;
     /* The receipt keeps the caller's requested account as durable routing
        authority. The separate account context below owns this generation's

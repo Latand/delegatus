@@ -34,7 +34,7 @@ import { startupDiagnosticsQuiet } from "@/lib/startupDiagnostics";
 import type { AgentRegistry } from "@/lib/agent/registry";
 import { readAuto } from "@/lib/selfUpdate/auto";
 import { activeDrain } from "@/lib/selfUpdate/drain";
-import { markViewerHttpReady, viewerStartupPhases } from "@/lib/viewerReadiness";
+import { markViewerHttpReady, markViewerWorkerFailed, viewerStartupPhases } from "@/lib/viewerReadiness";
 
 /*
  * The Viewer's node-side startup runtime. This module (and everything it pulls
@@ -1423,6 +1423,22 @@ export async function registerViewerRuntime(): Promise<void> {
       await prepareRegistryForNativeCallers(registry, startupAbort.signal, registrySlice);
     }));
     assertStartupActive();
+    // A malformed capability always resolves to null without reading a registry
+    // row. The real worker must finish loading and answer before either readiness
+    // marker is published or controllers can start agents.
+    if (process.env.NODE_ENV === "production") {
+      try {
+        await startupBarrier.run(() => viewerLoopMonitor.run("mcp.tasks.executor", async () => {
+          const { viewerTaskExecutor } = await import("@/lib/mcp/taskExecutor");
+          await viewerTaskExecutor().identifyCapability("", { signal: startupAbort.signal });
+        }));
+      } catch {
+        assertStartupActive();
+        markViewerWorkerFailed();
+        return;
+      }
+      assertStartupActive();
+    }
     startup.begin("activation");
     let activationSteps = 0;
     const activationStep = () => startup.progress(++activationSteps, 0);

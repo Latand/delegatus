@@ -1,0 +1,11 @@
+{
+  "regular_slots": 9,
+  "regular_jobs": 2,
+  "light_slots": 6,
+  "light_jobs": 1,
+  "queue": { "regular": 1, "light": 0 },
+  "cores_promised": 14,
+  "cores_limit": 16,
+  "host_full": { "regular": true, "light": false },
+  "held_back": { "regular": false, "light": true }
+}

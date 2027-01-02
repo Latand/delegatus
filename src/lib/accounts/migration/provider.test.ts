@@ -1,3 +1,4 @@
+import { setCodexCliVersionForTest } from "@/lib/accounts/codexCliPersistent";
 import { afterEach, expect, spyOn, test } from "bun:test";
 import crypto from "node:crypto";
 import fs from "node:fs";
@@ -2658,3 +2659,34 @@ test.each(["missing", "cycle", "identity", "malformed", "depth", "symlink", "unr
       expect(fs.readdirSync(base).sort()).toEqual(["source"]);
     } finally { open.mockRestore(); }
   });
+
+test("a conversation in persistent mode is not moved to an account or a CLI without it, and nothing is copied", async () => {
+  const base = fs.mkdtempSync(path.join(os.tmpdir(), "llv-provider-persistent-"));
+  roots.push(base);
+  const source = accountRoot("codex", base, "source"), target = accountRoot("codex", base, "target");
+  const sourceId = ["039f423a", "d6e9", "7903", "b597", "3e676b6ff3d4"].join("-");
+  const sourcePath = path.join(source.transcriptRoot, `rollout-${sourceId}.jsonl`);
+  fs.writeFileSync(sourcePath, codexSessionMeta(sourceId), { mode: 0o600 });
+  const catalog = (...efforts: string[]) => fs.writeFileSync(path.join(target.home, "models_cache.json"), JSON.stringify({ models: [{ slug: "gpt-6.3-astra", supported_reasoning_levels: efforts.map(effort => ({ effort })) }] }));
+  let started = 0;
+  const provider = new RegisteredSuccessorProvider({
+    accounts: { resolveSpawn: () => target, resolveTranscriptOwner: () => source },
+    startCodex: async () => { started += 1; throw new Error("native move began"); }, claudeStatus: async () => ({ loggedIn: false }),
+    now: () => "2026-07-10T12:00:00.000Z", journalRoot: path.join(base, "journal"),
+  });
+  const move = (operationId: string, effort: string) => provider.create({ engine: "codex", operationId, conversationId: "conversation_persistent", targetAccountId: "target",
+    source: { id: sourceId, path: sourcePath, accountId: "source", launchProfile: emptyLaunchProfile({ cwd: "/repo", title: "Migrate provider fixture", model: "gpt-6.3-astra", effort }), historyHash: null, host: null, createdAt: "now", archivedAt: null }, recordContinuityPath() {} });
+  setCodexCliVersionForTest("0.180.0");
+  try {
+    catalog("high");
+    await expect(move("lacks-the-mode", "persistent")).rejects.toThrow("gpt-6.3-astra");
+    catalog("high", "persistent");
+    setCodexCliVersionForTest("0.176.0");
+    await expect(move("older-cli", "persistent")).rejects.toThrow("gpt-6.3-astra");
+    expect(started).toBe(0);
+    expect(fs.readdirSync(target.transcriptRoot)).toEqual([]);
+    await expect(move("ordinary", "high")).rejects.toThrow("native move began");
+    setCodexCliVersionForTest("0.180.0");
+    await expect(move("has-the-mode", "persistent")).rejects.toThrow("native move began");
+  } finally { setCodexCliVersionForTest(null); }
+});

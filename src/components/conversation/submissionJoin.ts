@@ -85,3 +85,14 @@ export function submissionNamesItsDelivery(entry: OutboxEntry): boolean {
   }
   return false;
 }
+
+/**
+ * Whether this engine's transcript records say which delivery wrote them.
+ *
+ * Codex stamps its marker and the Claude ledger keeps the message id. Copilot
+ * and Antigravity write the words alone, so there the words, in submission
+ * order, are the only thing that can hand a record to its row.
+ */
+export function recordsNameTheirDelivery(engine: string | undefined): boolean {
+  return engine !== "copilot" && engine !== "antigravity";
+}

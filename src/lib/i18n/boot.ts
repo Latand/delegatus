@@ -5,6 +5,7 @@
  * `uk.ts` spread it, which keeps every key defined once.
  */
 export const bootEn = {
+  "load.workerFailure": "The MCP task worker could not start. Reinstall Delegatus.",
   "rail.overview": "Overview",
   "overview.inProgress": "In progress",
   "overview.needs": "Needs you",
@@ -26,6 +27,7 @@ export const bootEn = {
 };
 
 export const bootUk: Record<keyof typeof bootEn, string> = {
+  "load.workerFailure": "Не вдалося запустити обробник завдань MCP. Перевстановіть Delegatus.",
   "rail.overview": "Огляд",
   "overview.inProgress": "У роботі",
   "overview.needs": "Потрібні ви",

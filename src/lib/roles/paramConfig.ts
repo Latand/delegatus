@@ -1,3 +1,5 @@
+import { effortAfterPersistent, effortScale, effortWithoutMode, PERSISTENT_EFFORT } from "@/lib/agent/efforts";
+
 import type { RoleConfig, RoleId, RoleParamValues, RoleVariantId } from "./types";
 
 /**
@@ -62,13 +64,24 @@ export function shippedVariantConfig(roleId: RoleId | string, variant: RoleVaria
   return table?.[variant] ?? null;
 }
 
+const ordinaryEffort = (config: RoleConfig): RoleConfig => config.effort === effortWithoutMode(config.effort) ? config : { ...config, effort: effortWithoutMode(config.effort) };
+
+/** A stored row as the role tables and the maintainer picker show it. They offer no persistent mode, because a launch
+    that names no effort replaces it; a row that holds it shows the ordinary effort such a launch takes. */
+export function shownRow(config: RoleConfig): RoleConfig {
+  return config.effort === PERSISTENT_EFFORT ? { ...config, effort: effortAfterPersistent(effortScale(config.engine, config.model)!) } : config;
+}
+
 /** The runtime a role definition runs on for these parameters: the selected
-    variant's row (the install's mapping over its shipped value), else the base. */
+    variant's row (the install's mapping over its shipped value), else the base.
+    A row holds persistent mode as the operator's preference for the role. It is
+    nobody's choice for one piece of work, so work that names no effort takes an
+    ordinary one; a launch, a stage or the composer names the mode itself. */
 export function configForVariant(definition: { id: RoleId; config: RoleConfig; variants?: Partial<Record<RoleVariantId, RoleConfig>> }, params: RoleParamValues | undefined): RoleConfig {
   const variant = variantForParams(definition.id, params);
-  if (!variant) return definition.config;
+  if (!variant) return ordinaryEffort(definition.config);
   const config = definition.variants?.[variant] ?? shippedVariantConfig(definition.id, variant) ?? definition.config;
-  return { ...config, ...(config.agentMemoryMaxBytes == null && definition.config.agentMemoryMaxBytes != null
+  return { ...ordinaryEffort(config), ...(config.agentMemoryMaxBytes == null && definition.config.agentMemoryMaxBytes != null
     ? { agentMemoryMaxBytes: definition.config.agentMemoryMaxBytes } : {}) };
 }
 

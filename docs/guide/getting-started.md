@@ -29,6 +29,10 @@ you already use.
   is where the Claude Code installer puts `claude`. Bun's
   [installation page](https://bun.com/docs/installation) covers other
   systems and problems.
+- For the **Update** dialog on npm installs, put Node.js on the service PATH.
+  Delegatus uses it to verify signed releases before installation. The archive
+  limit is 256 MiB. If an older updater refuses a release at 64 MiB or you use
+  Bun alone, run `bun add -g delegatus-cli@latest` and restart Delegatus.
 - Claude Code or Codex. The orchestrator runs on one of them, so install
   at least one:
   - Claude Code: `curl -fsSL https://claude.ai/install.sh | bash`

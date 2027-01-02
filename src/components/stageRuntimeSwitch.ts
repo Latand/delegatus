@@ -1,7 +1,7 @@
 import { ENGINE_MODELS, claudeCatalogModelId } from "@/lib/agent/models";
 import type { MessageKey, TFunction } from "@/lib/i18n";
 import { latestAttempt } from "@/lib/pipelines/stageChip";
-import type { PatchPipelineRequest, Pipeline, PipelineRuntimeSeat, PipelineRuntimeSwitch, PipelineStage, PipelineStageAttempt } from "@/lib/pipelines/types";
+import type { PatchPipelineRequest, Pipeline, PipelineRuntimeSeat, PipelineRuntimeSwitch, PipelineStage, PipelineStageAttempt, PipelineTurnEndChange } from "@/lib/pipelines/types";
 import type { FileEntry } from "@/lib/types";
 
 import type { PipelineWriteResult } from "./kanban/pipelinePorts";
@@ -26,6 +26,13 @@ const OPEN_PHASES: ReadonlySet<PipelineRuntimeSwitch["phase"]> = new Set(["reque
 
 export function switchOpen(record: PipelineRuntimeSwitch | null | undefined): boolean {
   return Boolean(record && OPEN_PHASES.has(record.phase));
+}
+
+/** The attempt's newest effort change that waits for a turn's end, unless a switch came after it. */
+export function turnEndChangeOf(attempt: PipelineStageAttempt | null | undefined): PipelineTurnEndChange | null {
+  const change = attempt?.turnEndChange;
+  const later = attempt?.runtimeSwitches?.at(-1);
+  return change && !(later && Date.parse(later.requestedAt) > Date.parse(change.requestedAt)) ? change : null;
 }
 
 /** The pipeline a conversation was launched into as a stage, when it was. */
@@ -54,11 +61,13 @@ export function stageRunOf(file: FileEntry, pipeline: Pipeline | null): StageRun
  * attempt was set to, and the attempt and conversation the pill was opened on
  * ride along, so a choice that arrives after a retry is refused.
  */
-export function stageSwitchRequest(run: StageRun, engine: string, draft: RuntimeDraft, accountId?: string, displayedTier?: string | null): PatchPipelineRequest {
+export function stageSwitchRequest(run: StageRun, engine: string, draft: RuntimeDraft, accountId?: string, displayedTier?: string | null, atTurnEnd = false): PatchPipelineRequest {
   return {
     action: "override-stage",
     stageId: run.stage.id,
     applyNow: true,
+    // Persistent mode goes on and off between turns: the running one is neither cut nor continued by hand.
+    ...(atTurnEnd ? { applyNowCut: "none" as const } : {}),
     expectedAttempt: run.attempt.n,
     ...(run.attempt.conversationId ? { expectedConversationId: run.attempt.conversationId } : {}),
     ...(engine === "claude" || engine === "codex" ? { engine } : {}),
@@ -109,6 +118,14 @@ const REASONS: ReadonlyArray<[RegExp, MessageKey]> = [
  * cut leaves it working, a rollback continues it, and only a kill stopped it.
  */
 export function switchFailureText(t: TFunction, run: StageRun, names: SeatNames): string | null {
+  const change = turnEndChangeOf(run.attempt);
+  if (change) {
+    if (change.phase !== "failed") return null;
+    const { engine, model, serviceTier } = run.attempt.effectiveRole;
+    const from = { engine, model, serviceTier: serviceTier ?? null, accountId: null, effort: change.fromEffort }, to = { ...from, effort: change.toEffort };
+    // The cause names the model or the account in the server's words; nothing was stopped or moved.
+    return t("stageRuntime.notSwitched", { target: seatName(to, from, names), current: seatName(from, to, names), reason: change.outcome ?? "" }).trim();
+  }
   const record = run.attempt.runtimeSwitches?.at(-1);
   if (!record) return null;
   const outcome = record.outcome;

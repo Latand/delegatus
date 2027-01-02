@@ -2,8 +2,7 @@
  * Issue #264 — delivery state without badge clutter.
  *
  * Successful deliveries render NO persistent chrome (the feed bubble is the
- * receipt, bridged by a quiet self-clearing echo line while the transcript
- * lags), failures render once inline with Retry/Edit/Dismiss, and a dismissal
+ * receipt even while the transcript lags), failures render once inline with Retry/Edit/Dismiss, and a dismissal
  * persists per conversation across a composer remount.
  */
 import { afterEach, beforeEach, expect, test } from "bun:test";
@@ -61,6 +60,7 @@ function publishRuntimeView(next: RuntimeSessionView | null): void {
 import {
   enqueueOutbox,
   publishTranscriptEchoes,
+  visibleOutbox,
   readOutbox,
   resetOutboxForTests,
   updateOutbox,
@@ -341,30 +341,7 @@ test("a dismissed failure stays dismissed across a composer remount", async () =
   await act(async () => second.root.unmount());
 });
 
-test("a delivered send shows one quiet echo line that clears when the exact bubble lands in the feed", async () => {
-  setLocale("uk");
-  mockTargets();
-  const delivered = receipt({ operationId: "op-echo", status: "delivered", text: "я хочу стрілочками переміщатися" });
-  publishReceipts([delivered]);
-
-  // Transcript older than the delivery: the echo bridges the feed lag.
-  const { host, root } = await renderInto(<ConversationComposer file={file(1)} />);
-  const echo = host.querySelector("[data-delivery-echo]") as HTMLElement;
-  expect(echo).toBeTruthy();
-  expect(echo.textContent).toContain("я хочу стрілочками переміщатися");
-  expect(echo.textContent).toContain(translate("uk", "composer.deliveredEcho"));
-  // No green pill anywhere: the delivered state renders no Badge chrome.
-  expect(host.querySelector("[data-receipt-status]")).toBeNull();
-  expect(host.querySelector("[data-runtime-receipt-stack]")).toBeNull();
-
-  // The exact transcript bubble is authoritative even when its mtime predates
-  // the final delivered receipt.
-  await settle(() => publishTranscriptEchoes("conv-quiet", new Map([[delivered.text!, 1]])));
-  expect(host.querySelector("[data-delivery-echo]")).toBeNull();
-  await act(async () => root.unmount());
-});
-
-test("a streaming assistant reply retires its delivering outbox bubble", async () => {
+test("a streaming assistant reply settles its delivering row, which waits for its own record", async () => {
   mockTargets();
   const responding = receipt({
     operationId: "turn-replied",
@@ -373,11 +350,12 @@ test("a streaming assistant reply retires its delivering outbox bubble", async (
     turnId: null,
     text: "the assistant is answering this",
   });
+  const at = Date.parse(responding.at);
   enqueueOutbox("conv-quiet", {
     id: responding.idempotencyKey,
     text: responding.text!,
     images: 0,
-    at: Date.parse(responding.at),
+    at,
   });
   updateOutbox("conv-quiet", responding.idempotencyKey, { state: "delivering" });
   publishReceipts([responding]);
@@ -395,24 +373,12 @@ test("a streaming assistant reply retires its delivering outbox bubble", async (
     state: "delivered",
   });
   expect(readOutbox("conv-quiet")[0]!.responseStartedAt).toBeNumber();
+  // Newer output and a quarter of an hour later, the feed still shows it once.
+  const visible = () => visibleOutbox(readOutbox("conv-quiet"), new Map(), at + 900_000, null, at + 60_000);
+  expect(visible()).toHaveLength(1);
+  await settle(() => publishTranscriptEchoes("conv-quiet", [{ id: "record", text: responding.text!, submissionId: responding.idempotencyKey }]));
+  expect(visible()).toEqual([]);
   await act(async () => root.unmount());
-});
-
-test("dismissing the echo hides it immediately and persistently", async () => {
-  mockTargets();
-  publishReceipts([receipt({ operationId: "op-echo-dismiss", status: "delivered", text: "quiet now" })]);
-
-  const { host, root } = await renderInto(<ConversationComposer file={file(1)} />);
-  const echo = host.querySelector("[data-delivery-echo]") as HTMLElement;
-  const dismiss = echo.querySelector("button") as HTMLButtonElement;
-  expect(dismiss.getAttribute("aria-label")).toBe(translate("en", "runtime.receipt.dismiss"));
-  await settle(() => dismiss.click());
-  expect(host.querySelector("[data-delivery-echo]")).toBeNull();
-  await act(async () => root.unmount());
-
-  const again = await renderInto(<ConversationComposer file={file(1)} />);
-  expect(again.host.querySelector("[data-delivery-echo]")).toBeNull();
-  await act(async () => again.root.unmount());
 });
 
 test("visual acceptance: the delivery surfaces hold at desktop and 390px in both locales", async () => {
@@ -436,13 +402,8 @@ test("visual acceptance: the delivery surfaces hold at desktop and 390px in both
       ]);
       const { host, root } = await renderInto(<ConversationComposer file={file(1)} />);
 
-      // Success: one quiet echo line, truncated, never a Badge pill.
-      const echo = host.querySelector("[data-delivery-echo]") as HTMLElement;
-      const echoText = echo.querySelector("span[title]") as HTMLElement;
-      expect(echoText.className).toContain("truncate");
-      expect(echoText.className).toContain("max-w-[85%]");
-      const echoDismiss = echo.querySelector("button") as HTMLElement;
-      if (mobile) expect(echoDismiss.className).toContain("h-11 w-11");
+      expect(host.querySelector("[data-delivery-echo], [data-testid=composer-deliveries]")).toBeNull();
+      expect(host.textContent).not.toContain("довге доставлене повідомлення");
 
       // Failure: one disclosure whose row wraps actions under the text at 390px.
       const stack = host.querySelector("[data-runtime-receipt-stack]") as HTMLElement;
