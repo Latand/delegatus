@@ -1785,7 +1785,6 @@ export const uk: Record<keyof typeof en, Message> = {
   "composer.deliveryDiscardHandover": "Повідомлення передається агенту. Відкидання стане доступним, коли передача завершиться.",
   "composer.deliveryRetryFailed": "Не вдалося повторити доставку. Повідомлення збережено. Перевірте його стан перед наступною спробою.",
   "composer.receiptFailed": "не доставлено",
-  "composer.deliveredEcho": "Доставлено — зʼявиться у стрічці",
   "composer.retrySend": "Надіслати ще раз",
   "composer.placeholderRelay": "написати — передам через кореневу сесію…",
   "composer.placeholderSpawn": "промпт — агент запуститься…",

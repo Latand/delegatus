@@ -11,6 +11,7 @@ import { buildManifest, descriptorDigest, digest, physical, identitySchema } fro
 import { RecordedCheckStore, rowSchema } from "@/lib/recordedChecks/store";
 import { captureProcessIdentity } from "@/lib/processIdentity";
 import { buildPipeline } from "./store";
+import { terminalIdleStopKey } from "./stageControlCustody";
 
 const retryLane = () => loadPipelines()[0]!;
 const retryAttempt = () => retryLane().runs[0]!.attempts.at(-1)!;
@@ -61,7 +62,7 @@ async function completedFailureRetry(receiptState: "path-pending" | "completed" 
   h.ports.sourcePathAllowed = file => file.startsWith(process.env.LLV_STATE_DIR!) || file === "/codex/creator.jsonl";
   h.ports.conversationDeliveryOutstanding = () => false;
   h.ports.conversationTurnInterrupted = async () => null;
-  h.ports.stopSettledStageWriter = async () => ({ outcome: "not-running" });
+  h.ports.stopSettledStageWriter = async () => { throw new Error("retry-stage ends a settled host only through the guarded idle stop"); };
   await create(h.ports, BUILD_ONLY as never, { repoDir: process.env.LLV_STATE_DIR!, publication });
   await tickPipelines([], h.ports);
   await tickPipelines([], h.ports);
@@ -139,6 +140,19 @@ async function completedFailureRetry(receiptState: "path-pending" | "completed" 
     close: async () => { await client.close(); await server.close(); registry?.close(); setAgentRegistryForTests(null); } };
 }
 
+/** The failed attempt's host still runs; `stop` answers the guarded idle stop. */
+function residentHost(h: Awaited<ReturnType<typeof completedFailureRetry>>["h"], stop: import("./engine").PipelinePorts["stopStageAgent"]) {
+  let alive = true;
+  h.ports.conversationHostProcess = async () => ({ state: alive ? "alive" : "gone", pid: 4242 });
+  h.ports.conversationAgentActive = async () => false;
+  h.ports.stopStageAgent = async (target, options) => {
+    expect(options).toMatchObject({ onlyIfIdle: true, requireIdleEvidence: true, operationId: terminalIdleStopKey(target) });
+    const result = await stop(target, options);
+    if (result.outcome === "stopped") alive = false;
+    return result;
+  };
+}
+
 test.each([
   { state: "path-pending", recordedReport: true },
   { state: "completed", recordedReport: true },
@@ -201,13 +215,15 @@ test.each(["live host", "unconfirmed stop", "unknown delivery", "busy transcript
   "identity mismatch", "starting receipt", "missing receipt"] as const)
 ("completed retry checks execution independently of %s launch evidence (#2034)", async counterexample => {
   const f = await completedFailureRetry("path-pending", "internal", true, true);
-  let stops = 0;
-  f.h.ports.stopSettledStageWriter = async () => {
+  let stops = 0, monotonic = 0;
+  f.h.ports.monotonicNow = () => monotonic;
+  residentHost(f.h, async () => {
     stops++;
+    monotonic += 6_000;
     return counterexample === "live host" ? { outcome: "deferred" }
       : counterexample === "unconfirmed stop" ? { outcome: "unconfirmed", operationId: "retry-stop", detail: "Host has not stopped" }
-      : { outcome: "not-running" };
-  };
+      : { outcome: "stopped" };
+  });
   if (counterexample === "unknown delivery") f.h.ports.conversationDeliveryOutstanding = () => true;
   if (counterexample === "busy transcript") fs.appendFileSync(f.old.agentPath!, JSON.stringify({ type: "event_msg",
     timestamp: f.h.ports.now(), payload: { type: "task_started" } }) + "\n");
@@ -245,7 +261,35 @@ test.each(["live host", "unconfirmed stop", "unknown delivery", "busy transcript
     expect(retryAttempt()).toEqual(before);
     expect(f.registry!.spawnReceipt(before.launchId!)).toEqual(receipt);
     expect(f.h.spawnInputs).toHaveLength(1);
-    expect(stops).toBe(counterexample === "identity mismatch" || counterexample === "live host" || counterexample === "unconfirmed stop" ? 1 : 0);
+    // A stale launch record changes nothing about the live host: it ends through the same guarded stop.
+    expect(stops).toBe(staleLaunch || counterexample === "live host" || counterexample === "unconfirmed stop" ? 1 : 0);
+    const reasons: Partial<Record<typeof counterexample, string>> = { "live host": "was not proven idle", "unconfirmed stop": "the exit is not confirmed yet",
+      "unknown delivery": "a message to its agent is not settled, so nothing was stopped. Use retry-stage once that delivery settles",
+      "busy transcript": "its agent runs a turn, so nothing was stopped. Use retry-stage once the turn ends",
+      "missing transcript": "its transcript does not show a finished turn, so nothing was stopped. Read the conversation's current activity",
+    };
+    if (reasons[counterexample]) expect(refused.raw).toContain(reasons[counterexample]!);
+  } finally { await f.close(); }
+});
+
+test.each([
+  { name: "a pending delivery", reason: "a message to its agent is not settled. Use retry-stage once that delivery settles" },
+  { name: "unreadable deliveries", reason: "its pending deliveries could not be read. Read the conversation's current activity" },
+  { name: "an open turn", reason: "its transcript does not show a finished turn. Read the conversation's current activity" },
+  { name: "an unreadable transcript", reason: "its transcript does not show a finished turn. Read the conversation's current activity" },
+])("a path-pending failure whose host is gone refuses on $name with its reason and next step", async ({ name, reason }) => {
+  const f = await completedFailureRetry();
+  f.h.ports.conversationHostProcess = async () => ({ state: "gone", pid: 4242 });
+  if (name === "a pending delivery") f.h.ports.conversationDeliveryOutstanding = () => true;
+  if (name === "unreadable deliveries") f.h.ports.conversationDeliveryOutstanding = undefined;
+  if (name === "an open turn") fs.appendFileSync(f.old.agentPath!, JSON.stringify({ type: "event_msg",
+    timestamp: f.h.ports.now(), payload: { type: "task_started" } }) + "\n");
+  if (name === "an unreadable transcript") f.h.ports.sourcePathAllowed = () => false;
+  try {
+    const refused = await f.call({ action: "retry-stage", stageId: "build" });
+    expect(refused.isError, refused.raw).toBe(true);
+    expect(refused.raw).toContain(`the failed attempt cannot be retried yet: ${reason}`);
+    expect(retryAttempt()).toEqual(f.old);
   } finally { await f.close(); }
 });
 
@@ -253,10 +297,10 @@ test("completed retry retains unresolved stop custody across a fresh request (#2
   const f = await completedFailureRetry();
   const survivor = identitySchema.parse(captureProcessIdentity(process.pid));
   let stops = 0;
-  f.h.ports.stopSettledStageWriter = async () => {
+  residentHost(f.h, async () => {
     stops++;
     return { outcome: "unresolved", error: "owned writer still running", survivors: [survivor] };
-  };
+  });
   try {
     const first = await f.call({ action: "retry-stage", stageId: "build" });
     expect(first.isError, first.raw).toBe(true);
@@ -272,6 +316,77 @@ test("completed retry retains unresolved stop custody across a fresh request (#2
   } finally { await f.close(); }
 });
 
+/** The recorded 2027-01-01 shape behind the MCP action: a host that outlived the verdict. */
+async function residentFailure(stop: (tries: number) => Awaited<ReturnType<import("./engine").PipelinePorts["stopStageAgent"]>>,
+  receiptState: "completed" | "path-pending" = "completed") {
+  const f = await completedFailureRetry(receiptState, "internal", true, true);
+  const state = { alive: true, keys: [] as Array<string | undefined>, monotonic: 0 };
+  f.h.ports.conversationHostProcess = async () => ({ state: state.alive ? "alive" : "gone", pid: 4242 });
+  f.h.ports.conversationAgentActive = async () => false;
+  f.h.ports.monotonicNow = () => state.monotonic;
+  f.h.ports.stopStageAgent = async (target, options) => {
+    expect(target).toMatchObject({ stageId: "build", attempt: 1, launchId: f.old.launchId, conversationId: f.old.conversationId, agentPath: f.old.agentPath });
+    expect(options).toMatchObject({ onlyIfIdle: true, requireIdleEvidence: true });
+    state.keys.push(options?.operationId);
+    const result = stop(state.keys.length);
+    if (result.outcome === "stopped") state.alive = false;
+    return result;
+  };
+  return { f, state };
+}
+
+test.each(["completed", "path-pending"] as const)("one retry request sent twice stops the idle host once and starts one attempt (%s receipt)", async receiptState => {
+  const { f, state } = await residentFailure(() => ({ outcome: "stopped" }), receiptState);
+  try {
+    const request = { action: "retry-stage", stageId: "build", clientRequestId: "resident-retry" };
+    const [first, second] = await Promise.all([f.call(request), f.call(request)]);
+    expect([first.isError, second.isError], first.raw + second.raw).toEqual([false, false]);
+    expect((await f.call(request)).answer.replayed).toBe(true);
+    for (let i = 0; i < 3; i++) await tickPipelines([], f.h.ports);
+    expect((await f.call(request)).answer.replayed).toBe(true);
+    expect(state.keys).toHaveLength(1);
+    expect(f.h.spawnInputs).toHaveLength(2);
+    expect(retryLane().runs[0]!.attempts).toHaveLength(2);
+  } finally { await f.close(); }
+});
+
+test("one retry waits through a withdrawn and an unconfirmed stop of the same host", async () => {
+  const { f, state } = await residentFailure(tries => tries === 1 ? { outcome: "deferred", operationId: "stop-1", detail: "idle revision moved" }
+    : tries === 2 ? { outcome: "unconfirmed", operationId: "stop-2", detail: "kill accepted as delivering but termination was not confirmed" } : { outcome: "stopped" });
+  try {
+    const result = await f.call({ action: "retry-stage", stageId: "build" });
+    expect(result.isError, result.raw).toBe(false);
+    expect(new Set(state.keys).size).toBe(1);
+    expect(state.keys).toHaveLength(3);
+  } finally { await f.close(); }
+});
+
+test.each([
+  { name: "an unconfirmed exit", result: { outcome: "unconfirmed", operationId: "stop-1", detail: "termination was not confirmed" } as const,
+    reason: "the exit is not confirmed yet", next: "Use retry-stage again, which confirms the same stop" },
+  { name: "a failed stop", result: { outcome: "failed", error: "signal refused" } as const,
+    reason: "its stop did not finish (signal refused)", next: "Stop the agent, then use retry-stage again" },
+])("a retry ends its wait on $name and the next one carries on", async ({ result, reason, next }) => {
+  let finished = false;
+  const { f, state } = await residentFailure(() => {
+    state.monotonic += 6_000;
+    return finished ? { outcome: "stopped" } : result;
+  });
+  try {
+    const before = structuredClone(retryLane());
+    const refused = await f.call({ action: "retry-stage", stageId: "build" });
+    expect(refused.isError, refused.raw).toBe(true);
+    expect(refused.raw).toContain(reason);
+    expect(refused.raw).toContain(next);
+    expect(state.keys).toHaveLength(1);
+    expect(retryLane()).toEqual(before);
+    finished = true;
+    const accepted = await f.call({ action: "retry-stage", stageId: "build" });
+    expect(accepted.isError, accepted.raw).toBe(false);
+    expect(new Set(state.keys).size).toBe(1);
+  } finally { await f.close(); }
+});
+
 test.each(["transcript read", "host stop", "shutdown read"] as const)("completed retry rechecks ownership and native completion after %s (#2034)", async boundary => {
   for (const change of ["delivery", "transcript"] as const) {
     const f = await completedFailureRetry();
@@ -283,17 +398,19 @@ test.each(["transcript read", "host stop", "shutdown read"] as const)("completed
     };
     if (boundary === "transcript read") {
       f.h.ports.durableTurnEvidence = async (...args) => { const evidence = await durableStageTurnEvidence(...args); withdraw(); return evidence; };
-    } else if (boundary === "host stop") f.h.ports.stopSettledStageWriter = async () => { withdraw(); return { outcome: "stopped" }; };
+    } else if (boundary === "host stop") residentHost(f.h, async () => { withdraw(); return { outcome: "stopped" }; });
     else {
       let reads = 0;
-      f.h.ports.stopSettledStageWriter = async () => {
+      let stopped = false;
+      residentHost(f.h, async () => {
         fs.appendFileSync(f.old.agentPath!, JSON.stringify({ type: "event_msg", timestamp: f.h.ports.now(),
           payload: { type: "token_count", info: null } }) + "\n");
+        stopped = true;
         return { outcome: "stopped" };
-      };
+      });
       f.h.ports.durableTurnEvidence = async (...args) => {
         const evidence = await durableStageTurnEvidence(...args);
-        if (++reads === 2) withdraw();
+        if (stopped && ++reads === 1) withdraw();
         return evidence;
       };
     }
@@ -335,17 +452,19 @@ test.each(["before read", "transcript read", "host stop", "shutdown read"] as co
     else if (boundary === "transcript read") f.h.ports.durableTurnEvidence = async (...args) => {
       const evidence = await durableStageTurnEvidence(...args); withdraw(); return evidence;
     };
-    else if (boundary === "host stop") f.h.ports.stopSettledStageWriter = async () => { withdraw(); return { outcome: "stopped" }; };
+    else if (boundary === "host stop") residentHost(f.h, async () => { withdraw(); return { outcome: "stopped" }; });
     else {
       let reads = 0;
-      f.h.ports.stopSettledStageWriter = async () => {
+      let stopped = false;
+      residentHost(f.h, async () => {
         fs.appendFileSync(f.old.agentPath!, JSON.stringify({ type: "event_msg", timestamp: f.h.ports.now(),
           payload: { type: "token_count", info: null } }) + "\n");
+        stopped = true;
         return { outcome: "stopped" };
-      };
+      });
       f.h.ports.durableTurnEvidence = async (...args) => {
         const evidence = await durableStageTurnEvidence(...args);
-        if (++reads === 2) withdraw();
+        if (stopped && ++reads === 1) withdraw();
         return evidence;
       };
     }
@@ -385,14 +504,13 @@ test("completed retry refuses a stale delivery epoch owned by another lane (#203
 test("completed fail's confirmed stop survives shutdown bookkeeping and controller restart without a second dispatch (#2034)", async () => {
   const f = await completedFailureRetry();
   let stops = 0;
-  f.h.ports.stopSettledStageWriter = async (target, key) => {
+  residentHost(f.h, async target => {
     expect(target).toMatchObject({ launchId: f.old.launchId, conversationId: f.old.conversationId, agentPath: f.old.agentPath });
-    expect(key).toBe(`pipeline_retry_${retryLane().id}_build_1`);
     stops++;
     fs.appendFileSync(f.old.agentPath!, JSON.stringify({ type: "event_msg", timestamp: f.h.ports.now(),
       payload: { type: "token_count", info: null } }) + "\n");
     return { outcome: "stopped" };
-  };
+  });
   try {
     expect((await f.call({ action: "retry-stage", stageId: "build" })).isError).toBe(false);
     for (let i = 0; i < 3; i++) await tickPipelines([], f.h.ports);

@@ -62,7 +62,7 @@ import {
   type OutboxEntry,
   type OutboxOwner,
 } from "./conversation/outbox";
-import { localSubmissionJoin, submissionNamesItsDelivery } from "./conversation/submissionJoin";
+import { localSubmissionJoin, recordsNameTheirDelivery, submissionNamesItsDelivery } from "./conversation/submissionJoin";
 import type { FeedEngine } from "./feed/tools";
 import { createFeedSession, rawUserTextFor, type FeedSession, type FeedSnapshot } from "./feed/parse";
 import { claimFeedSession, releaseFeedSession, takeFeedSession } from "./feed/sessionPool";
@@ -873,7 +873,7 @@ export function LogFeedBody({ reader, file, showSvc, lineFilter, onStatus, pause
      admission — and is therefore already in hand when the record arrives. */
   const awaitingSubmissions = useMemo(
     () => outbox.filter((entry) => !entry.retiredEchoId
-      && entry.responseStartedAt === undefined
+      && (!entry.launchOwned || entry.responseStartedAt === undefined)
       && entry.adoptedAt === undefined).map((entry) => entry.id),
     [outbox],
   );
@@ -1168,6 +1168,7 @@ export function LogFeedBody({ reader, file, showSvc, lineFilter, onStatus, pause
      longer has to win a race with the transcript to keep one message on one
      row. */
   const localJoin = useMemo(() => localSubmissionJoin(outbox), [outbox]);
+  const recordsNamed = recordsNameTheirDelivery(file?.engine);
   const transcriptEchoes = useMemo(() => {
     if (!transcriptGeneration) return [];
     return feed.items.flatMap(({ anchorKey, key, item, submissionDedup }) => {
@@ -1226,8 +1227,8 @@ export function LogFeedBody({ reader, file, showSvc, lineFilter, onStatus, pause
      before a capped tail or filter can remove the matching row. The outbox also
      derives the composer's repeated-text occurrence watermark from this ledger. */
   useEffect(() => {
-    if (memoryKey) publishTranscriptEchoes(memoryKey, transcriptEchoes);
-  }, [memoryKey, transcriptEchoes]);
+    if (memoryKey) publishTranscriptEchoes(memoryKey, transcriptEchoes, recordsNamed);
+  }, [memoryKey, transcriptEchoes, recordsNamed]);
   /* The launch prompt as the conversation's first user bubble on EVERY surface
      (issue #614): the server projects the queued initial prompt onto the launch
      state, so a board that did not run the composer (an MCP spawn, a second tab,
@@ -1287,19 +1288,20 @@ export function LogFeedBody({ reader, file, showSvc, lineFilter, onStatus, pause
       });
     }
   }, [memoryKey, launch?.launchId, launch?.initialMessage, launch?.deliveredAt, launch?.promptAt, launch?.error, launchOwner, launchOwnsThisPane]);
-  /* The newest rendered transcript moment: past a delivered bubble's settle
-     time, it proves the agent's output already moved beyond the delivery and
-     retires the bubble even when its echo was missed (a scaffolded payload, a
-     tail attached after the echo row) — the tail section must never paint the
-     operator's delivered message below newer records. */
-  const newestTranscriptAtMs = useMemo(() => {
+  /* The newest rendered transcript moment retires a launch or a context
+     injection that can lack an echo; the newest user record retires a sent
+     attachment whose own record cannot be recognised (`visibleOutbox`). */
+  const { newestTranscriptAtMs, newestUserAtMs } = useMemo(() => {
     let newest: number | undefined;
+    let newestUser: number | undefined;
     for (const { item } of feed.items) {
       if (!("ts" in item)) continue;
       const at = typeof item.ts === "number" ? item.ts : Date.parse(String(item.ts ?? ""));
-      if (Number.isFinite(at) && (newest === undefined || at > newest)) newest = at;
+      if (!Number.isFinite(at)) continue;
+      if (newest === undefined || at > newest) newest = at;
+      if (item.kind === "user" && (newestUser === undefined || at > newestUser)) newestUser = at;
     }
-    return newest;
+    return { newestTranscriptAtMs: newest, newestUserAtMs: newestUser };
   }, [feed.items]);
   /* A materialized `file.launch` is the server's live-adoption signal. Retire
      the starting-window bubble at that hand-off even when an image-only launch
@@ -1360,10 +1362,10 @@ export function LogFeedBody({ reader, file, showSvc, lineFilter, onStatus, pause
      `retiredEchoId`: that is written from an effect, one frame AFTER the echo
      first renders, and one frame is all it takes to replace the node. */
   const echoBindings = useMemo(
-    () => memoryKey ? transcriptEchoBindings(memoryKey, transcriptEchoes) : new Map<string, string>(),
+    () => memoryKey ? transcriptEchoBindings(memoryKey, transcriptEchoes, recordsNamed) : new Map<string, string>(),
     /* `outbox` is a dependency in substance — the binder reads the queue — and
        naming it here is what re-binds the rows as submissions come and go. */
-    [memoryKey, transcriptEchoes, outbox],
+    [memoryKey, transcriptEchoes, recordsNamed, outbox],
   );
   const boundSubmissions = useMemo(() => new Set(echoBindings.values()), [echoBindings]);
   /* Launch bubbles fail closed without exact canonical ownership; ordinary
@@ -1372,7 +1374,8 @@ export function LogFeedBody({ reader, file, showSvc, lineFilter, onStatus, pause
      (#1950 round 3), so which rows are visible and which record answers for
      which row can never disagree. */
   const pendingOutbox = file
-    ? visibleOutbox(outbox, transcriptEchoCounts, nowMs(), paneLaunchOwner, newestTranscriptAtMs, boundSubmissions)
+    ? visibleOutbox(outbox, transcriptEchoCounts, nowMs(), paneLaunchOwner, newestTranscriptAtMs, boundSubmissions,
+      { named: recordsNamed, newestUserAtMs })
     : [];
   useEffect(() => {
     if (!memoryKey || !tailPath) return;

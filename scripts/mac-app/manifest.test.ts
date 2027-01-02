@@ -2,12 +2,14 @@ import { describe, expect, spyOn, test } from "bun:test";
 import assert from "node:assert/strict";
 import { execFileSync, spawn, type ChildProcess } from "node:child_process";
 import { once } from "node:events";
+import { createServer, type RequestListener } from "node:http";
+import type { AddressInfo } from "node:net";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Window } from "happy-dom";
 import { bunArchives, digest, releasePackage, validatePackage, verifiedBun } from "./manifest";
-import { alive, appSessionData, commandFailure, comparablePath, end, exited, hasFinishedPageEvidence, hasRenderedEvidence, holdSlowServer, intelIsTranslated, processCensus, reapEvidenceFilters, relaunchServerSource, runCommand, releasedStartLimit, smokeEnvironment, smokeStdio, startReleased, plainFailureMessage } from "./smoke-platform.mjs";
+import { alive, appMetReleasedLimit, appSessionData, commandFailure, comparablePath, end, exited, hasFinishedPageEvidence, hasRenderedEvidence, holdSlowServer, installOutage, intelIsTranslated, mayOpenAgain, openReleasedApp, outageDecision, processCensus, processStart, reapEvidenceFilters, RecordedPIDs, relaunchServerSource, releasedAppStarts, runCommand, releasedStartLimit, silentHost, smokeEnvironment, smokeStdio, startReleased, throughOutage, unansweredDownload, unansweredHost, waitForHosts, plainFailureMessage } from "./smoke-platform.mjs";
 
 describe("launcher platform archives", () => {
   test("keeps Darwin as the default", () => {
@@ -400,6 +402,8 @@ describe("Mac smoke plain failure verdict", () => {
   });
 });
 
+const accepted = "  Open http://127.0.0.1:49168/ in your browser.";
+
 describe("Mac smoke released stand-in", () => {
   // Each step is one poll of the driver's wait; no clock is involved.
   function released(launches: { exitsAt?: number; answersAt?: number; output: string }[], polls = 10) {
@@ -425,14 +429,21 @@ describe("Mac smoke released stand-in", () => {
   }
 
   test("starts the old release again after its own 15 s limit stopped it", async () => {
-    const fixture = released([{ exitsAt: 3, output: `journal\n${releasedStartLimit}\n` }, { answersAt: 2, output: "" }]);
+    const fixture = released([{ exitsAt: 3, output: `journal\n${releasedStartLimit}\n` }, { answersAt: 2, output: accepted }]);
     expect(await fixture.run()).toBe(2);
     expect(fixture.starts()).toBe(2);
   });
 
   test("keeps one start while the old release is only slow", async () => {
-    const fixture = released([{ answersAt: 8, output: releasedStartLimit }]);
+    const fixture = released([{ answersAt: 8, output: accepted }]);
     expect(await fixture.run()).toBe(1);
+  });
+
+  // Run 53088333663: the server answered the driver and was then stopped by its
+  // own launcher, so the app opened with no old Delegatus to find.
+  test("an answer the old launcher did not accept is no start", async () => {
+    const fixture = released([{ answersAt: 1, exitsAt: 3, output: `journal\n${releasedStartLimit}` }, { answersAt: 1, output: accepted.replace("/ in", "/?k=[redacted] in") }]);
+    expect(await fixture.run()).toBe(2);
   });
 
   test("fails at once with the output when the old release exits for another reason", async () => {
@@ -444,6 +455,218 @@ describe("Mac smoke released stand-in", () => {
   test("stays inside the caller's one deadline when no start ever answers", async () => {
     const fixture = released(Array.from({ length: 4 }, () => ({ exitsAt: 3, output: releasedStartLimit })));
     await expect(fixture.run()).rejects.toThrow("Timed out: released legacy root\nstart 4");
+  });
+});
+
+describe("Mac smoke app-started old launcher", () => {
+  // The app log of runs 52793063758 and 52720942976.
+  const limited = `MENU-VALIDATED stop=disabled login=disabled
+STATE starting
+APP-LAUNCHER pid 13149
+PROBE free URLError -1004
+CAPTURED starting
+PROBE waiting URLError -1001
+PROBE free URLError -1004
+[runtime host] journal schema: 0/1, committed batches 0
+${releasedStartLimit}
+LAUNCHER exited 1
+START timed out; last observation: PROBE free URLError -1004
+FAILURE start-failed
+STATE failed Delegatus did not become ready in time. Open Logs, check the last error, then try again.
+ACTIONS retry,logs
+`;
+  const lostAfterReady = `STATE starting\nAPP-LAUNCHER pid 13149\nPROBE ready HEAD 404 marker=none\nSTATE ready\n${releasedStartLimit}\n`;
+  const answered = `STATE starting\n${accepted}\nSTATE ready\n`;
+
+  test("recognises the old launcher's own limit before and after the app saw an answer", () => {
+    expect(appMetReleasedLimit(limited)).toBe(true);
+    expect(appMetReleasedLimit(lostAfterReady)).toBe(true);
+  });
+
+  test.each([
+    ["no limit line", limited.replace(releasedStartLimit, "Port 49168 is in use.")],
+    ["a longer limit", limited.replace("15 seconds", "150 seconds")],
+    ["another exit status", limited.replace("LAUNCHER exited 1", "LAUNCHER exited 137")],
+    ["a launcher that never exited", limited.replace("LAUNCHER exited 1\n", "")],
+    ["a port that stayed busy", limited.replace("last observation: PROBE free", "last observation: PROBE busy")],
+    ["another failure", limited.replace("FAILURE start-failed", "FAILURE operation-failed")],
+    ["a busy-port screen", limited.replace("STATE failed", "STATE port-busy")],
+    ["an install screen", limited.replace("STATE starting", "STATE needs-install")],
+    ["an app that stopped after it was ready", `${lostAfterReady}STATE stopped\n`],
+    ["a launcher that accepted the start", `${answered}${releasedStartLimit}\n`],
+    ["an empty log", ""],
+  ])("refuses %s", (_, log) => {
+    expect(appMetReleasedLimit(log)).toBe(false);
+    expect(mayOpenAgain({ log, starts: 1 })).toBe(false);
+  });
+
+  test("allows another start only below the limit of starts", () => {
+    expect(mayOpenAgain({ log: limited, starts: releasedAppStarts - 1 })).toBe(true);
+    expect(mayOpenAgain({ log: limited, starts: releasedAppStarts })).toBe(false);
+  });
+
+  function app(logs: string[]) {
+    const cleaned: number[] = [];
+    const log = () => logs[cleaned.length]!;
+    return { cleaned, run: () => openReleasedApp({
+      log, reopen: async starts => { cleaned.push(starts); },
+      opened: async () => { if (!log().includes(accepted)) throw new Error(`diagnostics of ${log()}`); },
+    }) };
+  }
+
+  test("opens the app again after the limit and counts the start that answered", async () => {
+    const fixture = app([limited, lostAfterReady, answered]);
+    expect(await fixture.run()).toBe(3);
+    expect(fixture.cleaned).toEqual([1, 2]);
+  });
+
+  test("keeps one start when the first one answers", async () => {
+    const fixture = app([answered]);
+    expect(await fixture.run()).toBe(1);
+    expect(fixture.cleaned).toEqual([]);
+  });
+
+  test("another failure on a later start ends the case with its diagnostics", async () => {
+    const fixture = app([limited, limited.replace("STATE failed", "STATE port-busy"), answered]);
+    await expect(fixture.run()).rejects.toThrow(/^start 2 of 5: diagnostics of [^]*STATE port-busy/);
+    expect(fixture.cleaned).toEqual([1]);
+  });
+
+  test("the limit met on every allowed start fails with the last diagnostics", async () => {
+    const fixture = app(Array.from({ length: releasedAppStarts + 1 }, () => limited));
+    await expect(fixture.run()).rejects.toThrow(/^start 5 of 5: diagnostics of [^]*respond within 15 seconds/);
+    expect(fixture.cleaned).toEqual([1, 2, 3, 4]);
+  });
+});
+
+describe("Mac smoke download outage", () => {
+  // The app log of run 52912827200.
+  const silent = `STATE needs-install Install?
+ACTIONS install,quit
+STATE installing
+ACTIONS cancel,logs
+SETUP 1/3 Downloading and checking Bun
+CAPTURED installing
+curl: (28) Resolving timed out after 15046 milliseconds
+curl: (28) Resolving timed out after 15094 milliseconds
+curl: (28) Resolving timed out after 15029 milliseconds
+An installation is already in progress or could not complete. Check Open Logs.
+FAILURE install-failed
+STATE failed Installation was interrupted or failed verification. Open Logs for details, then try again.
+ACTIONS retry,logs
+CAPTURED failed
+`;
+  const resolving = "curl: (28) Resolving timed out after 15029 milliseconds";
+
+  test.each([
+    resolving, "curl: (6) Could not resolve host: github.com", "curl: (7) Failed to connect to github.com port 443 after 15001 ms: Timeout was reached",
+    "curl: (22) The requested URL returned error: 503", "error: DNSResolveFailed downloading package manifest left-pad",
+    "error: ConnectionClosed downloading tarball next@16.3.6", "error: GET https://registry.npmjs.org/left-pad - 503",
+  ])("reads an unanswered download: %s", line => { expect(unansweredDownload(line)).toBe(true); });
+
+  test.each([
+    "curl: (22) The requested URL returned error: 404", "curl: (23) Failure writing output to destination", "curl: (60) SSL certificate problem",
+    "Bun checksum mismatch", "error: Integrity check failed for tarball: next", "error: GET https://registry.npmjs.org/left-pad - 404",
+    "error: lockfile had changes, but lockfile is frozen", "",
+  ])("leaves any other failure alone: %s", line => { expect(unansweredDownload(line)).toBe(false); });
+
+  test("names the outage only when it ended the latest installation", () => {
+    expect(installOutage(silent)).toBe(true);
+    // The installer's output and the app's verdict reach the log on two paths.
+    expect(installOutage(`STATE installing\nFAILURE install-failed\nSTATE failed x\n${resolving}\n`)).toBe(true);
+    expect(installOutage(silent.replace("An installation is already", "Bun checksum mismatch\nAn installation is already"))).toBe(false);
+    expect(installOutage(silent.replaceAll(/^curl.*\n/gm, ""))).toBe(false);
+    expect(installOutage(silent.replace("FAILURE install-failed\n", ""))).toBe(false);
+    expect(installOutage(`${silent}STATE installing\nBun checksum mismatch\nFAILURE install-failed\n`)).toBe(false);
+    expect(installOutage("")).toBe(false);
+  });
+
+  test("names the host that was silent, including one behind a redirect", () => {
+    const url = "https://github.com/bun.zip";
+    expect(unansweredHost({ url, failed: false, stdout: "200 https://assets.example/bun.zip", stderr: "" })).toBe(null);
+    expect(unansweredHost({ url, failed: false, stdout: "404 https://github.com/bun.zip", stderr: "" })).toBe(null);
+    expect(unansweredHost({ url, failed: false, stdout: "503 https://github.com/bun.zip", stderr: "" })).toEqual({ host: "github.com", detail: "HTTP 503" });
+    expect(unansweredHost({ url, failed: true, stdout: "302 https://assets.example/bun.zip", stderr: `${resolving}\n` })).toEqual({ host: "assets.example", detail: resolving });
+    expect(unansweredHost({ url, failed: true, stdout: "", stderr: "killed" })).toEqual({ host: "github.com", detail: "killed" });
+  });
+
+  test("waits only inside the allowance", () => {
+    const gone = { host: "github.com", detail: resolving };
+    expect(outageDecision({ silent: null, waitedMs: 9, allowanceMs: 0 })).toBe("go");
+    expect(outageDecision({ silent: gone, waitedMs: 99, allowanceMs: 100 })).toBe("wait");
+    expect(outageDecision({ silent: gone, waitedMs: 100, allowanceMs: 100 })).toBe("fail");
+  });
+
+  function outage(silentProbes: number, leftMs = 60_000) {
+    const allowance = { leftMs }, lines: string[] = [];
+    let clock = 0, probes = 0;
+    return { allowance, lines, probes: () => probes, wait: () => waitForHosts({
+      allowance, now: () => clock, log: line => { lines.push(line); }, sleep: async ms => { clock += ms; },
+      probe: async () => { probes += 1; clock += 15_000; return probes > silentProbes ? null : { host: "github.com", detail: resolving }; },
+    }) };
+  }
+
+  test("says how long a short outage lasted and charges it to the run", async () => {
+    const fixture = outage(2);
+    await fixture.wait();
+    expect(fixture.lines).toEqual([`download host github.com did not answer (${resolving}); it answered after 55 s`]);
+    expect(fixture.allowance.leftMs).toBe(5_000);
+    await fixture.wait();
+    expect(fixture.lines).toHaveLength(1);
+  });
+
+  test("an outage past the allowance fails and names the host", async () => {
+    const fixture = outage(Infinity);
+    await expect(fixture.wait()).rejects.toThrow(`download host github.com did not answer for 75 s, the whole outage allowance left to this run: ${resolving}`);
+    expect(fixture.probes()).toBe(4);
+  });
+
+  function download(outcomes: (boolean | "done")[]) {
+    let attempts = 0, waits = 0;
+    return { attempts: () => attempts, waits: () => waits, run: () => throughOutage({
+      ready: async () => { waits += 1; },
+      step: async attempt => {
+        attempts = attempt;
+        const outcome = outcomes[attempt - 1];
+        if (outcome !== "done") throw Object.assign(new Error(`attempt ${attempt}`), { outage: outcome });
+        return attempt;
+      },
+    }) };
+  }
+
+  test("repeats a download only for an outage, and waits for the host each time", async () => {
+    const recovered = download([true, "done"]);
+    expect(await recovered.run()).toBe(2);
+    expect(recovered.waits()).toBe(2);
+    const broken = download([false, "done"]);
+    await expect(broken.run()).rejects.toThrow("attempt 1");
+    expect(broken.attempts()).toBe(1);
+    const lasting = download([true, true, true, "done"]);
+    await expect(lasting.run()).rejects.toThrow("attempt 3");
+  });
+
+  async function served(handler: RequestListener, action: (origin: string) => Promise<void>) {
+    const server = createServer(handler);
+    server.listen(0, "127.0.0.1");
+    await once(server, "listening");
+    try { await action(`http://127.0.0.1:${(server.address() as AddressInfo).port}`); }
+    finally { const closed = once(server, "close"); server.close(); server.closeAllConnections(); await closed; }
+  }
+
+  test("the real curl probe accepts an answering host and names the silent one", async () => {
+    let closedOrigin = "";
+    await served((_, response) => response.end(), async origin => { closedOrigin = origin; });
+    await served((request, response) => {
+      if (request.url === "/moved") response.writeHead(302, { location: `${closedOrigin}/bun.zip` });
+      else response.writeHead(request.url === "/busy" ? 503 : 200);
+      response.end();
+    }, async origin => {
+      expect(await silentHost([`${origin}/`])).toBe(null);
+      expect(await silentHost([`${origin}/`, `${origin}/busy`])).toEqual({ host: new URL(origin).host, detail: "HTTP 503" });
+      const behind = await silentHost([`${origin}/moved`]);
+      expect(behind?.host).toBe(new URL(closedOrigin).host);
+      expect(behind?.detail).toStartWith("curl: (7) ");
+    });
   });
 });
 
@@ -576,6 +799,22 @@ describe("Mac smoke process cleanup", () => {
       await context.end(child);
       expect(context.owned.size).toBe(0);
       expect(processCensus(context.cleanupPIDs)).toEqual([{ pid, running: false }]);
+    });
+  });
+
+  // Runs 53012473012 and 53012470951: macOS had handed out every PID once, and
+  // a later process held the number of a recorded one that was long gone.
+  test("final census leaves out a process that started after its PID was recorded", async () => {
+    await fixture(async context => {
+      const pid = (await context.start()).pid!;
+      const recorded = new RecordedPIDs();
+      recorded.add(pid);
+      expect(processCensus(recorded)).toEqual([{ pid, running: true }]);
+      recorded.set(pid, processStart(pid) - 60_000);
+      expect(processCensus(recorded)).toEqual([{ pid, running: false, reused: true }]);
+      recorded.add(pid);
+      expect(processCensus(recorded)).toEqual([{ pid, running: true }]);
+      expect(processCensus(recorded, () => NaN)).toEqual([{ pid, running: true }]);
     });
   });
 
